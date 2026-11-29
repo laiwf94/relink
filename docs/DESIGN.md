@@ -2165,6 +2165,78 @@ throughout. Exporting the million as CSV takes 8 s and downloading the
 connection; set-based inserts of a step's links would be the next step
 if it needs to be faster.
 
+## Link templates
+
+A template is a recipe a workspace's admins write once and everyone who
+makes links uses: the parameters a link must or may give, the UTM and other
+query parameters those values fill in, and defaults for a few link fields.
+`src/templates.rs` holds all of it; migration 0025 the table.
+
+```json
+{"name": "newsletter",
+ "parameters": [{"name": "campaign"},
+                {"name": "variant", "required": false, "values": ["a", "b"]},
+                {"name": "channel", "required": false, "default": "email"}],
+ "utm": {"source": "newsletter", "medium": "{channel}",
+         "campaign": "{campaign}", "content": "{campaign}-{variant}"},
+ "query": {"ref": "nl"}, "lowercase": true,
+ "defaults": {"redirect_type": 301, "conversion_window_days": 30}}
+```
+
+**Checked when written.** `TemplateSpec::check` refuses a template, naming
+the field, unless every parameter name is `[a-z][a-z0-9_]{0,31}` and
+declared once, every `{name}` in a value names a declared parameter and
+every parameter is used, a brace is never stray, query keys are plain
+(`[A-Za-z0-9_.~-]{1,64}`, not `utm_*`, which belong in `utm`, and not
+`rl_cid`), allowed values and defaults pass the parameter's own checks
+(written lower-case when the template lower-cases), only optional
+parameters have defaults, and the defaults are values `POST /v1/links`
+takes. A `PATCH` replaces each field it names whole and is checked the
+same way, under a row lock, so a template is never stored inconsistent.
+
+**Applied at create.** `POST /v1/links` and imports name a template and
+give `params`. Before the request is validated, `TemplateSpec::apply`:
+
+1. checks the parameters: no unknown name, every required one given; each
+   value trimmed, lower-cased if the template says so, then 1 to
+   `max_length` characters without control characters and, if the
+   parameter lists values, one of them. An optional parameter not given
+   takes its default, or has no value;
+2. renders each UTM and query value, leaving out a value that uses a
+   parameter without a value (no `utm_content=bf-` for a missing variant),
+   and refuses one rendered past 512 bytes;
+3. adds the rendered parameters to `url`, every destination, every rule
+   URL and the fallback URL, UTM first and then the others by key, before
+   any fragment. A key the URL already has (compared decoded) is replaced,
+   or with `overwrite: false` kept and the template's skipped. The rest of
+   the query is kept byte for byte and added values are form-encoded;
+4. fills `redirect_type`, `health_check` and `conversion_window_days` from
+   the defaults where the request left them out.
+
+The expanded request then goes through `validate_create` like any other, so
+a template cannot make a link the API would refuse: a URL that grows past
+2,048 characters is refused as that URL. `params` without a template is
+refused, and so is a template the workspace does not have. An import reads
+each template it meets once per chunk, in the step's own transaction, and
+CSV files give the template in a `template` column and parameters in
+`param.<name>` columns; a row that fails is listed with the reason like any
+other.
+
+**Links do not point at their template.** What a template added is in the
+link's URLs, so changing or deleting a template changes no link and needs
+nothing rewritten or cached anew, and a link reads back exactly what
+redirects. Listing links by the template they came from belongs to tags
+and search.
+
+**Who.** Admins and owners write templates (403 for editors and viewers,
+like webhooks): a template decides what every link made from it carries.
+Anyone with `links:read` reads them, and anyone with `links:write` uses
+them. Templates live under row-level security like links, names are unique
+per workspace, a workspace holds at most 100 (the workspace row is locked
+while counting), and creating, changing and deleting one are in the audit
+log (`template.create`, `template.update`, `template.delete`) with the
+template before and after.
+
 ## QR codes
 
 `relink-core/src/qr.rs` encodes QR codes (ISO/IEC 18004:2015) and writes
@@ -2326,6 +2398,7 @@ and counts the clicks it could not write.
 | Version history | the newest 100 versions per link |
 | Conversions | attribution window 1 to 365 days; event 64 characters; `external_id` 128; value 0 to 10¹⁵ minor units; 5 minutes of clock skew either way |
 | Jobs | 10 queued or running per workspace; uploads up to 256 MiB (`RELINK_JOB_MAX_UPLOAD_MB`, 1 to 4,096), records up to 64 KiB, chunks of 500 records or 1 MiB; 100 failed rows kept per job; patches of 1 to 1,000 codes or every link; 5 failed steps in a row fail a job; kept 7 days after they finish (`RELINK_JOB_RETENTION_DAYS`) |
+| Templates | 100 per workspace; 16 parameters of up to 256 characters, 64 allowed values each; 16 query parameters besides the five UTM ones; values 512 bytes, as written and rendered |
 | Schedules | 20 pending per link; `run_at` within 10 years; due schedules looked for every second (`RELINK_SCHEDULE_POLL_MS`), 100 per query |
 | QR codes | byte mode, versions 1 to 40: 2,953 bytes at L, 2,331 at M, 1,663 at Q, 1,273 at H; quiet zone 0 to 16 modules (4 by default); 1 to 32 pixels per module (8 by default) |
 | Domain apps | 8 iOS and 8 Android apps per domain, 8 fingerprints per Android app; bundle ID 155 characters |

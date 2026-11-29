@@ -344,6 +344,91 @@
         }
       }
     },
+    "/v1/templates": {
+      "parameters": [{ "$ref": "#/components/parameters/Workspace" }],
+      "post": {
+        "summary": "Create a link template",
+        "operationId": "createTemplate",
+        "description": "A named recipe for links: the parameters a link made from it must or may give, value templates for the UTM parameters and other query parameters (text with {name} standing for a parameter's value), whether they replace a parameter a URL already has, and defaults for redirect_type, health_check and conversion_window_days. Needs the admin or owner role. Every parameter must be used and every {name} declared; a refused template is invalid_argument naming the field, such as parameters[1].default or utm.campaign. A workspace holds at most 100 templates (failed_precondition, 409); a name already taken is already_exists (409).",
+        "security": [{ "apiKey": ["links:write"] }, { "session": [] }],
+        "parameters": [{ "$ref": "#/components/parameters/Csrf" }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CreateTemplate" } } } },
+        "responses": {
+          "201": { "description": "Created.", "headers": { "Location": { "schema": { "type": "string" } } }, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Template" } } } },
+          "400": { "$ref": "#/components/responses/Error" },
+          "401": { "$ref": "#/components/responses/Error" },
+          "403": { "$ref": "#/components/responses/Error" },
+          "409": { "$ref": "#/components/responses/Error" },
+          "413": { "$ref": "#/components/responses/Error" },
+          "415": { "$ref": "#/components/responses/Error" },
+          "429": { "$ref": "#/components/responses/Error" },
+          "503": { "$ref": "#/components/responses/Error" }
+        }
+      },
+      "get": {
+        "summary": "List link templates",
+        "operationId": "listTemplates",
+        "description": "Every template of the workspace, by name.",
+        "security": [{ "apiKey": ["links:read"] }, { "session": [] }],
+        "responses": {
+          "200": { "description": "The templates.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TemplateList" } } } },
+          "401": { "$ref": "#/components/responses/Error" },
+          "403": { "$ref": "#/components/responses/Error" },
+          "429": { "$ref": "#/components/responses/Error" },
+          "503": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/v1/templates/{name}": {
+      "parameters": [{ "$ref": "#/components/parameters/TemplateName" }, { "$ref": "#/components/parameters/Workspace" }],
+      "get": {
+        "summary": "Get a link template",
+        "operationId": "getTemplate",
+        "security": [{ "apiKey": ["links:read"] }, { "session": [] }],
+        "responses": {
+          "200": { "description": "The template.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Template" } } } },
+          "401": { "$ref": "#/components/responses/Error" },
+          "403": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" },
+          "429": { "$ref": "#/components/responses/Error" },
+          "503": { "$ref": "#/components/responses/Error" }
+        }
+      },
+      "patch": {
+        "summary": "Change a link template",
+        "operationId": "updateTemplate",
+        "description": "Needs the admin or owner role. A field given replaces that field whole; absent fields are kept. The result is checked like a new template. Links already made from the template are not changed.",
+        "security": [{ "apiKey": ["links:write"] }, { "session": [] }],
+        "parameters": [{ "$ref": "#/components/parameters/Csrf" }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PatchTemplate" } } } },
+        "responses": {
+          "200": { "description": "The template as changed.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Template" } } } },
+          "400": { "$ref": "#/components/responses/Error" },
+          "401": { "$ref": "#/components/responses/Error" },
+          "403": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" },
+          "413": { "$ref": "#/components/responses/Error" },
+          "415": { "$ref": "#/components/responses/Error" },
+          "429": { "$ref": "#/components/responses/Error" },
+          "503": { "$ref": "#/components/responses/Error" }
+        }
+      },
+      "delete": {
+        "summary": "Delete a link template",
+        "operationId": "deleteTemplate",
+        "description": "Needs the admin or owner role. Links made from it keep what it added to their URLs.",
+        "security": [{ "apiKey": ["links:write"] }, { "session": [] }],
+        "parameters": [{ "$ref": "#/components/parameters/Csrf" }],
+        "responses": {
+          "204": { "description": "Deleted." },
+          "401": { "$ref": "#/components/responses/Error" },
+          "403": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" },
+          "429": { "$ref": "#/components/responses/Error" },
+          "503": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
     "/v1/webhooks": {
       "parameters": [{ "$ref": "#/components/parameters/Workspace" }],
       "post": {
@@ -516,7 +601,7 @@
       "post": {
         "summary": "Import links from a CSV or NDJSON file",
         "operationId": "createImport",
-        "description": "The body is the file, up to RELINK_JOB_MAX_UPLOAD_MB (256 MB by default; payload_too_large, 413), read as it arrives. A CSV file starts with a header naming its columns: url, and any of code, domain, redirect_type, expires_at (RFC 3339), max_clicks, enabled, health_check (true or false), fallback_url and conversion_window_days; short_url, version, created_at and updated_at, which an export writes, are skipped. Fields may be quoted (RFC 4180); an empty field is left out. Each NDJSON line is a CreateLink body. Blank lines are skipped and no record may be longer than 64 KiB. A malformed header, a record too long or an open quote refuses the whole upload (400) and stores nothing. Each record is then checked when the job reaches it, by the rules of POST /v1/links; one that fails is listed in the job's errors by number (1 is the first record after the header) and the rest still go in. A workspace has at most 10 jobs queued or running (failed_precondition, 409).",
+        "description": "The body is the file, up to RELINK_JOB_MAX_UPLOAD_MB (256 MB by default; payload_too_large, 413), read as it arrives. A CSV file starts with a header naming its columns: url, and any of code, domain, redirect_type, expires_at (RFC 3339), max_clicks, enabled, health_check (true or false), fallback_url, conversion_window_days, template (a link template of the workspace) and param.<name> for each of its parameters; short_url, version, created_at and updated_at, which an export writes, are skipped. Fields may be quoted (RFC 4180); an empty field is left out. Each NDJSON line is a CreateLink body. Blank lines are skipped and no record may be longer than 64 KiB. A malformed header, a record too long or an open quote refuses the whole upload (400) and stores nothing. Each record is then checked when the job reaches it, by the rules of POST /v1/links; one that fails is listed in the job's errors by number (1 is the first record after the header) and the rest still go in. A workspace has at most 10 jobs queued or running (failed_precondition, 409).",
         "security": [{ "apiKey": ["links:write"] }, { "session": [] }],
         "parameters": [{ "$ref": "#/components/parameters/Csrf" }],
         "requestBody": {
@@ -1025,6 +1110,7 @@
       "Code": { "name": "code", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[A-Za-z0-9_-]{3,64}$" } },
       "Domain": { "name": "domain", "in": "query", "required": false, "schema": { "type": "string", "maxLength": 253 }, "description": "The custom domain the code is on; absent for the default domain. A hostname the workspace does not have finds no link." },
       "Hostname": { "name": "hostname", "in": "path", "required": true, "schema": { "type": "string", "maxLength": 253 }, "description": "The domain's hostname, case-insensitive." },
+      "TemplateName": { "name": "name", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$" }, "description": "The template's name." },
       "WebhookId": { "name": "id", "in": "path", "required": true, "schema": { "type": "integer", "minimum": 1 }, "description": "The webhook endpoint's ID." },
       "JobId": { "name": "id", "in": "path", "required": true, "schema": { "type": "integer", "minimum": 1 }, "description": "The job's ID." },
       "DeliveryId": { "name": "delivery", "in": "path", "required": true, "schema": { "type": "integer", "minimum": 1 }, "description": "The delivery's ID, as the delivery log and the Relink-Delivery header show it." },
@@ -1221,7 +1307,9 @@
           "rules": { "type": "array", "maxItems": 32, "items": { "$ref": "#/components/schemas/Rule" }, "description": "Targeting rules, tried in order. A refused list is invalid_argument with the JSON path of the part at fault, such as rules[1].if.all[0].country[2]." },
           "app": { "$ref": "#/components/schemas/AppTargets" },
           "protection": { "$ref": "#/components/schemas/ProtectionInput" },
-          "conversion_window_days": { "type": "integer", "minimum": 1, "maximum": 365, "description": "Track conversions: every click carries a signed click id in the rl_cid query parameter, and conversions posted with it are attributed to the click for this many days." }
+          "conversion_window_days": { "type": "integer", "minimum": 1, "maximum": 365, "description": "Track conversions: every click carries a signed click id in the rl_cid query parameter, and conversions posted with it are attributed to the click for this many days." },
+          "template": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$", "description": "A link template of the workspace to make the link from. Its parameters are checked (invalid_argument naming the parameter, such as params.campaign, when a required one is missing, an unknown one is given or a value is too long or not allowed), its UTM and query parameters are added to url, every destination, every rule URL and fallback_url, and its defaults fill fields the request leaves out. A template the workspace does not have is invalid_argument." },
+          "params": { "type": "object", "maxProperties": 16, "additionalProperties": { "type": "string" }, "description": "The template's parameters by name. Needs template." }
         }
       },
       "ProtectionInput": {
@@ -1525,6 +1613,91 @@
           "enabled": { "type": "boolean" },
           "rotate_secret": { "type": "boolean", "default": false }
         }
+      },
+      "TemplateParameter": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$", "description": "Used as {name} in value templates." },
+          "required": { "type": "boolean", "default": true },
+          "default": { "type": "string", "description": "Optional parameters only: the value when none is given. Without one, a value template using the parameter is left out when it is not given." },
+          "values": { "type": "array", "minItems": 1, "maxItems": 64, "uniqueItems": true, "items": { "type": "string" }, "description": "When set, the only values accepted." },
+          "max_length": { "type": "integer", "minimum": 1, "maximum": 256, "default": 100, "description": "In characters, after trimming." }
+        }
+      },
+      "TemplateUtm": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Value templates for utm_source, utm_medium, utm_campaign, utm_term and utm_content: text with {name} for a parameter's value, at most 512 bytes rendered.",
+        "properties": {
+          "source": { "type": "string" },
+          "medium": { "type": "string" },
+          "campaign": { "type": "string" },
+          "term": { "type": "string" },
+          "content": { "type": "string" }
+        }
+      },
+      "TemplateDefaults": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Link fields filled in when a request made from the template leaves them out.",
+        "properties": {
+          "redirect_type": { "enum": [301, 302, 307, 308] },
+          "health_check": { "type": "boolean" },
+          "conversion_window_days": { "type": "integer", "minimum": 1, "maximum": 365 }
+        }
+      },
+      "CreateTemplate": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$" },
+          "description": { "type": "string", "maxLength": 200 },
+          "parameters": { "type": "array", "maxItems": 16, "items": { "$ref": "#/components/schemas/TemplateParameter" } },
+          "utm": { "$ref": "#/components/schemas/TemplateUtm" },
+          "query": { "type": "object", "maxProperties": 16, "additionalProperties": { "type": "string" }, "description": "Other query parameters, key to value template. Keys are 1 to 64 of A-Z, a-z, 0-9, _ . ~ -, not utm_* and not rl_cid." },
+          "overwrite": { "type": "boolean", "default": true, "description": "Replace a parameter a URL already has; false keeps the URL's." },
+          "lowercase": { "type": "boolean", "default": false, "description": "Lower-case every parameter value before it is checked and used." },
+          "defaults": { "$ref": "#/components/schemas/TemplateDefaults" }
+        }
+      },
+      "PatchTemplate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Each field given replaces the template's whole.",
+        "properties": {
+          "description": { "type": "string", "maxLength": 200 },
+          "parameters": { "type": "array", "maxItems": 16, "items": { "$ref": "#/components/schemas/TemplateParameter" } },
+          "utm": { "$ref": "#/components/schemas/TemplateUtm" },
+          "query": { "type": "object", "maxProperties": 16, "additionalProperties": { "type": "string" } },
+          "overwrite": { "type": "boolean" },
+          "lowercase": { "type": "boolean" },
+          "defaults": { "$ref": "#/components/schemas/TemplateDefaults" }
+        }
+      },
+      "Template": {
+        "type": "object",
+        "required": ["name", "description", "parameters", "utm", "query", "overwrite", "lowercase", "defaults", "created_by", "created_at", "updated_at"],
+        "properties": {
+          "name": { "type": "string" },
+          "description": { "type": "string" },
+          "parameters": { "type": "array", "items": { "$ref": "#/components/schemas/TemplateParameter" } },
+          "utm": { "$ref": "#/components/schemas/TemplateUtm" },
+          "query": { "type": "object", "additionalProperties": { "type": "string" } },
+          "overwrite": { "type": "boolean" },
+          "lowercase": { "type": "boolean" },
+          "defaults": { "$ref": "#/components/schemas/TemplateDefaults" },
+          "created_by": { "type": "string" },
+          "created_at": { "type": "string", "format": "date-time" },
+          "updated_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "TemplateList": {
+        "type": "object",
+        "required": ["templates"],
+        "properties": { "templates": { "type": "array", "items": { "$ref": "#/components/schemas/Template" } } }
       },
       "Webhook": {
         "type": "object",

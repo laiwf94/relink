@@ -704,6 +704,15 @@ async fn openapi_matches_the_router_and_responses() {
     .fetch_one(h.store.pool())
     .await
     .unwrap();
+    let (status, template) = h
+        .api(
+            Method::POST,
+            "/v1/templates",
+            &h.alice,
+            Some(json!({"name": "docs", "utm": {"source": "docs"}})),
+        )
+        .await;
+    assert_eq!(status, 201, "{template}");
     let schedule_body = format!(r#"{{"run_at":"{run_at}","url":"https://example.com/"}}"#);
     // A finished export for the routes that name a job, and a queued job no
     // worker takes (its lease is far off) to cancel.
@@ -754,6 +763,7 @@ async fn openapi_matches_the_router_and_responses() {
                 .replace("/schedules/{id}", &format!("/schedules/{schedule_id}"))
                 .replace("/webhooks/{id}", &format!("/webhooks/{webhook_id}"))
                 .replace("{delivery}", &delivery_id.to_string())
+                .replace("{name}", "docs")
                 .replace("/jobs/{id}/cancel", &format!("/jobs/{cancel_id}/cancel"))
                 .replace("/jobs/{id}", &format!("/jobs/{export_id}"))
         );
@@ -774,7 +784,9 @@ async fn openapi_matches_the_router_and_responses() {
                 r#"{"prefixes":["campaign"]}"#
             } else if path == "/v1/webhooks" {
                 r#"{"url":"https://hooks.relink-docs.net/two","events":["link.expired"]}"#
-            } else if path == "/v1/webhooks/{id}" {
+            } else if path == "/v1/templates" {
+                r#"{"name":"docs-two"}"#
+            } else if path == "/v1/templates/{name}" || path == "/v1/webhooks/{id}" {
                 r#"{"description":"docs"}"#
             } else if path.ends_with("/rollback") {
                 r#"{"version":1}"#
@@ -988,6 +1000,16 @@ async fn openapi_matches_the_router_and_responses() {
     let (_, list) = h.api(Method::GET, "/v1/domains", &h.alice, None).await;
     let keys: BTreeSet<String> = list.as_object().unwrap().keys().cloned().collect();
     assert_eq!(keys, schema_keys("DomainList"));
+    let (_, list) = h.api(Method::GET, "/v1/templates", &h.alice, None).await;
+    let keys: BTreeSet<String> = list.as_object().unwrap().keys().cloned().collect();
+    assert_eq!(keys, schema_keys("TemplateList"));
+    let keys: BTreeSet<String> = list["templates"][0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(keys, schema_keys("Template"));
     let (_, err) = h.api(Method::GET, "/v1/links/nope", &h.alice, None).await;
     let keys: BTreeSet<String> = err["error"].as_object().unwrap().keys().cloned().collect();
     assert_eq!(

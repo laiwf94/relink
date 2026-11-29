@@ -72,6 +72,19 @@ $ curl -s localhost:8080/v1/jobs/7 -H "Authorization: Bearer $KEY"
  "errors":[{"row":1873,"code":"already_exists","message":"this alias is already taken"},...],...}
 ```
 
+Admins write link templates (`/v1/templates`) that name the parameters a
+link must give, with their allowed values and defaults, and the UTM and
+other query parameters those values fill in. A link made from a template
+is refused unless its parameters pass, and gets the parameters on every
+URL it can send a visitor to, plus the template's defaults; imports name
+templates too.
+
+```console
+$ curl -s localhost:8080/v1/links -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+    -d '{"url":"https://example.com/sale","template":"newsletter","params":{"campaign":"Black Friday"}}'
+{"code":"Xk2c9Qa","destinations":[{"url":"https://example.com/sale?utm_source=newsletter&utm_medium=email&utm_campaign=black+friday&ref=nl",...}],...}
+```
+
 ```console
 $ curl -si localhost:8080/pricing | grep -i '^location'
 location: https://example.com/a?rl_cid=AQAAAAAAAAAHaUQx...

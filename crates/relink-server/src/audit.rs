@@ -162,6 +162,9 @@ pub enum Action {
     WebhookDelete,
     JobCreate,
     JobCancel,
+    TemplateCreate,
+    TemplateUpdate,
+    TemplateDelete,
 }
 
 impl Action {
@@ -194,6 +197,9 @@ impl Action {
             Action::WebhookDelete => "webhook.delete",
             Action::JobCreate => "job.create",
             Action::JobCancel => "job.cancel",
+            Action::TemplateCreate => "template.create",
+            Action::TemplateUpdate => "template.update",
+            Action::TemplateDelete => "template.delete",
         }
     }
 }

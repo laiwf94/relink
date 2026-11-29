@@ -43,6 +43,7 @@ use crate::resolver::{LinkSource, Resolver};
 use crate::schedule;
 use crate::session;
 use crate::store::{CHANGES_CHANNEL, DOMAINS_CHANGED, Db, DbConfig, parse_change};
+use crate::templates;
 use crate::tls::{self, Sealer, Tls, TlsListener};
 use crate::util::{now_ms, secure_random, stopped, utc_day};
 use crate::webhooks::{self, WebhookWorker};
@@ -232,6 +233,16 @@ pub fn public_router(app: Arc<App>) -> Router {
         .route(
             "/v1/domains/{hostname}/verify",
             post(domains::verify_domain),
+        )
+        .route(
+            "/v1/templates",
+            get(templates::list_templates).post(templates::create_template),
+        )
+        .route(
+            "/v1/templates/{name}",
+            get(templates::get_template)
+                .patch(templates::update_template)
+                .delete(templates::delete_template),
         )
         .route(
             "/v1/webhooks",

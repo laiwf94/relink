@@ -4,6 +4,7 @@
 //! Errors are always `{"error":{"code","message","request_id"}}` with a
 //! stable `code`.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -505,6 +506,12 @@ pub struct CreateLink {
     /// A verified custom domain of the workspace to create the link on;
     /// absent or null for the default domain.
     pub domain: Option<String>,
+    /// A link template of the workspace to make the link from
+    /// ([`crate::templates`]): its parameters are checked and its UTM and
+    /// query parameters added to every URL before the link is validated.
+    pub template: Option<String>,
+    /// The template's parameters, by name.
+    pub params: Option<BTreeMap<String, String>>,
 }
 
 /// Distinguishes "absent" (outer None) from "null" (Some(None)).
@@ -928,6 +935,14 @@ pub(crate) async fn validate_create(
     owner: String,
     req: CreateLink,
 ) -> Result<NewLink, ApiError> {
+    // Expanded by the caller (crate::templates); what is left was never
+    // expanded.
+    if req.template.is_some() {
+        return Err(ApiError::invalid("template: not expanded here"));
+    }
+    if req.params.is_some() {
+        return Err(ApiError::invalid("params: given without a template"));
+    }
     if let Some(alias) = &req.alias {
         validate_alias(alias).map_err(|e| ApiError::invalid(format!("alias: {e}")))?;
     }
@@ -980,8 +995,9 @@ pub(crate) async fn validate_create(
 pub async fn create_link(
     State(app): State<Arc<App>>,
     ws: Allowed<LinksWrite>,
-    StrictJson(req): StrictJson<CreateLink>,
+    StrictJson(mut req): StrictJson<CreateLink>,
 ) -> Result<Response, ApiError> {
+    crate::templates::expand(&ws.tenant(&app.db), &mut req).await?;
     let new = validate_create(&app, ws.principal.owner.clone(), req).await?;
     let link = ws
         .tenant(&app.db)
@@ -1512,6 +1528,11 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("get", "/v1/webhooks/{id}/deliveries"),
     ("get", "/v1/webhooks/{id}/deliveries/{delivery}"),
     ("post", "/v1/webhooks/{id}/deliveries/{delivery}/retry"),
+    ("post", "/v1/templates"),
+    ("get", "/v1/templates"),
+    ("get", "/v1/templates/{name}"),
+    ("patch", "/v1/templates/{name}"),
+    ("delete", "/v1/templates/{name}"),
     ("post", "/v1/jobs/import"),
     ("post", "/v1/jobs/export"),
     ("post", "/v1/jobs/patch"),

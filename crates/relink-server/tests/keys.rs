@@ -97,6 +97,11 @@ async fn call(h: &Harness, method: &str, path: &str, t: &Targets<'_>, key: &str)
             "url": "https://hooks.relink-docs.net/in", "events": ["health.changed"]
         })),
         ("patch", "/v1/webhooks/{id}") => Some(json!({"description": "scoped"})),
+        // A new name each time, so a second call is not a duplicate.
+        ("post", "/v1/templates") => Some(json!({
+            "name": format!("t{}", relink_server::code::random_code(8).to_lowercase())
+        })),
+        ("patch", "/v1/templates/{name}") => Some(json!({"description": "scoped"})),
         // The same each time: the first is recorded, the rest are 200
         // duplicates.
         ("post", "/v1/conversions") => Some(json!({"click_id": t.click_id, "event": "scoped"})),
@@ -117,6 +122,7 @@ async fn call(h: &Harness, method: &str, path: &str, t: &Targets<'_>, key: &str)
     let path = path
         .replace("{code}", t.code)
         .replace("{hostname}", HOST)
+        .replace("{name}", "scoped")
         .replace("/webhooks/{id}", &format!("/webhooks/{}", t.webhook))
         .replace("{delivery}", &t.delivery.to_string())
         .replace(
@@ -201,7 +207,7 @@ async fn every_route_requires_its_documented_scope() {
     }
     let documented: BTreeSet<Scope> = routes.iter().map(|r| r.2).collect();
     assert_eq!(documented.len(), 4, "every scope guards some route");
-    assert_eq!(routes.len(), 37);
+    assert_eq!(routes.len(), 42);
     // Deletion last, and the link's own last of all, so the other routes
     // still find the link.
     routes.sort_by_key(|(m, p, _)| (*m == "delete", p == "/v1/links/{code}"));
@@ -247,6 +253,15 @@ async fn every_route_requires_its_documented_scope() {
         .await;
     assert_eq!(status, 201, "{hook}");
     let webhook = hook["id"].as_i64().unwrap();
+    let (status, template) = h
+        .api(
+            Method::POST,
+            "/v1/templates",
+            &h.alice,
+            Some(json!({"name": "scoped"})),
+        )
+        .await;
+    assert_eq!(status, 201, "{template}");
     // Failed, so the retry route has something to retry each time; nothing
     // in this test sends to the endpoint.
     let delivery: i64 = sqlx::query_scalar(

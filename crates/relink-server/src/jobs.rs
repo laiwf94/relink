@@ -37,6 +37,7 @@
 //! jobs, or other workspaces'. A step that fails is retried after a backoff;
 //! [`MAX_FAILURES`] in a row fail the job.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -63,6 +64,7 @@ use crate::config::JobConfig;
 use crate::metrics::DbOp;
 use crate::server::App;
 use crate::store::{Db, DbError, StoredLink, api_columns, columns, link_key};
+use crate::templates::TemplateSpec;
 use crate::tenant::{Allowed, Edit, LinksRead, LinksWrite, Tenant};
 use crate::util::{fast_random, stopped};
 
@@ -471,13 +473,19 @@ pub enum Column {
     HealthCheck,
     FallbackUrl,
     ConversionWindowDays,
+    /// The link template to make the row's link from.
+    Template,
+    /// One of the template's parameters: `param.<name>`.
+    Param,
     /// A column of an export that an import has no use for.
     Ignored,
 }
 
-/// Columns an import takes, in the order an export writes them. `url` is
-/// the only one a file must have.
-pub const IMPORT_COLUMNS: [(&str, Column); 10] = [
+/// Columns an import takes, in the order an export writes them, and then
+/// `template` and any number of `param.<name>` columns for a link
+/// template's parameters ([`crate::templates`]). `url` is the only one a
+/// file must have.
+pub const IMPORT_COLUMNS: [(&str, Column); 11] = [
     ("code", Column::Code),
     ("domain", Column::Domain),
     ("url", Column::Url),
@@ -488,7 +496,11 @@ pub const IMPORT_COLUMNS: [(&str, Column); 10] = [
     ("health_check", Column::HealthCheck),
     ("fallback_url", Column::FallbackUrl),
     ("conversion_window_days", Column::ConversionWindowDays),
+    ("template", Column::Template),
 ];
+
+/// The prefix of a column that gives a template parameter.
+pub const PARAM_PREFIX: &str = "param.";
 
 /// Columns an export writes that an import skips.
 pub const IGNORED_COLUMNS: [&str; 4] = ["short_url", "version", "created_at", "updated_at"];
@@ -520,7 +532,8 @@ pub fn parse_header(record: &[u8]) -> Result<Vec<String>, String> {
         if column(name).is_none() {
             let known: Vec<&str> = IMPORT_COLUMNS.iter().map(|(n, _)| *n).collect();
             return Err(format!(
-                "the header names an unknown column {name:?}; the columns are {}",
+                "the header names an unknown column {name:?}; the columns are {} and \
+                 {PARAM_PREFIX}<name> for a template parameter",
                 known.join(", ")
             ));
         }
@@ -536,6 +549,12 @@ pub fn parse_header(record: &[u8]) -> Result<Vec<String>, String> {
 }
 
 fn column(name: &str) -> Option<Column> {
+    if name
+        .strip_prefix(PARAM_PREFIX)
+        .is_some_and(crate::templates::valid_param_name)
+    {
+        return Some(Column::Param);
+    }
     IMPORT_COLUMNS
         .iter()
         .find(|(n, _)| *n == name)
@@ -586,6 +605,13 @@ pub fn csv_row(columns: &[String], record: &[u8]) -> Result<CreateLink, String> 
             Column::FallbackUrl => req.fallback_url = Some(v.to_owned()),
             Column::ConversionWindowDays => {
                 req.conversion_window_days = Some(v.parse().map_err(|_| number("a number"))?)
+            }
+            Column::Template => req.template = Some(v.to_owned()),
+            Column::Param => {
+                let key = name[PARAM_PREFIX.len()..].to_owned();
+                req.params
+                    .get_or_insert_with(Default::default)
+                    .insert(key, v.to_owned());
             }
             Column::Ignored => {}
         }
@@ -1578,6 +1604,8 @@ impl JobWorker {
         let records = chunk_records(&data, format);
         let mut errors: Vec<RowError> = Vec::new();
         let mut created = Vec::new();
+        // The templates rows name, each read once per chunk.
+        let mut templates: HashMap<String, Option<TemplateSpec>> = HashMap::new();
         for (i, record) in records.iter().enumerate() {
             let row = first_row + i as i64;
             let fail = |code: &str, message: String| RowError {
@@ -1589,13 +1617,27 @@ impl JobWorker {
                 Format::Csv => csv_row(&columns, record),
                 Format::Ndjson => ndjson_row(record),
             };
-            let req = match parsed {
+            let mut req = match parsed {
                 Ok(r) => r,
                 Err(m) => {
                     errors.push(fail("invalid_argument", m));
                     continue;
                 }
             };
+            if let Some(name) = req.template.clone() {
+                if !templates.contains_key(&name) {
+                    let t = crate::templates::template_in(tx, &name).await?;
+                    templates.insert(name.clone(), t.map(|t| t.spec));
+                }
+                let expanded = match &templates[&name] {
+                    Some(spec) => spec.apply(&mut req),
+                    None => Err(crate::templates::unknown_template(&name)),
+                };
+                if let Err(m) = expanded {
+                    errors.push(fail("invalid_argument", m));
+                    continue;
+                }
+            }
             let new = match validate_create(&self.app, owner.clone(), req).await {
                 Ok(n) => n,
                 Err(e) => {

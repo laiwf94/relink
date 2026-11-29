@@ -16,7 +16,8 @@
 //! a password or consent page in front of a link; [`health`] probes
 //! destinations; [`webhooks`] tells a workspace's endpoints about link
 //! changes, expiries and health; [`jobs`] runs imports, exports and bulk
-//! patches in the background; [`kvsync`] publishes links for the edge; [`store`] is
+//! patches in the background; [`templates`] holds link templates and their
+//! UTM rules, applied when a link is created; [`kvsync`] publishes links for the edge; [`store`] is
 //! Postgres and [`server`] wires it together; [`cli`] parses the key
 //! commands. The rules shared with the edge come from `relink_core` and are
 //! re-exported below.
@@ -54,6 +55,7 @@ pub mod server;
 pub mod session;
 pub mod singleflight;
 pub mod store;
+pub mod templates;
 pub mod tenant;
 pub mod tls;
 pub mod trust;
