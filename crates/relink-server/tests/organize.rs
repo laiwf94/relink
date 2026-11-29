@@ -62,7 +62,10 @@ async fn links_are_tagged_filed_and_found() {
         .await;
     assert_eq!(link["tags"], json!(["launch", "q3", "été"]));
     assert_eq!(link["folder"], "Clients/Acme");
-    let plain = h.create(json!({"url": "https://example.org/"})).await;
+    // A fixed code: a random one could contain the text searched for.
+    let plain = h
+        .create(json!({"alias": "plain", "url": "https://example.org/"}))
+        .await;
     assert_eq!(plain["tags"], json!([]));
     assert_eq!(plain["folder"], Value::Null);
     let plain = plain["code"].as_str().unwrap().to_owned();
