@@ -246,6 +246,8 @@ pub fn link_state(link: &StoredLink) -> Value {
     let mut v = serde_json::to_value(&link.link).unwrap_or(Value::Null);
     if let Value::Object(m) = &mut v {
         m.insert("owner".into(), Value::String(link.owner.clone()));
+        m.insert("tags".into(), json!(link.tags));
+        m.insert("folder".into(), json!(link.folder));
         // App targets as written, not the compiled locations.
         match &link.app {
             Some(app) => {

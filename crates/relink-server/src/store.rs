@@ -37,7 +37,7 @@ macro_rules! columns {
         "id, code, owner, workspace_id, domain_id, destinations, destinations_version, redirect_status, \
          expires_at, max_clicks, geo_mode, geo_countries, fallback_url, enabled, health_check, \
          health_failures, health_checked_at, created_at, updated_at, rules, app, version, \
-         password_hash, password_attempts, consent, conversion_window_days"
+         password_hash, password_attempts, consent, conversion_window_days, tags, folder"
     };
 }
 pub(crate) use columns;
@@ -195,6 +195,10 @@ pub struct StoredLink {
     /// The number of the version in the link's history that it matches
     /// (src/schedule.rs).
     pub version: i32,
+    /// Tags, normalised ([`normalize_tags`]); organisation only.
+    pub tags: Vec<String>,
+    /// The folder the link is filed in ([`normalize_folder`]), if any.
+    pub folder: Option<String>,
 }
 
 impl std::ops::Deref for StoredLink {
@@ -232,6 +236,10 @@ pub struct NewLink {
     pub protection: Protection,
     /// Conversion tracking's attribution window in days, `None` for off.
     pub conversion_window_days: Option<u16>,
+    /// Tags, already normalised ([`normalize_tags`]).
+    pub tags: Vec<String>,
+    /// A folder, already normalised ([`normalize_folder`]).
+    pub folder: Option<String>,
     /// The verified custom domain (hostname) to create the link on, or
     /// `None` for the default domain.
     pub domain: Option<String>,
@@ -257,6 +265,10 @@ pub struct LinkPatch {
     pub protection: Option<ProtectionPatch>,
     /// A new attribution window, or `Some(None)` to stop tracking.
     pub conversion_window_days: Option<Option<u16>>,
+    /// The whole new tag list, normalised; empty removes the tags.
+    pub tags: Option<Vec<String>>,
+    /// A new folder, or `Some(None)` to take the link out of its folder.
+    pub folder: Option<Option<String>>,
 }
 
 /// A change to a link's [`Protection`]; each field as in [`LinkPatch`].
@@ -300,6 +312,113 @@ impl ProtectionPatch {
         }
         p
     }
+}
+
+/// Most tags a link may have.
+pub const MAX_TAGS: usize = 20;
+/// Longest tag, in characters.
+pub const MAX_TAG_CHARS: usize = 40;
+/// Longest folder name, in characters.
+pub const MAX_FOLDER_CHARS: usize = 64;
+/// Longest search text (`?q=`), in characters.
+pub const MAX_SEARCH_CHARS: usize = 100;
+/// Most tags one list request may filter by.
+pub const MAX_FILTER_TAGS: usize = 5;
+/// Most tags or folders `GET /v1/tags` and `/v1/folders` list.
+pub const MAX_LISTED: i64 = 1000;
+
+/// Checks one tag and returns it in stored form: trimmed and lower case.
+/// A tag is 1 to [`MAX_TAG_CHARS`] characters of letters, digits and
+/// `- _ . : / + #`, so it needs no quoting in a query string, a CSV field
+/// or a comma-separated list.
+pub fn normalize_tag(raw: &str) -> Result<String, String> {
+    let tag = raw.trim().to_lowercase();
+    if tag.is_empty() {
+        return Err("a tag cannot be empty".into());
+    }
+    if tag.chars().count() > MAX_TAG_CHARS {
+        return Err(format!("{tag:?} is longer than {MAX_TAG_CHARS} characters"));
+    }
+    if let Some(c) = tag
+        .chars()
+        .find(|c| !(c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/' | '+' | '#')))
+    {
+        return Err(format!(
+            "{tag:?} has {c:?}; a tag is letters, digits and - _ . : / + #"
+        ));
+    }
+    Ok(tag)
+}
+
+/// Checks a link's tags ([`normalize_tag`]) and returns them sorted, each
+/// once: `["Launch", "q3", "launch"]` is stored as `["launch", "q3"]`.
+pub fn normalize_tags<S: AsRef<str>>(raw: &[S]) -> Result<Vec<String>, String> {
+    let mut tags = raw
+        .iter()
+        .map(|t| normalize_tag(t.as_ref()))
+        .collect::<Result<Vec<_>, _>>()?;
+    tags.sort();
+    tags.dedup();
+    if tags.len() > MAX_TAGS {
+        return Err(format!("a link has at most {MAX_TAGS} tags"));
+    }
+    Ok(tags)
+}
+
+/// Checks a folder name and returns it trimmed: 1 to [`MAX_FOLDER_CHARS`]
+/// characters, no control characters. Case is kept, and folders match
+/// exactly. A `/` is an ordinary character: `clients/acme` is one folder.
+pub fn normalize_folder(raw: &str) -> Result<String, String> {
+    let folder = raw.trim();
+    if folder.is_empty() {
+        return Err("a folder name cannot be empty".into());
+    }
+    if folder.chars().count() > MAX_FOLDER_CHARS {
+        return Err(format!(
+            "a folder name is at most {MAX_FOLDER_CHARS} characters"
+        ));
+    }
+    if folder.chars().any(char::is_control) {
+        return Err("a folder name cannot have control characters".into());
+    }
+    Ok(folder.to_owned())
+}
+
+/// Which of a workspace's links a list returns. Every filter given must
+/// match; none given lists every link.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LinkFilter {
+    /// Links that have all of these tags (normalised).
+    pub tags: Vec<String>,
+    /// `Some(Some(f))` for links in folder `f`, `Some(None)` for links in
+    /// no folder.
+    pub folder: Option<Option<String>>,
+    /// A `LIKE` pattern ([`search_pattern`]) matched against the lower-cased
+    /// code and destination URLs.
+    pub search: Option<String>,
+}
+
+/// A `LIKE` pattern that finds `text` anywhere, with `%`, `_` and the
+/// escape character `\` in it taken literally. The database lower-cases
+/// the pattern as it does the text searched, so the match ignores case.
+pub fn search_pattern(text: &str) -> String {
+    let mut p = String::with_capacity(text.len() + 2);
+    p.push('%');
+    for c in text.chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            p.push('\\');
+        }
+        p.push(c);
+    }
+    p.push('%');
+    p
+}
+
+/// A tag or folder and how many links have it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct LabelCount {
+    pub name: String,
+    pub links: i64,
 }
 
 /// The columns a [`Protection`] is stored in: the hash, the attempt limit
@@ -1135,6 +1254,8 @@ impl Db {
             created_at: row.try_get("created_at")?,
             updated_at: row.try_get("updated_at")?,
             version: row.try_get("version")?,
+            tags: row.try_get("tags")?,
+            folder: row.try_get("folder")?,
         })
     }
 
@@ -2203,6 +2324,79 @@ pub(crate) const STATS_REFERRER: &str = "SELECT referrer_host AS value, sum(clic
 mod tests {
     use super::*;
     use crate::limiter::grant_size;
+
+    #[test]
+    fn tags_are_lower_case_sorted_and_unique() {
+        assert_eq!(
+            normalize_tags(&["Launch", " q3 ", "launch", "Été", "team/web", "a+b#1"]).unwrap(),
+            ["a+b#1", "launch", "q3", "team/web", "été"]
+        );
+        assert_eq!(normalize_tags::<&str>(&[]).unwrap(), Vec::<String>::new());
+        let longest = "x".repeat(MAX_TAG_CHARS);
+        assert_eq!(normalize_tag(&longest).unwrap(), longest);
+        // Characters, not bytes.
+        assert!(normalize_tag(&"é".repeat(MAX_TAG_CHARS)).is_ok());
+        for (raw, why) in [
+            ("", "a tag cannot be empty"),
+            ("  ", "a tag cannot be empty"),
+            (
+                "a,b",
+                "\"a,b\" has ','; a tag is letters, digits and - _ . : / + #",
+            ),
+            (
+                "two words",
+                "\"two words\" has ' '; a tag is letters, digits and - _ . : / + #",
+            ),
+            (
+                "100%",
+                "\"100%\" has '%'; a tag is letters, digits and - _ . : / + #",
+            ),
+        ] {
+            assert_eq!(normalize_tag(raw).unwrap_err(), why, "{raw:?}");
+        }
+        assert_eq!(
+            normalize_tag(&"x".repeat(MAX_TAG_CHARS + 1)).unwrap_err(),
+            format!("{:?} is longer than 40 characters", "x".repeat(41))
+        );
+        // Twenty distinct tags fit; duplicates do not count against it.
+        let twenty: Vec<String> = (0..MAX_TAGS).map(|i| format!("t{i}")).collect();
+        let mut with_dupes = twenty.clone();
+        with_dupes.extend(twenty.iter().map(|t| t.to_uppercase()));
+        assert_eq!(normalize_tags(&with_dupes).unwrap().len(), MAX_TAGS);
+        let mut too_many = twenty;
+        too_many.push("one-more".into());
+        assert_eq!(
+            normalize_tags(&too_many).unwrap_err(),
+            "a link has at most 20 tags"
+        );
+    }
+
+    #[test]
+    fn folders_keep_case_and_refuse_control_characters() {
+        assert_eq!(normalize_folder("  Clients/Acme ").unwrap(), "Clients/Acme");
+        assert_eq!(normalize_folder("Q3 launch").unwrap(), "Q3 launch");
+        assert!(normalize_folder(&"é".repeat(MAX_FOLDER_CHARS)).is_ok());
+        assert_eq!(
+            normalize_folder(" ").unwrap_err(),
+            "a folder name cannot be empty"
+        );
+        assert_eq!(
+            normalize_folder(&"x".repeat(MAX_FOLDER_CHARS + 1)).unwrap_err(),
+            "a folder name is at most 64 characters"
+        );
+        assert_eq!(
+            normalize_folder("a\nb").unwrap_err(),
+            "a folder name cannot have control characters"
+        );
+    }
+
+    #[test]
+    fn search_patterns_take_wildcards_literally() {
+        assert_eq!(search_pattern("spring"), "%spring%");
+        assert_eq!(search_pattern("50%_off"), "%50\\%\\_off%");
+        assert_eq!(search_pattern("a\\b"), "%a\\\\b%");
+        assert_eq!(search_pattern(""), "%%");
+    }
 
     #[test]
     fn change_payloads() {

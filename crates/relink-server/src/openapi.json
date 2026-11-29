@@ -131,11 +131,46 @@
         "security": [{ "apiKey": ["links:read"] }, { "session": [] }],
         "parameters": [
           { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 50 } },
-          { "name": "cursor", "in": "query", "schema": { "type": "string" }, "description": "next_cursor from the previous page." }
+          { "name": "cursor", "in": "query", "schema": { "type": "string" }, "description": "next_cursor from the previous page, with the same filters." },
+          { "name": "tag", "in": "query", "schema": { "type": "string" }, "description": "Up to 5 comma-separated tags, matched without regard to case: only links that have all of them." },
+          { "name": "folder", "in": "query", "schema": { "type": "string", "maxLength": 64 }, "description": "Only links in this folder, matched exactly; empty for links in no folder." },
+          { "name": "q", "in": "query", "schema": { "type": "string", "minLength": 1, "maxLength": 100 }, "description": "Only links whose code or a destination URL contains this text, ignoring case. Served by a trigram index from three characters on." }
         ],
         "responses": {
           "200": { "description": "A page of links.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/LinkList" } } } },
           "400": { "$ref": "#/components/responses/Error" },
+          "401": { "$ref": "#/components/responses/Error" },
+          "403": { "$ref": "#/components/responses/Error" },
+          "429": { "$ref": "#/components/responses/Error" },
+          "503": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/v1/tags": {
+      "parameters": [{ "$ref": "#/components/parameters/Workspace" }],
+      "get": {
+        "summary": "List the tags the workspace's links have",
+        "operationId": "listTags",
+        "description": "Every tag on at least one link, by name, with how many links have it; at most 1,000.",
+        "security": [{ "apiKey": ["links:read"] }, { "session": [] }],
+        "responses": {
+          "200": { "description": "The tags.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TagList" } } } },
+          "401": { "$ref": "#/components/responses/Error" },
+          "403": { "$ref": "#/components/responses/Error" },
+          "429": { "$ref": "#/components/responses/Error" },
+          "503": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/v1/folders": {
+      "parameters": [{ "$ref": "#/components/parameters/Workspace" }],
+      "get": {
+        "summary": "List the folders the workspace's links are in",
+        "operationId": "listFolders",
+        "description": "Every folder holding at least one link, by name, with how many links it holds; at most 1,000. A folder exists while a link is in it: move links with PATCH /v1/links/{code} or POST /v1/jobs/patch.",
+        "security": [{ "apiKey": ["links:read"] }, { "session": [] }],
+        "responses": {
+          "200": { "description": "The folders.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/FolderList" } } } },
           "401": { "$ref": "#/components/responses/Error" },
           "403": { "$ref": "#/components/responses/Error" },
           "429": { "$ref": "#/components/responses/Error" },
@@ -601,7 +636,7 @@
       "post": {
         "summary": "Import links from a CSV or NDJSON file",
         "operationId": "createImport",
-        "description": "The body is the file, up to RELINK_JOB_MAX_UPLOAD_MB (256 MB by default; payload_too_large, 413), read as it arrives. A CSV file starts with a header naming its columns: url, and any of code, domain, redirect_type, expires_at (RFC 3339), max_clicks, enabled, health_check (true or false), fallback_url, conversion_window_days, template (a link template of the workspace) and param.<name> for each of its parameters; short_url, version, created_at and updated_at, which an export writes, are skipped. Fields may be quoted (RFC 4180); an empty field is left out. Each NDJSON line is a CreateLink body. Blank lines are skipped and no record may be longer than 64 KiB. A malformed header, a record too long or an open quote refuses the whole upload (400) and stores nothing. Each record is then checked when the job reaches it, by the rules of POST /v1/links; one that fails is listed in the job's errors by number (1 is the first record after the header) and the rest still go in. A workspace has at most 10 jobs queued or running (failed_precondition, 409).",
+        "description": "The body is the file, up to RELINK_JOB_MAX_UPLOAD_MB (256 MB by default; payload_too_large, 413), read as it arrives. A CSV file starts with a header naming its columns: url, and any of code, domain, redirect_type, expires_at (RFC 3339), max_clicks, enabled, health_check (true or false), fallback_url, conversion_window_days, tags (comma-separated), folder, template (a link template of the workspace) and param.<name> for each of its parameters; short_url, version, created_at and updated_at, which an export writes, are skipped. Fields may be quoted (RFC 4180); an empty field is left out. Each NDJSON line is a CreateLink body. Blank lines are skipped and no record may be longer than 64 KiB. A malformed header, a record too long or an open quote refuses the whole upload (400) and stores nothing. Each record is then checked when the job reaches it, by the rules of POST /v1/links; one that fails is listed in the job's errors by number (1 is the first record after the header) and the rest still go in. A workspace has at most 10 jobs queued or running (failed_precondition, 409).",
         "security": [{ "apiKey": ["links:write"] }, { "session": [] }],
         "parameters": [{ "$ref": "#/components/parameters/Csrf" }],
         "requestBody": {
@@ -629,7 +664,7 @@
       "post": {
         "summary": "Export the workspace's links as CSV or NDJSON",
         "operationId": "createExport",
-        "description": "Every link of the workspace that exists when the job is made, or every one on domain, oldest first. CSV has the columns code, domain, short_url, url, redirect_type, expires_at, max_clicks, enabled, health_check, fallback_url, conversion_window_days, version, created_at and updated_at, with a link's first destination as url, and imports again as it is; each NDJSON line is the link as GET /v1/links/{code} shows it. GET /v1/jobs/{id}/output has the file once the job has succeeded, for RELINK_JOB_RETENTION_DAYS.",
+        "description": "Every link of the workspace that exists when the job is made, or every one on domain, oldest first. CSV has the columns code, domain, short_url, url, redirect_type, expires_at, max_clicks, enabled, health_check, fallback_url, conversion_window_days, tags (comma-separated), folder, version, created_at and updated_at, with a link's first destination as url, and imports again as it is; each NDJSON line is the link as GET /v1/links/{code} shows it. GET /v1/jobs/{id}/output has the file once the job has succeeded, for RELINK_JOB_RETENTION_DAYS.",
         "security": [{ "apiKey": ["links:read"] }, { "session": [] }],
         "parameters": [{ "$ref": "#/components/parameters/Csrf" }],
         "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CreateExport" } } } },
@@ -1308,6 +1343,8 @@
           "app": { "$ref": "#/components/schemas/AppTargets" },
           "protection": { "$ref": "#/components/schemas/ProtectionInput" },
           "conversion_window_days": { "type": "integer", "minimum": 1, "maximum": 365, "description": "Track conversions: every click carries a signed click id in the rl_cid query parameter, and conversions posted with it are attributed to the click for this many days." },
+          "tags": { "type": "array", "maxItems": 20, "items": { "type": "string", "minLength": 1, "maxLength": 40, "pattern": "^[\\p{L}\\p{N}_.:/+#-]+$" }, "description": "Tags to organise and filter links by: letters, digits and - _ . : / + #. Stored lower case, sorted and each once. Not part of the link's versions." },
+          "folder": { "type": "string", "minLength": 1, "maxLength": 64, "description": "A folder to file the link in. Trimmed; case is kept and a / is an ordinary character. Not part of the link's versions." },
           "template": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$", "description": "A link template of the workspace to make the link from. Its parameters are checked (invalid_argument naming the parameter, such as params.campaign, when a required one is missing, an unknown one is given or a value is too long or not allowed), its UTM and query parameters are added to url, every destination, every rule URL and fallback_url, and its defaults fill fields the request leaves out. A template the workspace does not have is invalid_argument." },
           "params": { "type": "object", "maxProperties": 16, "additionalProperties": { "type": "string" }, "description": "The template's parameters by name. Needs template." }
         }
@@ -1348,12 +1385,14 @@
           "rules": { "type": ["array", "null"], "maxItems": 32, "items": { "$ref": "#/components/schemas/Rule" }, "description": "Replaces the whole list; null or [] removes the rules." },
           "app": { "oneOf": [{ "$ref": "#/components/schemas/AppTargets" }, { "type": "null" }], "description": "Replaces the app targets; null or {} removes them." },
           "protection": { "oneOf": [{ "$ref": "#/components/schemas/ProtectionInput" }, { "type": "null" }], "description": "Changes the password and consent page field by field; null removes both. Not part of the link's versions, so a rollback leaves it as it is." },
-          "conversion_window_days": { "type": ["integer", "null"], "minimum": 1, "maximum": 365, "description": "A new attribution window; null stops tracking conversions." }
+          "conversion_window_days": { "type": ["integer", "null"], "minimum": 1, "maximum": 365, "description": "A new attribution window; null stops tracking conversions." },
+          "tags": { "type": ["array", "null"], "maxItems": 20, "items": { "type": "string", "minLength": 1, "maxLength": 40, "pattern": "^[\\p{L}\\p{N}_.:/+#-]+$" }, "description": "Replaces the whole tag list; null or [] removes the tags." },
+          "folder": { "type": ["string", "null"], "minLength": 1, "maxLength": 64, "description": "Moves the link to this folder; null takes it out of its folder." }
         }
       },
       "Link": {
         "type": "object",
-        "required": ["code", "domain", "short_url", "destinations", "redirect_type", "expires_at", "max_clicks", "geo", "fallback_url", "enabled", "health_check", "health_checked_at", "rules", "app", "protection", "conversion_window_days", "version", "created_at", "updated_at"],
+        "required": ["code", "domain", "short_url", "destinations", "redirect_type", "expires_at", "max_clicks", "geo", "fallback_url", "enabled", "health_check", "health_checked_at", "rules", "app", "protection", "conversion_window_days", "tags", "folder", "version", "created_at", "updated_at"],
         "properties": {
           "code": { "type": "string" },
           "domain": { "type": ["string", "null"], "description": "The custom domain the link is on; null for the default domain." },
@@ -1382,6 +1421,8 @@
           "app": { "oneOf": [{ "$ref": "#/components/schemas/AppTargets" }, { "type": "null" }], "description": "App targets, with store URLs normalised; null for none." },
           "protection": { "oneOf": [{ "$ref": "#/components/schemas/Protection" }, { "type": "null" }], "description": "The password (only that there is one) and consent page; null for none." },
           "conversion_window_days": { "type": ["integer", "null"], "description": "Days a conversion is attributed to a click; null when the link does not track conversions." },
+          "tags": { "type": "array", "items": { "type": "string" }, "description": "Tags, lower case and sorted; [] for none." },
+          "folder": { "type": ["string", "null"], "description": "The folder the link is in; null for none." },
           "version": { "type": "integer", "minimum": 1, "description": "The link's current version; see GET /v1/links/{code}/versions." },
           "created_at": { "type": "string", "format": "date-time" },
           "updated_at": { "type": "string", "format": "date-time" }
@@ -1393,6 +1434,28 @@
         "properties": {
           "links": { "type": "array", "items": { "$ref": "#/components/schemas/Link" } },
           "next_cursor": { "type": ["string", "null"] }
+        }
+      },
+      "LabelCount": {
+        "type": "object",
+        "required": ["name", "links"],
+        "properties": {
+          "name": { "type": "string" },
+          "links": { "type": "integer", "minimum": 1 }
+        }
+      },
+      "TagList": {
+        "type": "object",
+        "required": ["tags"],
+        "properties": {
+          "tags": { "type": "array", "items": { "$ref": "#/components/schemas/LabelCount" } }
+        }
+      },
+      "FolderList": {
+        "type": "object",
+        "required": ["folders"],
+        "properties": {
+          "folders": { "type": "array", "items": { "$ref": "#/components/schemas/LabelCount" } }
         }
       },
       "ClickBatch": {

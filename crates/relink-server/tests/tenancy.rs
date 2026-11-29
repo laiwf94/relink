@@ -46,6 +46,8 @@ fn new_link(owner: &str, alias: &str) -> NewLink {
         app: Default::default(),
         protection: Default::default(),
         conversion_window_days: None,
+        tags: Vec::new(),
+        folder: None,
         domain: None,
     }
 }
@@ -407,7 +409,7 @@ async fn tenant_queries_reach_only_their_workspace() {
     // Every query treats the other workspace's link as missing.
     assert_eq!(alice.link("bob1", None).await, Err(DbError::NotFound));
     let codes: Vec<String> = alice
-        .list_links(None, 10)
+        .list_links(&Default::default(), None, 10)
         .await
         .unwrap()
         .into_iter()
@@ -457,7 +459,14 @@ async fn tenant_queries_reach_only_their_workspace() {
         Err(DbError::Conflict)
     );
     assert_eq!(bob.delete_link("bob1", None).await.unwrap().id, b1.id);
-    assert_eq!(alice.list_links(None, 10).await.unwrap().len(), 2);
+    assert_eq!(
+        alice
+            .list_links(&Default::default(), None, 10)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
 }
 
 #[tokio::test]

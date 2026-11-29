@@ -195,6 +195,8 @@ impl App {
 pub fn public_router(app: Arc<App>) -> Router {
     let api = Router::new()
         .route("/v1/links", get(api::list_links).post(api::create_link))
+        .route("/v1/tags", get(api::list_tags))
+        .route("/v1/folders", get(api::list_folders))
         .route(
             "/v1/links/{code}",
             get(api::get_link)

@@ -127,6 +127,9 @@ impl LinkSpec {
             app: Some(self.app),
             protection: None,
             conversion_window_days: Some(self.conversion_window_days),
+            // Organisation, not part of a version: a rollback keeps them.
+            tags: None,
+            folder: None,
         }
     }
 }

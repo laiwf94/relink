@@ -349,11 +349,11 @@ async fn an_export_imports_again_into_another_workspace() {
     assert_eq!(
         lines[0],
         "code,domain,short_url,url,redirect_type,expires_at,max_clicks,enabled,health_check,\
-         fallback_url,conversion_window_days,version,created_at,updated_at"
+         fallback_url,conversion_window_days,tags,folder,version,created_at,updated_at"
     );
     assert!(
         lines[1].starts_with(&format!(
-            "lnk0,,{}/lnk0,\"https://example.com/0?a=1,2\",301,,5,true,false,,,1,",
+            "lnk0,,{}/lnk0,\"https://example.com/0?a=1,2\",301,,5,true,false,,,,,1,",
             h.app().cfg.public_base_url
         )),
         "{}",

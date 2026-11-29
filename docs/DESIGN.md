@@ -2237,6 +2237,90 @@ while counting), and creating, changing and deleting one are in the audit
 log (`template.create`, `template.update`, `template.delete`) with the
 template before and after.
 
+## Tags, folders and search
+
+Links carry tags and a folder so a workspace with a million of them can
+find its way around: `GET /v1/links` takes `tag=`, `folder=` and `q=`, and
+`GET /v1/tags` and `/v1/folders` list what is in use with link counts.
+`src/store.rs` checks the values and builds the filter; migration 0026
+adds the columns, the indexes and the function that applies them.
+
+**What they are.** A tag is 1 to 40 letters, digits and `- _ . : / + #`,
+stored lower case; a link has at most 20, kept sorted and each once, so
+`["Launch", "launch"]` is one tag. A folder is a name of 1 to 64
+characters without control characters, trimmed, matched exactly and with
+its case kept; `/` in it is an ordinary character. Both are plain columns
+(`tags text[]`, `folder text`): a tag or folder exists while some link has
+it, so there is nothing to create, rename or delete, and no row to keep in
+step. Moving many links is a bulk patch job (`{"folder": "Archive"}`).
+CSV imports and exports have `tags` (comma-separated) and `folder` columns.
+
+**Not part of a version.** Tags and folders organise links and change
+nothing about where a visitor goes, so `relink_link_spec` leaves them out:
+changing them records no version and a rollback keeps them. They are in
+the audit log's before and after, and in `link.updated` webhooks, which
+compare the link as the API shows it.
+
+**Filters.** Every filter given must match: `tag=a,b` is links with both
+(up to 5), `folder=X` links in X and `folder=` links in none, `q=` links
+whose code or a destination URL contains the text, ignoring case. `q` is a
+`LIKE` pattern with `%`, `_` and `\` escaped, over
+`relink_link_search_text(code, destinations)`: the lower-cased code and
+the URLs of the destinations array, never its JSON keys. Paging is the same
+keyset cursor as the unfiltered list, with the filters repeated.
+
+| Filter | Index |
+|---|---|
+| none | `links_workspace_id (workspace_id, id DESC)`, in order |
+| `folder` | `links_folder (workspace_id, folder, id DESC)`, in order |
+| `tag` | `links_tags`, GIN on `tags`, after an ordered read (below) |
+| `q` | `links_search`, GIN `gin_trgm_ops` on the search text, from three characters |
+
+**Why a function.** Under row-level security the planner uses a condition
+as an index condition only if its operator is leakproof, and `LIKE` and
+`@>` are not: as the tenant role, a tag or search filter reads every link
+of the workspace. `relink_filter_links` runs as the owner, which the
+policy does not bind, and restricts itself to `relink_current_workspace()`
+instead (nothing at all without one); only the tenant role may call it,
+and its `search_path` is pinned like the redirect functions'. It builds a
+statement holding only the predicates asked for, with every value bound,
+and it is planned for those values each time. It returns IDs; the list
+query reads the rows by primary key under the policy as before.
+
+**Tags and LIMIT.** Array statistics know only the most common elements,
+so the planner cannot tell a tag on half the links from one on none, and
+with `ORDER BY id DESC LIMIT` it walks the primary key hoping to meet
+matches early: right for a common tag, a scan of the whole workspace for
+one nobody has. So with tags the function first reads the newest 10,000
+candidates in order (through `links_folder` when a folder is given), which
+fills a page whenever the tag is common, and only if that falls short goes
+on below them through `links_tags`, sorting what it finds. A rare tag has
+few links to sort; the worst case is a common tag found only on old links.
+
+Measured on a 4-core container with Postgres 16 alongside, one million
+links in two workspaces of 500,000, 51 rows asked for as the tenant role,
+warm cache:
+
+| Request | Time |
+|---|---|
+| no filter | 1.5 ms |
+| `folder` (2% of links) | 1.7 ms |
+| `tag`, common (10%) / 1% / on no link | 2.1 / 6 to 9 / 8 to 13 ms |
+| `tag` on 30% of links, none among the newest 10,000 | 37 to 45 ms |
+| `q`, matching every link / none / 100 links | 2.7 / 2.0 / 56 to 77 ms |
+| `tag` + `folder` + `q` | 41 to 62 ms |
+
+The indexes there took 210 MB for the trigram index (random 32-character
+path segments; ordinary URLs repeat more trigrams), 5 MB for tags and
+24 MB for folders, beside 269 MB of table. Without the function the same
+tag or search requests took 350 to 400 ms, reading every row. The listings
+count with one pass over the workspace's links (`unnest(tags)`, and
+`links_folder` for folders) and return at most 1,000 names.
+
+`pg_trgm` ships with Postgres and is a trusted extension, so a database
+owner without superuser can install it; the migration does
+`CREATE EXTENSION IF NOT EXISTS pg_trgm`.
+
 ## QR codes
 
 `relink-core/src/qr.rs` encodes QR codes (ISO/IEC 18004:2015) and writes
@@ -2398,6 +2482,7 @@ and counts the clicks it could not write.
 | Version history | the newest 100 versions per link |
 | Conversions | attribution window 1 to 365 days; event 64 characters; `external_id` 128; value 0 to 10¹⁵ minor units; 5 minutes of clock skew either way |
 | Jobs | 10 queued or running per workspace; uploads up to 256 MiB (`RELINK_JOB_MAX_UPLOAD_MB`, 1 to 4,096), records up to 64 KiB, chunks of 500 records or 1 MiB; 100 failed rows kept per job; patches of 1 to 1,000 codes or every link; 5 failed steps in a row fail a job; kept 7 days after they finish (`RELINK_JOB_RETENTION_DAYS`) |
+| Tags and folders | 20 tags of 1 to 40 characters per link; folder names 1 to 64 characters; list filters of up to 5 tags and 100 characters of search text; 1,000 tags or folders listed |
 | Templates | 100 per workspace; 16 parameters of up to 256 characters, 64 allowed values each; 16 query parameters besides the five UTM ones; values 512 bytes, as written and rendered |
 | Schedules | 20 pending per link; `run_at` within 10 years; due schedules looked for every second (`RELINK_SCHEDULE_POLL_MS`), 100 per query |
 | QR codes | byte mode, versions 1 to 40: 2,953 bytes at L, 2,331 at M, 1,663 at Q, 1,273 at H; quiet zone 0 to 16 modules (4 by default); 1 to 32 pixels per module (8 by default) |

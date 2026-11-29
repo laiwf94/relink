@@ -40,7 +40,10 @@ use crate::live::{self, Refused};
 use crate::model::{Destination, GeoMode, GeoRule};
 use crate::server::App;
 use crate::session;
-use crate::store::{DbError, LinkPatch, NewLink, ProtectionPatch, Stats, StoredLink, link_key};
+use crate::store::{
+    self, DbError, LabelCount, LinkFilter, LinkPatch, NewLink, ProtectionPatch, Stats, StoredLink,
+    link_key,
+};
 use crate::tenant::{Allowed, LinksRead, LinksWrite, StatsRead};
 use crate::util::{fast_random, hex_decode, hex_encode, now_ms, utc_day};
 
@@ -503,6 +506,10 @@ pub struct CreateLink {
     /// Tracks conversions: every click carries a click id, and conversions
     /// are attributed to it for this many days ([`conversion`]).
     pub conversion_window_days: Option<u16>,
+    /// Tags to organise and filter links by ([`store::normalize_tags`]).
+    pub tags: Option<Vec<String>>,
+    /// A folder to file the link in ([`store::normalize_folder`]).
+    pub folder: Option<String>,
     /// A verified custom domain of the workspace to create the link on;
     /// absent or null for the default domain.
     pub domain: Option<String>,
@@ -550,6 +557,12 @@ pub struct PatchLink {
     /// A new attribution window; `null` stops tracking conversions.
     #[serde(default, deserialize_with = "nullable")]
     pub conversion_window_days: Option<Option<u16>>,
+    /// Replaces the whole tag list; `null` or `[]` removes the tags.
+    #[serde(default, deserialize_with = "nullable")]
+    pub tags: Option<Option<Vec<String>>>,
+    /// Moves the link to another folder; `null` takes it out of its folder.
+    #[serde(default, deserialize_with = "nullable")]
+    pub folder: Option<Option<String>>,
 }
 
 /// A link's password and consent page as the API takes them. On a `PATCH`
@@ -626,6 +639,10 @@ pub struct LinkView {
     /// Days a conversion is attributed to a click; `null` when the link
     /// does not track conversions.
     pub conversion_window_days: Option<u16>,
+    /// Tags, sorted; `[]` for none.
+    pub tags: Vec<String>,
+    /// The folder the link is in; `null` for none.
+    pub folder: Option<String>,
     /// The link's current version (`GET /v1/links/{code}/versions`).
     pub version: i32,
     pub created_at: DateTime<Utc>,
@@ -672,6 +689,8 @@ impl LinkView {
             app: link.app.clone(),
             protection: link.is_protected().then(|| link.protection.clone()),
             conversion_window_days: link.conversion_window_days,
+            tags: link.tags.clone(),
+            folder: link.folder.clone(),
             version: link.version,
             created_at: link.created_at,
             updated_at: link.updated_at,
@@ -690,6 +709,59 @@ struct LinkList {
 pub struct ListQuery {
     pub limit: Option<u32>,
     pub cursor: Option<String>,
+    /// Comma-separated tags; only links that have all of them.
+    pub tag: Option<String>,
+    /// Only links in this folder; empty for links in no folder.
+    pub folder: Option<String>,
+    /// Only links whose code or a destination URL contains this text,
+    /// ignoring case.
+    pub q: Option<String>,
+}
+
+impl ListQuery {
+    /// The filters this query asks for, checked. Errors name the parameter.
+    pub fn filter(&self) -> Result<LinkFilter, ApiError> {
+        let tags = match self.tag.as_deref() {
+            None => Vec::new(),
+            Some(list) => {
+                let tags = store::normalize_tags(&list.split(',').collect::<Vec<_>>())
+                    .map_err(|e| ApiError::invalid(format!("tag: {e}")))?;
+                if tags.len() > store::MAX_FILTER_TAGS {
+                    return Err(ApiError::invalid(format!(
+                        "tag: at most {} tags",
+                        store::MAX_FILTER_TAGS
+                    )));
+                }
+                tags
+            }
+        };
+        let folder = match self.folder.as_deref() {
+            None => None,
+            Some("") => Some(None),
+            Some(f) => Some(Some(
+                store::normalize_folder(f)
+                    .map_err(|e| ApiError::invalid(format!("folder: {e}")))?,
+            )),
+        };
+        let search = match self.q.as_deref() {
+            None => None,
+            Some(q) if q.trim().is_empty() => {
+                return Err(ApiError::invalid("q: cannot be empty"));
+            }
+            Some(q) if q.chars().count() > store::MAX_SEARCH_CHARS => {
+                return Err(ApiError::invalid(format!(
+                    "q: at most {} characters",
+                    store::MAX_SEARCH_CHARS
+                )));
+            }
+            Some(q) => Some(store::search_pattern(q.trim())),
+        };
+        Ok(LinkFilter {
+            tags,
+            folder,
+            search,
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -928,6 +1000,14 @@ fn validate_window(days: u16) -> Result<u16, ApiError> {
     }
 }
 
+fn validate_tags(tags: &[String]) -> Result<Vec<String>, ApiError> {
+    store::normalize_tags(tags).map_err(|e| ApiError::invalid(format!("tags: {e}")))
+}
+
+fn validate_folder(folder: &str) -> Result<String, ApiError> {
+    store::normalize_folder(folder).map_err(|e| ApiError::invalid(format!("folder: {e}")))
+}
+
 /// Validates a create request into the link it makes, created by `owner`.
 /// Shared by `POST /v1/links` and bulk imports (src/jobs.rs).
 pub(crate) async fn validate_create(
@@ -967,6 +1047,13 @@ pub(crate) async fn validate_create(
         .conversion_window_days
         .map(validate_window)
         .transpose()?;
+    let tags = req
+        .tags
+        .as_deref()
+        .map(validate_tags)
+        .transpose()?
+        .unwrap_or_default();
+    let folder = req.folder.as_deref().map(validate_folder).transpose()?;
     let protection = match req.protection {
         Some(p) => validate_protection(app, p, true)
             .await?
@@ -988,6 +1075,8 @@ pub(crate) async fn validate_create(
         app: app_link,
         protection,
         conversion_window_days,
+        tags,
+        folder,
         domain: domain_param(req.domain),
     })
 }
@@ -1040,11 +1129,12 @@ pub async fn list_links(
         None => None,
         Some(c) => Some(decode_cursor(c).ok_or_else(|| ApiError::invalid("cursor is not valid"))?),
     };
+    let filter = q.filter()?;
     // One extra row tells whether another page exists.
     let mut links = app
         .db
         .tenant(ws.id)
-        .list_links(before, i64::from(limit) + 1)
+        .list_links(&filter, before, i64::from(limit) + 1)
         .await?;
     let next_cursor = if links.len() > limit as usize {
         links.truncate(limit as usize);
@@ -1060,6 +1150,34 @@ pub async fn list_links(
         next_cursor,
     };
     Ok(json(StatusCode::OK, &body))
+}
+
+#[derive(Debug, Serialize)]
+struct TagList {
+    tags: Vec<LabelCount>,
+}
+
+#[derive(Debug, Serialize)]
+struct FolderList {
+    folders: Vec<LabelCount>,
+}
+
+/// `GET /v1/tags`: the workspace's tags with their link counts.
+pub async fn list_tags(
+    State(app): State<Arc<App>>,
+    ws: Allowed<LinksRead>,
+) -> Result<Response, ApiError> {
+    let tags = app.db.tenant(ws.id).list_tags().await?;
+    Ok(json(StatusCode::OK, &TagList { tags }))
+}
+
+/// `GET /v1/folders`: the workspace's folders with their link counts.
+pub async fn list_folders(
+    State(app): State<Arc<App>>,
+    ws: Allowed<LinksRead>,
+) -> Result<Response, ApiError> {
+    let folders = app.db.tenant(ws.id).list_folders().await?;
+    Ok(json(StatusCode::OK, &FolderList { folders }))
 }
 
 pub async fn get_link(
@@ -1118,6 +1236,14 @@ pub(crate) async fn validate_patch(app: &App, req: PatchLink) -> Result<LinkPatc
             .conversion_window_days
             .map(|w| w.map(validate_window).transpose())
             .transpose()?,
+        tags: req
+            .tags
+            .map(|t| validate_tags(&t.unwrap_or_default()))
+            .transpose()?,
+        folder: req
+            .folder
+            .map(|f| f.as_deref().map(validate_folder).transpose())
+            .transpose()?,
     };
     // Last, so a bad request costs no hash.
     patch.protection = match req.protection {
@@ -1136,6 +1262,8 @@ pub(crate) async fn validate_patch(app: &App, req: PatchLink) -> Result<LinkPatc
         && patch.rules.is_none()
         && patch.app.is_none()
         && patch.conversion_window_days.is_none()
+        && patch.tags.is_none()
+        && patch.folder.is_none()
         && patch
             .protection
             .as_ref()
@@ -1500,6 +1628,8 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("get", "/.well-known/acme-challenge/{token}"),
     ("post", "/v1/links"),
     ("get", "/v1/links"),
+    ("get", "/v1/tags"),
+    ("get", "/v1/folders"),
     ("get", "/v1/links/{code}"),
     ("patch", "/v1/links/{code}"),
     ("delete", "/v1/links/{code}"),

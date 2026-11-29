@@ -40,8 +40,9 @@ use crate::quota::{self, Usage};
 use crate::schedule::{self, Source};
 use crate::server::App;
 use crate::store::{
-    Bucket, DayStats, Db, DbError, LinkPatch, NewLink, STATS_COUNTRY, STATS_DEVICE, STATS_REFERRER,
-    STATS_TOP_N, Stats, StoredLink, api_columns, columns, geo_columns, protection_columns,
+    Bucket, DayStats, Db, DbError, LabelCount, LinkFilter, LinkPatch, MAX_LISTED, NewLink,
+    STATS_COUNTRY, STATS_DEVICE, STATS_REFERRER, STATS_TOP_N, Stats, StoredLink, api_columns,
+    columns, geo_columns, protection_columns,
 };
 use crate::webhooks::{self, Event};
 
@@ -391,9 +392,9 @@ impl<'a> Tenant<'a> {
             "INSERT INTO links (code, owner, destinations, redirect_status, expires_at, \
              max_clicks, geo_mode, geo_countries, fallback_url, enabled, health_check, \
              domain_id, rules, app, password_hash, password_attempts, consent, \
-             conversion_window_days) \
+             conversion_window_days, tags, folder) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, \
-             $15, $16, $17, $18) \
+             $15, $16, $17, $18, $19, $20) \
              ON CONFLICT DO NOTHING RETURNING ",
             api_columns!()
         ))
@@ -415,6 +416,8 @@ impl<'a> Tenant<'a> {
         .bind(attempts)
         .bind(consent)
         .bind(new.conversion_window_days.map(|d| d as i16))
+        .bind(&new.tags)
+        .bind(&new.folder)
         .fetch_optional(&mut **tx)
         .await?;
         // The code is taken on that domain. Nothing has been written yet,
@@ -442,9 +445,11 @@ impl<'a> Tenant<'a> {
         Ok(Ok(link))
     }
 
-    /// This workspace's links, newest first, after the cursor (a link ID).
+    /// This workspace's links that match `filter`, newest first, after
+    /// the cursor (a link ID).
     pub async fn list_links(
         &self,
+        filter: &LinkFilter,
         before_id: Option<i64>,
         limit: i64,
     ) -> Result<Vec<StoredLink>, DbError> {
@@ -452,15 +457,22 @@ impl<'a> Tenant<'a> {
             .db
             .timed(async {
                 let mut tx = self.begin().await?;
-                // The policy's own predicate on workspace_id, together with
-                // this order, walks the (workspace_id, id DESC) index.
+                // relink_filter_links (migration 0026) picks the IDs with
+                // the indexes each filter needs, which row-level security
+                // would keep this role from using; the rows are then read
+                // by primary key under the policy as usual.
                 let rows = sqlx::query(concat!(
                     "SELECT ",
                     api_columns!(),
-                    " FROM links WHERE ($1::bigint IS NULL OR id < $1) ORDER BY id DESC LIMIT $2"
+                    " FROM links WHERE id = ANY(ARRAY(\
+                     SELECT relink_filter_links($1, $2, $3, $4, $5, $6))) ORDER BY id DESC"
                 ))
                 .bind(before_id)
-                .bind(limit)
+                .bind(i32::try_from(limit).unwrap_or(i32::MAX))
+                .bind(&filter.tags)
+                .bind(filter.folder.is_some())
+                .bind(filter.folder.clone().flatten())
+                .bind(&filter.search)
                 .fetch_all(&mut *tx)
                 .await?;
                 tx.commit().await?;
@@ -471,6 +483,43 @@ impl<'a> Tenant<'a> {
             .map(|r| self.db.row_to_link(r))
             .collect::<Result<_, _>>()
             .map_err(DbError::from)
+    }
+
+    /// The tags this workspace's links have, by name, with how many links
+    /// have each; at most [`MAX_LISTED`].
+    pub async fn list_tags(&self) -> Result<Vec<LabelCount>, DbError> {
+        self.labels(
+            "SELECT t, count(*) FROM links, unnest(tags) AS t \
+             GROUP BY t ORDER BY t LIMIT $1",
+        )
+        .await
+    }
+
+    /// The folders this workspace's links are in, by name, with how many
+    /// links each holds; at most [`MAX_LISTED`]. Served by links_folder.
+    pub async fn list_folders(&self) -> Result<Vec<LabelCount>, DbError> {
+        self.labels(
+            "SELECT folder, count(*) FROM links WHERE folder IS NOT NULL \
+             GROUP BY folder ORDER BY folder LIMIT $1",
+        )
+        .await
+    }
+
+    async fn labels(&self, sql: &'static str) -> Result<Vec<LabelCount>, DbError> {
+        self.db
+            .timed(async {
+                let mut tx = self.begin().await?;
+                let rows: Vec<(String, i64)> = sqlx::query_as(sql)
+                    .bind(MAX_LISTED)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+                Ok(rows
+                    .into_iter()
+                    .map(|(name, links)| LabelCount { name, links })
+                    .collect())
+            })
+            .await
     }
 
     /// Applies `patch` to the link with `code` on `domain` in one
@@ -546,6 +595,12 @@ impl<'a> Tenant<'a> {
         if let Some(w) = patch.conversion_window_days {
             link.conversion_window_days = w;
         }
+        if let Some(t) = &patch.tags {
+            link.tags = t.clone();
+        }
+        if let Some(f) = &patch.folder {
+            link.folder = f.clone();
+        }
         let (geo_mode, geo_countries) = geo_columns(link.geo.as_ref());
         let (hash, attempts, consent) = protection_columns(&link.protection);
         let row = sqlx::query(concat!(
@@ -555,7 +610,8 @@ impl<'a> Tenant<'a> {
              redirect_status = $4, expires_at = $5, max_clicks = $6, geo_mode = $7, \
              geo_countries = $8, fallback_url = $9, enabled = $10, health_check = $11, \
              rules = $12, app = $13, password_hash = $14, password_attempts = $15, \
-             consent = $16, conversion_window_days = $17, updated_at = now() \
+             consent = $16, conversion_window_days = $17, tags = $18, folder = $19, \
+             updated_at = now() \
              WHERE id = $1 RETURNING ",
             api_columns!()
         ))
@@ -576,6 +632,8 @@ impl<'a> Tenant<'a> {
         .bind(attempts)
         .bind(consent)
         .bind(link.conversion_window_days.map(|d| d as i16))
+        .bind(&link.tags)
+        .bind(&link.folder)
         .fetch_one(&mut **tx)
         .await?;
         let mut updated = self.db.row_to_link(&row)?;

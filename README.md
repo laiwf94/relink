@@ -72,6 +72,18 @@ $ curl -s localhost:8080/v1/jobs/7 -H "Authorization: Bearer $KEY"
  "errors":[{"row":1873,"code":"already_exists","message":"this alias is already taken"},...],...}
 ```
 
+Links take tags and a folder, and the list filters by them and by text in
+the code or any destination URL, from a trigram index; `GET /v1/tags` and
+`/v1/folders` count what is in use.
+
+```console
+$ curl -s localhost:8080/v1/links -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+    -d '{"url":"https://example.com/sale","tags":["Launch","q4"],"folder":"Clients/Acme"}'
+{"code":"Pq3vT8s",...,"tags":["launch","q4"],"folder":"Clients/Acme",...}
+$ curl -s 'localhost:8080/v1/links?tag=launch&folder=Clients%2FAcme&q=example.com/sale' -H "Authorization: Bearer $KEY"
+{"links":[{"code":"Pq3vT8s",...}],"next_cursor":null}
+```
+
 Admins write link templates (`/v1/templates`) that name the parameters a
 link must give, with their allowed values and defaults, and the UTM and
 other query parameters those values fill in. A link made from a template

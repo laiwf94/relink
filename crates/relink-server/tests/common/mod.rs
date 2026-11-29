@@ -448,6 +448,8 @@ pub fn new_link_for(owner: &str, alias: &str) -> relink_server::store::NewLink {
         app: Default::default(),
         protection: Default::default(),
         conversion_window_days: None,
+        tags: Vec::new(),
+        folder: None,
         domain: None,
     }
 }

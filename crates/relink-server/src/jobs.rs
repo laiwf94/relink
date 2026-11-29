@@ -473,6 +473,9 @@ pub enum Column {
     HealthCheck,
     FallbackUrl,
     ConversionWindowDays,
+    /// Comma-separated tags.
+    Tags,
+    Folder,
     /// The link template to make the row's link from.
     Template,
     /// One of the template's parameters: `param.<name>`.
@@ -485,7 +488,7 @@ pub enum Column {
 /// `template` and any number of `param.<name>` columns for a link
 /// template's parameters ([`crate::templates`]). `url` is the only one a
 /// file must have.
-pub const IMPORT_COLUMNS: [(&str, Column); 11] = [
+pub const IMPORT_COLUMNS: [(&str, Column); 13] = [
     ("code", Column::Code),
     ("domain", Column::Domain),
     ("url", Column::Url),
@@ -496,6 +499,8 @@ pub const IMPORT_COLUMNS: [(&str, Column); 11] = [
     ("health_check", Column::HealthCheck),
     ("fallback_url", Column::FallbackUrl),
     ("conversion_window_days", Column::ConversionWindowDays),
+    ("tags", Column::Tags),
+    ("folder", Column::Folder),
     ("template", Column::Template),
 ];
 
@@ -506,7 +511,7 @@ pub const PARAM_PREFIX: &str = "param.";
 pub const IGNORED_COLUMNS: [&str; 4] = ["short_url", "version", "created_at", "updated_at"];
 
 /// The columns an export writes.
-pub const EXPORT_COLUMNS: [&str; 14] = [
+pub const EXPORT_COLUMNS: [&str; 16] = [
     "code",
     "domain",
     "short_url",
@@ -518,6 +523,8 @@ pub const EXPORT_COLUMNS: [&str; 14] = [
     "health_check",
     "fallback_url",
     "conversion_window_days",
+    "tags",
+    "folder",
     "version",
     "created_at",
     "updated_at",
@@ -606,6 +613,8 @@ pub fn csv_row(columns: &[String], record: &[u8]) -> Result<CreateLink, String> 
             Column::ConversionWindowDays => {
                 req.conversion_window_days = Some(v.parse().map_err(|_| number("a number"))?)
             }
+            Column::Tags => req.tags = Some(v.split(',').map(|t| t.trim().to_owned()).collect()),
+            Column::Folder => req.folder = Some(v.to_owned()),
             Column::Template => req.template = Some(v.to_owned()),
             Column::Param => {
                 let key = name[PARAM_PREFIX.len()..].to_owned();
@@ -646,6 +655,8 @@ pub fn export_csv_line(out: &mut Vec<u8>, link: &StoredLink, base_url: &str) {
             view.health_check.to_string(),
             opt(view.fallback_url),
             opt(view.conversion_window_days.map(|d| d.to_string())),
+            view.tags.join(","),
+            opt(view.folder),
             view.version.to_string(),
             view.created_at.to_rfc3339(),
             view.updated_at.to_rfc3339(),
@@ -2352,6 +2363,17 @@ mod tests {
         assert_eq!(req.health_check, Some(true));
         assert_eq!(req.fallback_url.as_deref(), Some("https://f.test/"));
         assert_eq!(req.conversion_window_days, Some(30));
+        let organised = csv_row(
+            &["url".to_owned(), "tags".to_owned(), "folder".to_owned()],
+            b"https://x.test/,\"Spring, launch\",Clients/Acme",
+        )
+        .unwrap();
+        assert_eq!(
+            organised.tags,
+            Some(vec!["Spring".to_owned(), "launch".to_owned()]),
+            "normalised when the row is validated, like a create"
+        );
+        assert_eq!(organised.folder.as_deref(), Some("Clients/Acme"));
         let empty = csv_row(&columns, b",https://x.test/,,,,,,,,,").unwrap();
         assert_eq!(empty.alias, None);
         assert_eq!(empty.enabled, None);

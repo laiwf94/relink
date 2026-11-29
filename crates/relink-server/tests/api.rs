@@ -907,6 +907,18 @@ async fn openapi_matches_the_router_and_responses() {
         .await;
     let keys: BTreeSet<String> = log.as_object().unwrap().keys().cloned().collect();
     assert_eq!(keys, schema_keys("DeliveryList"));
+    h.create(json!({"url": "https://example.com/", "tags": ["docs"], "folder": "Docs"}))
+        .await;
+    for (path, list, item) in [
+        ("/v1/tags", "TagList", "tags"),
+        ("/v1/folders", "FolderList", "folders"),
+    ] {
+        let (_, body) = h.api(Method::GET, path, &h.alice, None).await;
+        let keys: BTreeSet<String> = body.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(keys, schema_keys(list), "{path}");
+        let keys: BTreeSet<String> = body[item][0].as_object().unwrap().keys().cloned().collect();
+        assert_eq!(keys, schema_keys("LabelCount"), "{path}");
+    }
     // The link the routes used is deleted by now: another one.
     let tracked = h
         .create(json!({"url": "https://example.com/", "conversion_window_days": 1}))

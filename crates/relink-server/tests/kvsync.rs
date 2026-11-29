@@ -154,6 +154,8 @@ async fn reconciliation_repairs_drift() {
                 app: Default::default(),
                 protection: Default::default(),
                 conversion_window_days: None,
+                tags: Vec::new(),
+                folder: None,
                 domain: None,
             },
             7,
