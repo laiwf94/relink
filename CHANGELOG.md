@@ -5,6 +5,96 @@ issue has the details of every task.
 
 ## Unreleased
 
+### Week 5 (2026-11-30 to 2026-12-06): webhooks, conversions, bulk jobs, QR codes, templates and search (#26)
+
+Added:
+
+- **Webhooks** (`src/webhooks.rs`, migration 0022). Workspace admins
+  register up to 50 endpoints under `/v1/webhooks` for `link.created`,
+  `link.updated` (with `changed` and `previous`), `link.expired` (once per
+  expiry) and `health.changed`. Each event is queued in the transaction
+  that makes the change and delivered at least once by workers that claim
+  rows with `SKIP LOCKED`. Requests are signed
+  `Relink-Signature: t=<unix>,v1=<HMAC-SHA256>` under a `whsec_` secret
+  shown only at creation and rotation, and `webhooks::verify` is the
+  receiver's check. Anything but a 2xx is retried after
+  `base * 2^(n-1)`, capped and jittered (7 to 15 hours over 12 tries by
+  default). Every try is logged; `GET /v1/webhooks/{id}/deliveries` reads
+  the log and `POST .../retry` retries a failed delivery. URLs must be
+  https on a public host, behind the health checker's SSRF defences.
+- **Conversions** (`src/conversions.rs`, migration 0023). A link with
+  `conversion_window_days` appends a signed 48-character `rl_cid` to each
+  redirect, minted alike at the origin and the edge with nothing written
+  per click. `POST /v1/conversions`, with a key that holds only the new
+  `conversions:write` scope, attributes a conversion to the click, its URL
+  and its A/B variant or rule, once per `external_id` or per click.
+  `GET /v1/links/{code}/conversions` adds them up per destination with
+  value totals per currency. Minting an id costs 0.32 µs, and a cached
+  redirect with one takes 1.59 µs against 1.03 µs.
+- **Bulk jobs** (`src/jobs.rs`, migration 0024). `POST /v1/jobs/import`
+  takes CSV or NDJSON of up to 256 MB, chunked as it arrives; each row is
+  created like `POST /v1/links` and failed rows are named with their
+  reason. `POST /v1/jobs/export` writes CSV or NDJSON to download, and
+  `POST /v1/jobs/patch` applies one change to up to 1,000 codes or every
+  link. `GET /v1/jobs/{id}` shows progress. Workers share jobs under
+  leases, take turns, and commit each step with its cursor, so a lost
+  worker's job finishes elsewhere with every row done once. A million-row
+  CSV imports in 775 s (about 1,290 links/s) and exports in 8 s, under
+  24 MB RSS.
+- **QR codes.** `relink_core::qr` is an ISO/IEC 18004 encoder: byte mode,
+  versions 1 to 40, levels L, M, Q and H, and mask scoring. It has an SVG
+  writer and a PNG writer with stored deflate and no dependencies, and is
+  checked module for module against an independent encoder. A short
+  link's code encodes in 52 µs, its SVG in 14 µs and its PNG in 32 µs.
+  `GET /v1/links/{code}/qr` serves a link's short URL as SVG or PNG, with
+  the level, quiet zone, scale and colours as options.
+- **Link templates** (`src/templates.rs`, migration 0025). Admins write up
+  to 100 templates under `/v1/templates`. A template declares parameters
+  (required or with a default, allowed values, a maximum length), UTM and
+  other query values made from them, and defaults for the redirect type,
+  health checks and conversion window. `POST /v1/links` and imports take
+  `template` and `params`; a missing or bad parameter is a 400 naming it,
+  and the values go on every URL the link can send a visitor to.
+- **Tags, folders and search** (migration 0026). Links take up to 20 tags
+  and a folder. `GET /v1/links` filters by `tag`, `folder` and `q`, a
+  case-insensitive substring of the code or a destination URL, from a
+  `pg_trgm` index. `GET /v1/tags` and `/v1/folders` count what is in use.
+  A security-definer function lets those filters use their indexes under
+  row-level security: 2 to 77 ms for search at 500,000 links per
+  workspace.
+- **End to end.** `tests/integrations.rs` walks the week on two instances:
+  - a template and an import of 200 links through it, with one bad row
+    named and the progress read at the other instance
+  - a signed `link.created` for every link, a refused try delivered again
+    unchanged, and a delivery log with every delivery
+  - the filters and counts, alike at both instances
+  - conversions for forty A/B clicks attributed to each variant, counted
+    once
+  - a bulk patch and an expiry announced as webhooks
+  - QR codes byte for byte the encoder's own
+  - an export with tags and folders
+  - another workspace seeing none of it
+
+  `examples/demo.sh` has a new step 9 showing the same from the command
+  line.
+
+Changed:
+
+- Inserting a link is `ON CONFLICT DO NOTHING`, so an import step needs no
+  savepoint per row.
+- The health checker's literal and blocked-host checks are shared helpers,
+  used by webhooks too.
+- CI's Postgres no longer checkpoints during the test and coverage runs
+  (#86).
+
+Fixed:
+
+- url 2.5.9 is pinned for RUSTSEC-2026-0592 (#87).
+- A destination host with several final dots passed the non-public host
+  check, and `.alt` is now refused (#88).
+- A hostname's final dots are counted after IDNA mapping, so an ignored
+  character cannot hide a second one (#85).
+
 ### Week 4 (2026-11-23 to 2026-11-29): raw events, HyperLogLog++, the query API, bots and live clicks (#25)
 
 Added:

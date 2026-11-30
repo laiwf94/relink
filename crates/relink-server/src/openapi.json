@@ -963,6 +963,36 @@
         }
       }
     },
+    "/v1/links/{code}/qr": {
+      "parameters": [{ "$ref": "#/components/parameters/Code" }, { "$ref": "#/components/parameters/Workspace" }, { "$ref": "#/components/parameters/Domain" }],
+      "get": {
+        "summary": "The link's QR code",
+        "operationId": "getLinkQr",
+        "security": [{ "apiKey": ["links:read"] }, { "session": [] }],
+        "description": "The link's short_url as a QR code (ISO/IEC 18004, byte mode), in the smallest version that holds it at the level asked for. A scan is an ordinary visit to the short URL, so the code keeps working when the link's destinations change. SVG is one path of dark modules over a background rect; PNG is a 1-bit image. Cached privately for 5 minutes.",
+        "parameters": [
+          { "name": "format", "in": "query", "schema": { "type": "string", "enum": ["svg", "png"], "default": "svg" } },
+          { "name": "ec", "in": "query", "schema": { "type": "string", "enum": ["L", "M", "Q", "H", "l", "m", "q", "h"], "default": "M" }, "description": "Error-correction level: about 7, 15, 25 or 30% of the symbol can be lost." },
+          { "name": "border", "in": "query", "schema": { "type": "integer", "minimum": 0, "maximum": 16, "default": 4 }, "description": "Quiet zone in modules. Scanners want 4." },
+          { "name": "scale", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 32, "default": 8 }, "description": "Pixels per module: the PNG's resolution and the SVG's width and height." },
+          { "name": "dark", "in": "query", "schema": { "type": "string", "pattern": "^#([0-9A-Fa-f]{3}|[0-9A-Fa-f]{6})$", "default": "#000000" } },
+          { "name": "light", "in": "query", "schema": { "type": "string", "pattern": "^#([0-9A-Fa-f]{3}|[0-9A-Fa-f]{6})$", "default": "#ffffff" }, "description": "Must differ from dark." }
+        ],
+        "responses": {
+          "200": {
+            "description": "The symbol.",
+            "headers": { "Content-Disposition": { "schema": { "type": "string" } } },
+            "content": { "image/svg+xml": { "schema": { "type": "string" } }, "image/png": { "schema": { "type": "string", "contentEncoding": "binary" } } }
+          },
+          "400": { "$ref": "#/components/responses/Error" },
+          "401": { "$ref": "#/components/responses/Error" },
+          "403": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" },
+          "429": { "$ref": "#/components/responses/Error" },
+          "503": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
     "/v1/links/{code}/live": {
       "parameters": [{ "$ref": "#/components/parameters/Code" }, { "$ref": "#/components/parameters/Workspace" }, { "$ref": "#/components/parameters/Domain" }],
       "get": {

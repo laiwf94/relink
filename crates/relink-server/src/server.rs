@@ -205,6 +205,7 @@ pub fn public_router(app: Arc<App>) -> Router {
         )
         .route("/v1/links/{code}/stats", get(api::link_stats))
         .route("/v1/links/{code}/live", get(api::link_live))
+        .route("/v1/links/{code}/qr", get(crate::qr::link_qr))
         .route(
             "/v1/links/{code}/conversions",
             get(conversions::link_conversions),

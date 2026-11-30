@@ -1635,6 +1635,7 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("delete", "/v1/links/{code}"),
     ("get", "/v1/links/{code}/stats"),
     ("get", "/v1/links/{code}/live"),
+    ("get", "/v1/links/{code}/qr"),
     ("get", "/v1/links/{code}/conversions"),
     ("post", "/v1/conversions"),
     ("get", "/v1/links/{code}/versions"),

@@ -2374,6 +2374,61 @@ pixel with the symbol.
 it scoring the eight masks; its SVG takes about 15 µs and its PNG about
 30 µs. A version 40 symbol takes about 3 ms (`cargo bench --bench hot_path -- qr_`).
 
+**Serving.** `GET /v1/links/{code}/qr` (in `src/qr.rs` of the server, with
+`links:read`) draws the link's `short_url`, on its custom domain when it
+has one, exactly as the link's view gives it. It asks for `format` (`svg`
+by default or `png`), `ec` (M by default), `border`, `scale`, `dark` and
+`light`; a bad option is 400 before the link is looked up, and dark equal
+to light is refused because nothing could scan it. The symbol holds only
+the short URL, so a scan is an ordinary click that goes through targeting,
+A/B, limits and analytics like any other, and the printed code keeps
+working when the link's destinations change. The answer is cached
+privately for five minutes, so a deleted link stops answering soon, and
+carries `nosniff` and a `default-src 'none'; sandbox` policy, so an SVG
+opened on its own runs nothing. Nothing is stored: a short link's code is
+drawn in well under a millisecond.
+
+## Integrations, start to finish
+
+Week 5's parts meet when a team runs a campaign through them, as
+`tests/integrations.rs` does on two instances sharing one database:
+
+1. **Template.** An admin writes `spring`, whose `campaign` parameter is
+   required, with UTM values made from the parameters and a 7-day
+   conversion window as a default.
+2. **Import.** 200 links and an A/B link, each with tags and a folder, plus
+   one row missing the campaign, go up as NDJSON at one instance. Either
+   instance's worker runs the job, and its progress is read at the other.
+   Every good row is created through the template, with its UTM values on
+   every destination, and the bad row is listed by number with
+   `params.campaign: required by the template`.
+3. **Webhooks.** Each created link is a signed `link.created`, written in
+   the transaction that made it. The receiver refuses the first try, which
+   comes again with the same body and event id. The delivery log lists all
+   201 as delivered, the refused one with two tries.
+4. **Search.** The tag, folder and text filters, alone and together and
+   across pages, and the tag and folder counts answer alike at both
+   instances.
+5. **Conversions.** Forty clicks on the A/B link at one instance each
+   carry an `rl_cid`. Purchases posted at the other, some clicks buying
+   twice under two order numbers, are attributed to the click's URL and
+   variant. A repeated order is a duplicate, and the per-destination
+   stats add up to what was posted.
+6. **Bulk patch and expiry.** A bulk patch moves ten links to another
+   folder, each move a `link.updated` with `changed: ["folder"]`. An expiry
+   set by PATCH is announced once as `link.expired`.
+7. **QR codes.** The link's SVG and PNG, with options, are byte for byte
+   the encoder's own drawing of its short URL.
+8. **Export.** An NDJSON export carries every link with its tags and
+   folder.
+9. **Isolation.** Another workspace sees none of the links, tags, webhooks,
+   templates, jobs or conversions, cannot draw the QR code, and cannot post
+   a conversion for the campaign's clicks.
+
+Step 9 of `examples/demo.sh` shows the same from the command line, against
+a webhook endpoint that does not exist, so its delivery log shows the tries
+failing and being retried.
+
 ## Health checks and SSRF
 
 The worker claims due links with `FOR NO KEY UPDATE SKIP LOCKED`, so several
@@ -2485,7 +2540,7 @@ and counts the clicks it could not write.
 | Tags and folders | 20 tags of 1 to 40 characters per link; folder names 1 to 64 characters; list filters of up to 5 tags and 100 characters of search text; 1,000 tags or folders listed |
 | Templates | 100 per workspace; 16 parameters of up to 256 characters, 64 allowed values each; 16 query parameters besides the five UTM ones; values 512 bytes, as written and rendered |
 | Schedules | 20 pending per link; `run_at` within 10 years; due schedules looked for every second (`RELINK_SCHEDULE_POLL_MS`), 100 per query |
-| QR codes | byte mode, versions 1 to 40: 2,953 bytes at L, 2,331 at M, 1,663 at Q, 1,273 at H; quiet zone 0 to 16 modules (4 by default); 1 to 32 pixels per module (8 by default) |
+| QR codes | byte mode, versions 1 to 40: 2,953 bytes at L, 2,331 at M, 1,663 at Q, 1,273 at H; quiet zone 0 to 16 modules (4 by default); 1 to 32 pixels per module (8 by default); `GET /v1/links/{code}/qr` cached privately for 5 minutes |
 | Domain apps | 8 iOS and 8 Android apps per domain, 8 fingerprints per Android app; bundle ID 155 characters |
 | Alias | 3 to 64 of `[A-Za-z0-9_-]`, alphanumeric at both ends |
 | Generated code | 7 base62 characters by default (4 to 32); collisions retried 5 times |

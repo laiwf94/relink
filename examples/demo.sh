@@ -10,9 +10,12 @@
 # consent page and a preview, then clicks from people, a crawler and a link
 # preview watched live over server-sent events and counted by the analytics
 # query API (bots left out unless asked for) and in the raw events'
-# monthly partition, then stops Postgres to show redirects still being
-# served from memory while writes fail cleanly, and finally restarts
-# Postgres to show recovery.
+# monthly partition, then a campaign through the integrations: a webhook
+# with its delivery log, a link template, a bulk import of a thousand
+# links with tags and a folder, search, conversions attributed to an A/B
+# link's variants, a bulk patch and QR codes, then stops Postgres to show
+# redirects still being served from memory while writes fail cleanly, and
+# finally restarts Postgres to show recovery.
 #
 # Needs: docker, cargo, curl, python3. Uses ports 18080, 19090 and 55432 by
 # default (RELINK_DEMO_PORT, RELINK_DEMO_ADMIN_PORT, RELINK_DEMO_PG_PORT),
@@ -47,6 +50,13 @@ export RELINK_REGION_HEADER=cf-region-code
 export RELINK_CLIENT_IP_HEADER=x-forwarded-for
 # Custom domains are proved against the demo's own DNS server.
 export RELINK_DNS_SERVERS="127.0.0.1:$DNS_PORT"
+# Step 9's webhook endpoint does not exist, so its deliveries fail; retry
+# them within seconds rather than the default half a minute.
+export RELINK_WEBHOOK_POLL_MS=200
+export RELINK_WEBHOOK_RETRY_BASE_MS=500
+export RELINK_WEBHOOK_RETRY_MAX_MS=2000
+export RELINK_WEBHOOK_TIMEOUT_MS=2000
+export RELINK_JOB_POLL_MS=100
 
 cleanup() {
   [ -n "$RELINK_PID" ] && kill "$RELINK_PID" 2>/dev/null && wait "$RELINK_PID" 2>/dev/null || true
@@ -286,7 +296,98 @@ echo "   raw events (partition, events, bots, with a visitor hash):"
 docker exec "$PG_NAME" psql -U postgres -tAF ' ' -c "SELECT tableoid::regclass, count(*),
   count(*) FILTER (WHERE bot), count(visitor) FROM click_events GROUP BY 1" | sed 's/^/     /'
 
-echo "== 9. Stop Postgres"
+echo "== 9. Integrations: a webhook, a template, a bulk import, search, conversions and QR codes"
+HOOK=$(api POST /v1/webhooks '{"url":"https://hooks.relink-demo.net/in","events":["link.updated"]}')
+HOOK_ID=$(echo "$HOOK" | field "['id']")
+echo "   webhook $HOOK_ID for link.updated, signing secret $(echo "$HOOK" | field "['secret']" | cut -c1-14)... (shown once)"
+api POST /v1/templates '{"name":"spring","parameters":[{"name":"campaign"},
+  {"name":"channel","required":false,"default":"email"}],
+  "utm":{"source":"newsletter","medium":"{channel}","campaign":"{campaign}"},
+  "lowercase":true,"defaults":{"conversion_window_days":7}}' >/dev/null
+echo "   template spring: campaign required, UTM parameters, a 7-day conversion window"
+IMPORT="$(mktemp -t relink-demo-import.XXXXXX)"
+python3 - "$IMPORT" <<'PY'
+import json, sys
+with open(sys.argv[1], "w") as f:
+    for i in range(1000):
+        f.write(json.dumps({"alias": "sp-%03d" % i, "url": "https://shop.example.com/p/%d" % i,
+            "template": "spring", "params": {"campaign": "Spring-Sale"},
+            "tags": ["spring", "odd" if i % 2 else "even"], "folder": "campaigns/spring"}) + "\n")
+    f.write(json.dumps({"alias": "sp-ab", "template": "spring",
+        "params": {"campaign": "Spring-Sale", "channel": "social"},
+        "destinations": [{"url": "https://shop.example.com/a"}, {"url": "https://shop.example.com/b"}],
+        "tags": ["spring", "ab"], "folder": "campaigns/spring"}) + "\n")
+    f.write(json.dumps({"alias": "sp-bad", "url": "https://shop.example.com/x", "template": "spring"}) + "\n")
+PY
+JOB=$(curl -sS "$URL/v1/jobs/import" -H "Authorization: Bearer $KEY" \
+  -H 'Content-Type: application/x-ndjson' --data-binary "@$IMPORT" | field "['id']")
+rm -f "$IMPORT"
+for _ in $(seq 1 300); do
+  [ "$(api GET "/v1/jobs/$JOB" | field "['state']")" = succeeded ] && break; sleep 0.1
+done
+api GET "/v1/jobs/$JOB" | python3 -c 'import sys, json
+j = json.load(sys.stdin)
+print("   import job %d: %s, %d of %d rows, %d failed (row %d: %s)" % (j["id"], j["state"],
+      j["succeeded"], j["total"], j["failed"], j["errors"][0]["row"], j["errors"][0]["message"]))'
+echo "   sp-007 -> $(follow sp-007)"
+echo "   tags:    $(api GET /v1/tags | python3 -c 'import sys, json
+print(", ".join("%s %d" % (t["name"], t["links"]) for t in json.load(sys.stdin)["tags"]))')"
+echo "   tag=odd&q=/p/77 -> $(api GET '/v1/links?tag=odd&q=%2Fp%2F77' | python3 -c 'import sys, json
+print(" ".join(l["code"] for l in json.load(sys.stdin)["links"]))')"
+CIDS=""
+for i in $(seq 1 12); do
+  TO=$(follow sp-ab -H "X-Forwarded-For: 198.51.100.$i" | cut -d' ' -f2)
+  CIDS="$CIDS $(python3 -c 'import sys, urllib.parse as u
+print(u.parse_qs(u.urlsplit(sys.argv[1]).query)["rl_cid"][0])' "$TO")"
+done
+echo "   12 clicks on the A/B link sp-ab, each with an rl_cid: ${TO:0:60}..."
+N=0
+for CID in $CIDS; do
+  N=$((N+1))
+  [ $((N % 2)) = 0 ] && continue
+  api POST /v1/conversions "{\"click_id\":\"$CID\",\"event\":\"purchase\",\"value\":2500,\"currency\":\"EUR\",\"external_id\":\"order-$N\"}" >/dev/null
+done
+echo "   the same order posted again -> duplicate=$(api POST /v1/conversions \
+  "{\"click_id\":\"$(echo $CIDS | cut -d' ' -f1)\",\"event\":\"purchase\",\"external_id\":\"order-1\"}" | field "['duplicate']" | tr 'TF' 'tf')"
+echo "   conversions from every other click, by variant:"
+api GET /v1/links/sp-ab/conversions | python3 -c 'import sys, json
+s = json.load(sys.stdin)
+for d in s["destinations"]:
+    v = d["values"][0] if d["values"] else {"total": 0, "currency": "EUR"}
+    print("     variant %d %s: %d purchases, %.2f %s" % (d["variant"], d["destination"].split("?")[0],
+          d["conversions"], v["total"] / 100, v["currency"]))
+print("     total: %d conversions from %d clicks" % (s["conversions"], s["converted_clicks"]))'
+PATCH=$(api POST /v1/jobs/patch '{"filter":{"codes":["sp-000","sp-001","sp-002","sp-003","sp-004"]},
+  "patch":{"folder":"campaigns/archive"}}' | field "['id']")
+for _ in $(seq 1 100); do
+  [ "$(api GET "/v1/jobs/$PATCH" | field "['state']")" = succeeded ] && break; sleep 0.1
+done
+echo "   bulk patch moved 5 links; folders: $(api GET /v1/folders | python3 -c 'import sys, json
+print(", ".join("%s %d" % (f["name"], f["links"]) for f in json.load(sys.stdin)["folders"]))')"
+QR="$(mktemp -d -t relink-demo-qr.XXXXXX)"
+curl -sS -o "$QR/sp-ab.svg" -H "Authorization: Bearer $KEY" "$URL/v1/links/sp-ab/qr"
+curl -sS -o "$QR/sp-ab.png" -H "Authorization: Bearer $KEY" "$URL/v1/links/sp-ab/qr?format=png&ec=H&scale=4&dark=%23224466"
+python3 - "$QR" <<'PY'
+import os, struct, sys
+d = sys.argv[1]
+svg = open(os.path.join(d, "sp-ab.svg")).read()
+png = open(os.path.join(d, "sp-ab.png"), "rb").read()
+w, h = struct.unpack(">II", png[16:24])
+print("   QR codes in %s: sp-ab.svg (%d bytes, %s), sp-ab.png (%d bytes, %dx%d, level H)" % (
+    d, len(svg), svg[:4] == "<svg" and "SVG" or "?", len(png), w, h))
+PY
+for _ in $(seq 1 40); do
+  [ "$(api GET "/v1/webhooks/$HOOK_ID/deliveries?limit=1" | field "['deliveries'][0]['attempts']")" -ge 2 ] && break
+  sleep 0.25
+done
+echo "   webhook delivery log (the endpoint does not exist, so each try fails and is retried):"
+api GET "/v1/webhooks/$HOOK_ID/deliveries" | python3 -c 'import sys, json
+ds = json.load(sys.stdin)["deliveries"]
+print("     %d link.updated deliveries; the newest: %s after %d tries, next try %s" % (len(ds),
+      ds[0]["state"], ds[0]["attempts"], ds[0]["next_attempt_at"]))
+print("     last error: %s" % (ds[0]["last_error"] or "")[:100])'
+
+echo "== 10. Stop Postgres"
 docker stop "$PG_NAME" >/dev/null
 echo "   $RANDOM_CODE          -> $(follow "$RANDOM_CODE")   (served from memory)"
 echo "   summer-sale      -> $(follow summer-sale)"
@@ -295,7 +396,7 @@ echo "   create link      -> HTTP $(status POST /v1/links '{"url":"https://examp
 echo "   not cached       -> $(follow never-seen)"
 echo "   readyz           -> $(curl -sS "$URL/readyz")"
 
-echo "== 10. Start Postgres again"
+echo "== 11. Start Postgres again"
 docker start "$PG_NAME" >/dev/null
 for _ in $(seq 1 60); do docker exec "$PG_NAME" pg_isready -U postgres >/dev/null 2>&1 && break; sleep 0.5; done
 for _ in $(seq 1 40); do [ "$(status POST /v1/links '{"url":"https://example.com/new"}')" = 201 ] && break; sleep 0.5; done
