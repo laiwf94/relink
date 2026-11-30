@@ -18,6 +18,7 @@ use crate::live::LiveConfig;
 use crate::oidc::OidcConfig;
 use crate::partitions;
 use crate::ratelimit::Rate;
+use crate::reputation::{self, ReputationConfig};
 use crate::tls::TlsConfig;
 use crate::trust::TrustedProxies;
 use crate::util::hex_decode;
@@ -156,6 +157,8 @@ pub struct Config {
     pub webhooks: WebhookConfig,
     /// Imports, exports and bulk patches (src/jobs.rs).
     pub jobs: JobConfig,
+    /// Blocklist feeds (src/reputation.rs).
+    pub reputation: ReputationConfig,
     pub api_rate: Rate,
     /// Database lookups per second for API keys not in the auth cache.
     pub auth_lookup_rate: f64,
@@ -226,6 +229,7 @@ impl fmt::Debug for Config {
             .field("live", &self.live)
             .field("webhooks", &self.webhooks)
             .field("jobs", &self.jobs)
+            .field("reputation", &self.reputation)
             .field("api_rate", &self.api_rate)
             .field("auth_lookup_rate", &self.auth_lookup_rate)
             .field("auth_lookup_rate_per_ip", &self.auth_lookup_rate_per_ip)
@@ -654,6 +658,23 @@ impl Config {
                 slice: v.millis("RELINK_JOB_SLICE_MS", 2_000, 10, 60_000)?,
                 max_upload: v.parse::<u64>("RELINK_JOB_MAX_UPLOAD_MB", 256, 1, 4_096)? << 20,
                 retention_days: v.parse("RELINK_JOB_RETENTION_DAYS", 7, 1, 3_660)?,
+            },
+            reputation: ReputationConfig {
+                feeds: v
+                    .raw("RELINK_REPUTATION_FEEDS")
+                    .map(|f| reputation::parse_feeds(&f))
+                    .transpose()?,
+                fetch: v.bool("RELINK_REPUTATION_FETCH", true)?,
+                refresh: Duration::from_secs(v.parse(
+                    "RELINK_REPUTATION_REFRESH_S",
+                    3_600,
+                    1,
+                    604_800,
+                )?),
+                poll: v.millis("RELINK_REPUTATION_POLL_MS", 10_000, 10, 600_000)?,
+                timeout: v.millis("RELINK_REPUTATION_TIMEOUT_MS", 120_000, 100, 3_600_000)?,
+                max_bytes: v.parse::<u64>("RELINK_REPUTATION_MAX_FEED_MB", 64, 1, 4_096)? << 20,
+                max_entries: v.parse("RELINK_REPUTATION_MAX_ENTRIES", 2_000_000, 1, 100_000_000)?,
             },
             api_rate: Rate {
                 per_second: v.parse("RELINK_API_RATE", 10.0, 0.01, 100_000.0)?,
@@ -1152,6 +1173,70 @@ mod tests {
             ("RELINK_JOB_MAX_UPLOAD_MB", "0"),
             ("RELINK_JOB_MAX_UPLOAD_MB", "4097"),
             ("RELINK_JOB_RETENTION_DAYS", "soon"),
+        ] {
+            let e = from(&[base, (name, bad)]).unwrap_err();
+            assert!(e.starts_with(&format!("{name}:")), "{name}={bad:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn reputation_settings_are_bounded() {
+        let base = ("RELINK_DATABASE_URL", "postgres://x/y");
+        let c = from(&[base]).unwrap();
+        assert_eq!(
+            c.reputation,
+            ReputationConfig {
+                feeds: None,
+                fetch: true,
+                refresh: Duration::from_secs(3600),
+                poll: Duration::from_secs(10),
+                timeout: Duration::from_secs(120),
+                max_bytes: 64 << 20,
+                max_entries: 2_000_000,
+            }
+        );
+        let c = from(&[
+            base,
+            (
+                "RELINK_REPUTATION_FEEDS",
+                "urlhaus=https://feeds.example/urlhaus.txt?key=secret",
+            ),
+            ("RELINK_REPUTATION_FETCH", "false"),
+            ("RELINK_REPUTATION_REFRESH_S", "60"),
+            ("RELINK_REPUTATION_POLL_MS", "50"),
+            ("RELINK_REPUTATION_TIMEOUT_MS", "5000"),
+            ("RELINK_REPUTATION_MAX_FEED_MB", "2"),
+            ("RELINK_REPUTATION_MAX_ENTRIES", "10"),
+        ])
+        .unwrap();
+        let feeds = c.reputation.feeds.as_deref().unwrap();
+        assert_eq!(feeds.len(), 1);
+        assert_eq!(feeds[0].name, "urlhaus");
+        assert!(!c.reputation.fetch);
+        assert_eq!(c.reputation.refresh, Duration::from_secs(60));
+        assert_eq!(c.reputation.poll, Duration::from_millis(50));
+        assert_eq!(c.reputation.max_bytes, 2 << 20);
+        assert_eq!(c.reputation.max_entries, 10);
+        // The feed's path and query may hold a token and are not printed.
+        let printed = format!("{c:?}");
+        assert!(
+            printed.contains("https://feeds.example/<redacted>"),
+            "{printed}"
+        );
+        assert!(!printed.contains("secret"));
+        // Blank is unset, as for every variable; `none` removes every
+        // stored feed.
+        let c = from(&[base, ("RELINK_REPUTATION_FEEDS", " ")]).unwrap();
+        assert_eq!(c.reputation.feeds, None);
+        let c = from(&[base, ("RELINK_REPUTATION_FEEDS", "none")]).unwrap();
+        assert_eq!(c.reputation.feeds, Some(vec![]));
+        for (name, bad) in [
+            ("RELINK_REPUTATION_FEEDS", "plain"),
+            ("RELINK_REPUTATION_REFRESH_S", "0"),
+            ("RELINK_REPUTATION_POLL_MS", "9"),
+            ("RELINK_REPUTATION_TIMEOUT_MS", "99"),
+            ("RELINK_REPUTATION_MAX_FEED_MB", "4097"),
+            ("RELINK_REPUTATION_MAX_ENTRIES", "0"),
         ] {
             let e = from(&[base, (name, bad)]).unwrap_err();
             assert!(e.starts_with(&format!("{name}:")), "{name}={bad:?}: {e}");

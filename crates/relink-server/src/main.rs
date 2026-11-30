@@ -93,6 +93,13 @@
 //! | `RELINK_JOB_SLICE_MS` | `2000` | How long a worker stays on one job before letting the next run (10 to 60000) |
 //! | `RELINK_JOB_MAX_UPLOAD_MB` | `256` | Largest import upload (1 to 4096) |
 //! | `RELINK_JOB_RETENTION_DAYS` | `7` | Days finished jobs, and an export's file, are kept (1 to 3660) |
+//! | `RELINK_REPUTATION_FEEDS` | unset | Blocklist feeds, `name=url` pairs separated by commas or spaces (names 1 to 32 of `a-z0-9_-`, URLs https or http on loopback, at most 32 feeds). Fetching instances make the stored list match it, removing feeds left out (`none` removes them all); unset leaves the stored list alone |
+//! | `RELINK_REPUTATION_FETCH` | `true` | Fetch due feeds on this instance; every instance checks links against them either way |
+//! | `RELINK_REPUTATION_REFRESH_S` | `3600` | Time between two fetches of a feed (1 to 604800); a failed fetch is retried after 30 s, doubling up to this |
+//! | `RELINK_REPUTATION_POLL_MS` | `10000` | How often an instance looks for due feeds and for entries changed elsewhere (10 to 600000); a change notification wakes it sooner |
+//! | `RELINK_REPUTATION_TIMEOUT_MS` | `120000` | Bound on one fetch, applying the entries included (100 to 3600000) |
+//! | `RELINK_REPUTATION_MAX_FEED_MB` | `64` | Largest feed body (1 to 4096); a larger feed fails and keeps its entries |
+//! | `RELINK_REPUTATION_MAX_ENTRIES` | `2000000` | Most distinct entries one feed may have (1 to 100000000) |
 //! | `RELINK_API_RATE` / `RELINK_API_BURST` | `10` / `20` | Per-key token bucket for the API |
 //! | `RELINK_AUTH_LOOKUP_RATE` | `200` | Database lookups per second for API keys not in the auth cache; excess callers get 429 |
 //! | `RELINK_AUTH_LOOKUP_RATE_PER_IP` | `5` | The same per client address (burst twice that) |

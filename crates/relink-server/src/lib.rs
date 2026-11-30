@@ -18,7 +18,8 @@
 //! changes, expiries and health; [`jobs`] runs imports, exports and bulk
 //! patches in the background; [`templates`] holds link templates and their
 //! UTM rules, applied when a link is created; [`qr`] draws a link's QR
-//! code; [`kvsync`] publishes links for the edge; [`store`] is
+//! code; [`reputation`] fetches blocklist feeds and refuses links to
+//! what they list; [`kvsync`] publishes links for the edge; [`store`] is
 //! Postgres and [`server`] wires it together; [`cli`] parses the key
 //! commands. The rules shared with the edge come from `relink_core` and are
 //! re-exported below.
@@ -51,6 +52,7 @@ pub mod qr;
 pub mod quota;
 pub mod ratelimit;
 pub mod redirect;
+pub mod reputation;
 pub mod resolver;
 pub mod schedule;
 pub mod server;

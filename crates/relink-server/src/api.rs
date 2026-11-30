@@ -38,6 +38,7 @@ use crate::code::validate_alias;
 use crate::destination::normalize;
 use crate::live::{self, Refused};
 use crate::model::{Destination, GeoMode, GeoRule};
+use crate::reputation;
 use crate::server::App;
 use crate::session;
 use crate::store::{
@@ -850,6 +851,44 @@ pub(crate) fn validate_destinations(
     Ok(Some(out))
 }
 
+/// Every URL of a link a visitor can be sent to, named by its field, for
+/// [`reputation::screen`].
+pub(crate) fn link_urls<'a>(
+    destinations: Option<&'a [Destination]>,
+    fallback_url: Option<&'a str>,
+    rules: Option<&'a RuleSet>,
+    app_link: Option<&'a AppLink>,
+) -> Vec<(String, &'a str)> {
+    let mut out = Vec::new();
+    for (i, d) in destinations.unwrap_or_default().iter().enumerate() {
+        out.push((format!("destinations[{i}].url"), d.url.as_str()));
+    }
+    if let Some(u) = fallback_url {
+        out.push(("fallback_url".to_owned(), u));
+    }
+    for (i, r) in rules
+        .map(RuleSet::rules)
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+    {
+        out.push((format!("rules[{i}].url"), r.url.as_str()));
+    }
+    if let Some(a) = app_link {
+        if let Some(t) = &a.ios {
+            out.push(("app.ios.store_url".to_owned(), t.store_url.as_str()));
+        }
+        if let Some(t) = &a.android {
+            // A custom-scheme deep link is not a web URL and is not checked.
+            out.push(("app.android.url".to_owned(), t.url.as_str()));
+            if let Some(s) = &t.store_url {
+                out.push(("app.android.store_url".to_owned(), s.as_str()));
+            }
+        }
+    }
+    out
+}
+
 fn validate_status(s: u16) -> Result<u16, ApiError> {
     match s {
         301 | 302 | 307 | 308 => Ok(s),
@@ -1054,6 +1093,16 @@ pub(crate) async fn validate_create(
         .transpose()?
         .unwrap_or_default();
     let folder = req.folder.as_deref().map(validate_folder).transpose()?;
+    reputation::screen(
+        app,
+        &link_urls(
+            Some(&destinations),
+            fallback_url.as_deref(),
+            Some(&rules),
+            app_link.as_ref(),
+        ),
+    )
+    .await?;
     let protection = match req.protection {
         Some(p) => validate_protection(app, p, true)
             .await?
@@ -1245,6 +1294,16 @@ pub(crate) async fn validate_patch(app: &App, req: PatchLink) -> Result<LinkPatc
             .map(|f| f.as_deref().map(validate_folder).transpose())
             .transpose()?,
     };
+    reputation::screen(
+        app,
+        &link_urls(
+            patch.destinations.as_deref(),
+            patch.fallback_url.as_ref().and_then(Option::as_deref),
+            patch.rules.as_ref(),
+            patch.app.as_ref().and_then(Option::as_ref),
+        ),
+    )
+    .await?;
     // Last, so a bad request costs no hash.
     patch.protection = match req.protection {
         None => None,

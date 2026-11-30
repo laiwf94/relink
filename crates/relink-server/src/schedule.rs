@@ -874,6 +874,12 @@ pub async fn create_schedule(
             "a schedule must change url, destinations or enabled",
         ));
     }
+    // Screened when the change is scheduled, like a direct change.
+    crate::reputation::screen(
+        &app,
+        &api::link_urls(change.destinations.as_deref(), None, None, None),
+    )
+    .await?;
     let domain = api::domain_param(q.domain);
     let schedule = ws
         .tenant(&app.db)

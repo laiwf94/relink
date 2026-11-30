@@ -194,10 +194,11 @@ pub enum DbOp {
     Schedule,
     Webhook,
     Job,
+    Reputation,
 }
 
 impl DbOp {
-    const ALL: [DbOp; 11] = [
+    const ALL: [DbOp; 12] = [
         DbOp::Lookup,
         DbOp::Lease,
         DbOp::Flush,
@@ -209,6 +210,7 @@ impl DbOp {
         DbOp::Schedule,
         DbOp::Webhook,
         DbOp::Job,
+        DbOp::Reputation,
     ];
     fn label(self) -> &'static str {
         match self {
@@ -223,6 +225,7 @@ impl DbOp {
             DbOp::Schedule => "schedule",
             DbOp::Webhook => "webhook",
             DbOp::Job => "job",
+            DbOp::Reputation => "reputation",
         }
     }
 }
@@ -296,6 +299,8 @@ pub struct Gauges {
     pub tls_certificates: usize,
     /// Open live click streams (src/live.rs).
     pub live_streams: usize,
+    /// Blocklist hash prefixes held in memory (src/reputation.rs).
+    pub reputation_prefixes: usize,
 }
 
 /// Every metric the service exports.
@@ -395,6 +400,14 @@ pub struct Metrics {
     pub jobs_succeeded: Counter,
     pub jobs_failed: Counter,
     pub job_rows: Counter,
+    /// Blocklist feeds (src/reputation.rs): fetches that changed a feed's
+    /// entries, fetches that found it unchanged, failed fetches, URLs
+    /// checked and URLs refused.
+    pub reputation_updates: Counter,
+    pub reputation_unchanged: Counter,
+    pub reputation_failures: Counter,
+    pub reputation_checks: Counter,
+    pub reputation_blocked: Counter,
     /// Gauge: aggregated click rows held by the flusher.
     pub backlog: AtomicU64,
 }
@@ -461,6 +474,11 @@ impl Default for Metrics {
             jobs_succeeded: Counter::default(),
             jobs_failed: Counter::default(),
             job_rows: Counter::default(),
+            reputation_updates: Counter::default(),
+            reputation_unchanged: Counter::default(),
+            reputation_failures: Counter::default(),
+            reputation_checks: Counter::default(),
+            reputation_blocked: Counter::default(),
             live_relay_dropped: Counter::default(),
             live_refused: Counter::default(),
             backlog: AtomicU64::new(0),
@@ -579,7 +597,7 @@ impl Metrics {
             .iter()
             .map(|k| (k.as_str(), self.quota_exceeded_count(*k))),
         );
-        let counters: [(&str, &str, u64); 54] = [
+        let counters: [(&str, &str, u64); 59] = [
             (
                 "relink_kv_writes_total",
                 "Link and domain records written to Workers KV.",
@@ -694,6 +712,31 @@ impl Metrics {
                 "relink_job_rows_total",
                 "Rows (links) background jobs processed, successfully or not.",
                 self.job_rows.get(),
+            ),
+            (
+                "relink_reputation_feed_updates_total",
+                "Blocklist feed fetches that changed the feed's entries.",
+                self.reputation_updates.get(),
+            ),
+            (
+                "relink_reputation_feed_unchanged_total",
+                "Blocklist feed fetches answered 304 or with the same entries.",
+                self.reputation_unchanged.get(),
+            ),
+            (
+                "relink_reputation_feed_failures_total",
+                "Blocklist feed fetches that failed; the feed kept its entries.",
+                self.reputation_failures.get(),
+            ),
+            (
+                "relink_reputation_checks_total",
+                "Link URLs checked against the blocklist feeds.",
+                self.reputation_checks.get(),
+            ),
+            (
+                "relink_reputation_blocked_total",
+                "Link URLs refused because a blocklist feed lists them.",
+                self.reputation_blocked.get(),
             ),
             (
                 "relink_conversions_total",
@@ -857,7 +900,7 @@ impl Metrics {
                 "# HELP {name} {help}\n# TYPE {name} counter\n{name} {value}"
             );
         }
-        let gauges: [(&str, &str, u64); 9] = [
+        let gauges: [(&str, &str, u64); 10] = [
             (
                 "relink_click_queue_depth",
                 "Clicks waiting in the in-memory queue.",
@@ -903,6 +946,11 @@ impl Metrics {
                 "Open live click streams.",
                 g.live_streams as u64,
             ),
+            (
+                "relink_reputation_prefixes",
+                "Blocklist hash prefixes held in memory, 4 bytes each.",
+                g.reputation_prefixes as u64,
+            ),
         ];
         for (name, help, value) in gauges {
             let _ = writeln!(
@@ -942,6 +990,7 @@ mod tests {
             db_pool_idle: 1,
             tls_certificates: 2,
             live_streams: 4,
+            reputation_prefixes: 5,
         }
     }
 

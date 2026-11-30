@@ -2429,6 +2429,92 @@ Step 9 of `examples/demo.sh` shows the same from the command line, against
 a webhook endpoint that does not exist, so its delivery log shows the tries
 failing and being retried.
 
+## Reputation feeds
+
+A shortener anyone can use is a way to hide a phishing or malware URL
+behind a trusted domain, so relink checks where its links go against
+blocklists the operator chooses (`src/reputation.rs`). This first part is
+the blocklist itself and the check when a link is written; lookalike
+scoring, redirect chains, reports and takedowns build on it.
+
+**Feeds.** `RELINK_REPUTATION_FEEDS` names them as `name=url` pairs. A
+feed is plain text, one entry a line, in whichever of the shapes public
+lists use: a URL (`http://site.example/login/`, scheme optional), a host
+(`evil.example`, or `*.evil.example`), a hosts-file line
+(`0.0.0.0 evil.example other.example`) or a `||evil.example^` filter rule.
+Comments (`#`, `!`, and text after ` #`) and the names hosts files give the
+machine itself are ignored; anything else, including filter rules with
+paths or wildcards and lines over 4 KiB, is counted as skipped. Hosts must
+have two labels or be addresses, so no line can block a whole top-level
+domain. Feed URLs are https, or http on loopback: a feed decides which
+links are refused, so nobody on the path may write it, and redirects are
+followed (five at most) only to URLs that meet the same rule.
+
+**Expressions.** An entry is stored as the SHA-256 of a canonical
+expression, as in the Safe Browsing protocol: `evil.example/` for a host,
+`site.example/login/` for a page or directory, with the query when the
+entry has one. Canonical means the WHATWG parse (lower-case punycode host,
+IPv4 in any of its spellings as a dotted quad, no port), the path and query
+percent-decoded until nothing changes, `.` and `..` segments and repeated
+slashes removed, and then control characters, spaces, non-ASCII, `#` and
+`%` escaped again in upper case. So `http://EVIL.example:8080/a/../%2561`
+and `evil.example/%61` hash the same. A URL is looked up by up to 30
+expressions: its exact host and up to four parent domains (from the last
+five labels down to two), each with the full path and query, the path
+alone, and up to four directory prefixes starting at `/`. A host entry
+therefore covers every subdomain and path, a directory entry everything
+under it, and a page entry that page with any query.
+
+**Storage.** `reputation_feeds` has one row per feed with its validators,
+the digest of the last body applied, counts and the last error;
+`reputation_hashes` has `(hash, feed)` pairs. Fetching instances
+(`RELINK_REPUTATION_FETCH`, on by default) make the stored list match
+their configuration when they start: new feeds are due at once, a feed
+whose URL changed starts over, and a feed left out is deleted with its
+entries (`none` removes them all). An instance started without
+`RELINK_REPUTATION_FEEDS` leaves the list alone, so the feeds can be configured on the instances that fetch
+them only.
+
+**Fetching.** Each round, a fetching instance claims the feed due longest
+with `FOR UPDATE SKIP LOCKED` and moves its due time past the fetch
+timeout, so several instances share the feeds and a crashed fetch comes
+back. The request carries `If-None-Match` and `If-Modified-Since`; a 304
+only reschedules. A 200 is streamed line by line, never held whole, into a
+temporary table inside one transaction whose statement timeout is the
+fetch timeout: chunks of 5,000 hashes, deduplicated by the table's key.
+Then the feed's rows that are not in the new set are deleted and the new
+ones inserted, so an hourly refresh of a large, slowly changing feed
+writes only what changed. A body identical to the last one applied (its
+SHA-256 is kept, for servers without validators) changes nothing. A fetch
+that fails in any way, answers non-2xx, is larger than
+`RELINK_REPUTATION_MAX_FEED_MB`, has more than
+`RELINK_REPUTATION_MAX_ENTRIES` entries, runs past its timeout, or suddenly
+lists nothing where it listed something, rolls back, so the feed keeps its
+entries; it is retried after 30 seconds, doubling up to the refresh
+interval. When the entries did change, the feed's `generation` is bumped and
+a notification sent in the same transaction.
+
+**Checking.** Every instance, fetching or not, holds the first four bytes
+of every stored hash in one sorted array: 4 bytes an entry, 4 MB for a
+million, loaded in pages of 65,536 rows in hash order. It reloads when the
+feed generations in the table are not the ones it loaded, which it checks
+when a notification arrives, after its change listener reconnects, and every
+`RELINK_REPUTATION_POLL_MS` in case one was lost. Checking a URL hashes its
+expressions and binary-searches their prefixes; only if one is present does
+it read the full hashes for those prefixes from Postgres. A URL no feed
+lists, almost every URL, costs no query, and a prefix that is shared by
+chance costs one indexed read. The answer names the most specific
+expression listed and the first feed, by name, that lists it.
+
+**Where links are checked.** Creating a link (through the API, a template
+or an import), changing it and scheduling a change screen every URL a
+visitor can be sent to: destinations, the fallback, targeting rules' URLs,
+and the app targets' web URLs. A listed one is refused with 422
+`destination_blocked`, naming the field, the feed and the expression. A
+prefix match that cannot be confirmed because Postgres is down is refused
+with 503 like any other write. Links written before a feed listed their
+destination are not rechecked yet.
+
 ## Health checks and SSRF
 
 The worker claims due links with `FOR NO KEY UPDATE SKIP LOCKED`, so several
@@ -2524,6 +2610,8 @@ and counts the clicks it could not write.
 | Slow or stalled TLS clients | Each handshake is cut off after 10 s; at most 1,024 run at once, the rest wait in the accept queue. |
 | Instance dies mid-order | Its claim lapses after 15 minutes and another instance orders again; its challenges expire after an hour. |
 | Health target hangs | 5 s timeout, counted as a failure. |
+| Blocklist feed down, wrong or empty | The fetch rolls back and the feed keeps the entries it had; retried after 30 s, doubling to the refresh interval, with the reason in `reputation_feeds.last_error`. |
+| Blocklist notification lost | The prefix set is reloaded at the next poll (`RELINK_REPUTATION_POLL_MS`, 10 s). |
 
 ## Limits
 
@@ -2541,6 +2629,7 @@ and counts the clicks it could not write.
 | Templates | 100 per workspace; 16 parameters of up to 256 characters, 64 allowed values each; 16 query parameters besides the five UTM ones; values 512 bytes, as written and rendered |
 | Schedules | 20 pending per link; `run_at` within 10 years; due schedules looked for every second (`RELINK_SCHEDULE_POLL_MS`), 100 per query |
 | QR codes | byte mode, versions 1 to 40: 2,953 bytes at L, 2,331 at M, 1,663 at Q, 1,273 at H; quiet zone 0 to 16 modules (4 by default); 1 to 32 pixels per module (8 by default); `GET /v1/links/{code}/qr` cached privately for 5 minutes |
+| Blocklist feeds | 32; bodies up to 64 MiB (`RELINK_REPUTATION_MAX_FEED_MB`, 1 to 4,096); 2,000,000 distinct entries each (`RELINK_REPUTATION_MAX_ENTRIES`, 1 to 10⁸); lines up to 4 KiB; fetched hourly (`RELINK_REPUTATION_REFRESH_S`) within 2 minutes (`RELINK_REPUTATION_TIMEOUT_MS`); 5 redirects; 30 expressions per URL checked; 4 bytes of memory per entry |
 | Domain apps | 8 iOS and 8 Android apps per domain, 8 fingerprints per Android app; bundle ID 155 characters |
 | Alias | 3 to 64 of `[A-Za-z0-9_-]`, alphanumeric at both ends |
 | Generated code | 7 base62 characters by default (4 to 32); collisions retried 5 times |
@@ -2585,7 +2674,8 @@ custom hostnames added and removed,
 errors and reconciled drift, edge clicks, API requests and refusals, link creations refused per plan
 limit, certificates issued and failed orders, HTTP-01 answers served, TLS
 handshakes completed and failed, certificates loaded and those that could
-not be, and pool usage.
+not be, blocklist feed fetches that changed, kept or failed a feed, URLs
+checked and refused and the prefixes held, and pool usage.
 
 ## Dependencies
 

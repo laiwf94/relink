@@ -1,0 +1,709 @@
+//! Blocklist feeds end to end: feeds served from loopback, fetched on a
+//! schedule with their validators, stored as hashes and loaded as prefix
+//! sets; links refused at create, patch and schedule time; feed changes,
+//! failures and limits; the stored feed list following the configuration;
+//! and an instance that does not fetch picking up what another fetched.
+
+mod common;
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use common::{Harness, admin_url, eventually, metric};
+use relink_server::reputation::{REPUTATION_CHANGED, expression_hash};
+use reqwest::Method;
+use serde_json::{Value, json};
+use sqlx::Row;
+use tokio::net::TcpListener;
+
+/// One feed the server answers.
+#[derive(Clone)]
+struct Feed {
+    body: Vec<u8>,
+    status: u16,
+    /// Answer with an ETag and honour If-None-Match.
+    etag: bool,
+}
+
+#[derive(Default)]
+struct FeedState {
+    feeds: Mutex<std::collections::HashMap<String, Feed>>,
+    /// Every request: (path, If-None-Match sent).
+    requests: Mutex<Vec<(String, Option<String>)>>,
+}
+
+/// Blocklist feeds on loopback.
+struct FeedServer {
+    addr: SocketAddr,
+    state: Arc<FeedState>,
+}
+
+impl FeedServer {
+    async fn start() -> FeedServer {
+        let state = Arc::new(FeedState::default());
+        let app = axum::Router::new()
+            .route("/moved/{name}", get(moved))
+            .route("/{name}", get(serve))
+            .with_state(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        FeedServer { addr, state }
+    }
+
+    fn url(&self, name: &str) -> String {
+        format!("http://{}/{name}", self.addr)
+    }
+
+    fn set(&self, name: &str, body: &str) {
+        self.set_feed(
+            name,
+            Feed {
+                body: body.as_bytes().to_vec(),
+                status: 200,
+                etag: true,
+            },
+        );
+    }
+
+    fn set_feed(&self, name: &str, feed: Feed) {
+        self.state
+            .feeds
+            .lock()
+            .unwrap()
+            .insert(name.to_owned(), feed);
+    }
+
+    fn fail(&self, name: &str, status: u16) {
+        if let Some(f) = self.state.feeds.lock().unwrap().get_mut(name) {
+            f.status = status;
+        }
+    }
+
+    fn requests(&self, path: &str) -> Vec<Option<String>> {
+        self.state
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(p, _)| p == path)
+            .map(|(_, e)| e.clone())
+            .collect()
+    }
+}
+
+fn etag_of(body: &[u8]) -> String {
+    format!(
+        "\"{}\"",
+        relink_server::util::hex_encode(&expression_hash(&String::from_utf8_lossy(body))[..8])
+    )
+}
+
+async fn serve(
+    State(state): State<Arc<FeedState>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let inm = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    state
+        .requests
+        .lock()
+        .unwrap()
+        .push((format!("/{name}"), inm.clone()));
+    let Some(feed) = state.feeds.lock().unwrap().get(&name).cloned() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if feed.status != 200 {
+        return StatusCode::from_u16(feed.status).unwrap().into_response();
+    }
+    if !feed.etag {
+        return feed.body.into_response();
+    }
+    let tag = etag_of(&feed.body);
+    if inm.as_deref() == Some(tag.as_str()) {
+        return StatusCode::NOT_MODIFIED.into_response();
+    }
+    let mut resp = feed.body.into_response();
+    resp.headers_mut()
+        .insert(header::ETAG, HeaderValue::from_str(&tag).unwrap());
+    resp
+}
+
+async fn moved(Path(name): Path<String>) -> Response {
+    (
+        StatusCode::MOVED_PERMANENTLY,
+        [(header::LOCATION, format!("/{name}"))],
+    )
+        .into_response()
+}
+
+async fn create(h: &Harness, body: Value) -> (u16, Value) {
+    h.api(Method::POST, "/v1/links", &h.alice, Some(body)).await
+}
+
+fn assert_blocked(status: u16, body: &Value, field: &str, feed: &str, expression: &str) {
+    assert_eq!(status, 422, "{body}");
+    assert_eq!(body["error"]["code"], "destination_blocked", "{body}");
+    let msg = body["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.starts_with(&format!(
+            "{field} is on the {feed} blocklist (as {expression})"
+        )),
+        "{msg}"
+    );
+}
+
+/// The stored feed, waiting for the fetcher to store the configured list.
+async fn feed_row(h: &Harness, name: &str) -> sqlx::postgres::PgRow {
+    for _ in 0..200 {
+        let row = sqlx::query("SELECT * FROM reputation_feeds WHERE name = $1")
+            .bind(name)
+            .fetch_optional(h.store.pool())
+            .await
+            .unwrap();
+        if let Some(row) = row {
+            return row;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("feed {name} was never stored");
+}
+
+/// Waits until the instance's prefix set has `n` prefixes.
+async fn wait_prefixes(app: &Arc<relink_server::server::App>, n: usize) {
+    assert!(
+        eventually(Duration::from_secs(10), || {
+            let app = app.clone();
+            async move { app.reputation.prefixes().len() == n }
+        })
+        .await,
+        "expected {n} prefixes, have {}",
+        app.reputation.prefixes().len()
+    );
+}
+
+#[tokio::test]
+async fn feeds_refuse_links_and_follow_their_changes() {
+    let Some(admin) = admin_url() else { return };
+    let feeds = FeedServer::start().await;
+    feeds.set(
+        "phish.txt",
+        "# a test feed\n\
+         evil.example.net\n\
+         http://phish.example.net/login/\n\
+         0.0.0.0 ads.example.net # tracker\n\
+         this line is not understood\n\
+         evil.example.net\n",
+    );
+    let feed_cfg = format!("phish={}", feeds.url("phish.txt"));
+    let h = Harness::start(
+        &admin,
+        &[
+            ("RELINK_REPUTATION_FEEDS", &feed_cfg),
+            ("RELINK_REPUTATION_REFRESH_S", "1"),
+            ("RELINK_REPUTATION_POLL_MS", "50"),
+        ],
+    )
+    .await;
+    wait_prefixes(h.app(), 3).await;
+    let row = feed_row(&h, "phish").await;
+    assert_eq!(row.get::<i32, _>("entries"), 3);
+    assert_eq!(row.get::<i32, _>("skipped"), 1);
+    assert_eq!(row.get::<i32, _>("failures"), 0);
+    assert_eq!(row.get::<i64, _>("generation"), 1);
+    assert!(row.get::<Option<String>, _>("etag").is_some());
+    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM reputation_hashes")
+        .fetch_one(h.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(stored, 3);
+
+    // A host entry covers the host, its subdomains and every path.
+    let (s, b) = create(&h, json!({"url": "https://www.evil.example.net/a/b?c=d"})).await;
+    assert_blocked(s, &b, "destinations[0].url", "phish", "evil.example.net/");
+    let (s, b) = create(&h, json!({"url": "https://ADS.Example.NET"})).await;
+    assert_blocked(s, &b, "destinations[0].url", "phish", "ads.example.net/");
+    // A URL entry covers that directory and what is under it, nothing else.
+    let (s, b) = create(
+        &h,
+        json!({"url": "https://phish.example.net/login/index.html"}),
+    )
+    .await;
+    assert_blocked(
+        s,
+        &b,
+        "destinations[0].url",
+        "phish",
+        "phish.example.net/login/",
+    );
+    let (s, b) = create(&h, json!({"url": "https://phish.example.net/about"})).await;
+    assert_eq!(s, 201, "{b}");
+    let (s, b) = create(&h, json!({"url": "https://notevil.example.net/"})).await;
+    assert_eq!(s, 201, "{b}");
+    // Every URL a visitor can be sent to is screened.
+    let (s, b) = create(
+        &h,
+        json!({"destinations": [
+            {"url": "https://fine.example.net/", "weight": 1},
+            {"url": "https://evil.example.net/", "weight": 1},
+        ]}),
+    )
+    .await;
+    assert_blocked(s, &b, "destinations[1].url", "phish", "evil.example.net/");
+    let (s, b) = create(
+        &h,
+        json!({"url": "https://fine.example.net/", "fallback_url": "http://evil.example.net/sorry"}),
+    )
+    .await;
+    assert_blocked(s, &b, "fallback_url", "phish", "evil.example.net/");
+    let (s, b) = create(
+        &h,
+        json!({"url": "https://fine.example.net/", "rules": [
+            {"if": {"country": ["DE"]}, "url": "https://de.evil.example.net/"}
+        ]}),
+    )
+    .await;
+    assert_blocked(s, &b, "rules[0].url", "phish", "evil.example.net/");
+    let (s, b) = create(
+        &h,
+        json!({"url": "https://fine.example.net/", "app": {"android": {
+            "package": "com.example.app", "url": "myapp://x", "store_url": "https://evil.example.net/apk"
+        }}}),
+    )
+    .await;
+    assert_blocked(s, &b, "app.android.store_url", "phish", "evil.example.net/");
+
+    // Changes and scheduled changes are screened too.
+    let link = h
+        .create(json!({"url": "https://fine.example.net/", "alias": "fine"}))
+        .await;
+    assert_eq!(link["code"], "fine");
+    let (s, b) = h
+        .api(
+            Method::PATCH,
+            "/v1/links/fine",
+            &h.alice,
+            Some(json!({"url": "https://evil.example.net/"})),
+        )
+        .await;
+    assert_blocked(s, &b, "destinations[0].url", "phish", "evil.example.net/");
+    let run_at = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+    let (s, b) = h
+        .api(
+            Method::POST,
+            "/v1/links/fine/schedules",
+            &h.alice,
+            Some(json!({"run_at": run_at, "url": "https://ads.example.net/"})),
+        )
+        .await;
+    assert_blocked(s, &b, "destinations[0].url", "phish", "ads.example.net/");
+    let (s, b) = h.api(Method::GET, "/v1/links/fine", &h.alice, None).await;
+    assert_eq!(s, 200);
+    assert_eq!(b["destinations"][0]["url"], "https://fine.example.net/");
+
+    // Fetches after the first send the ETag back and get 304s.
+    assert!(
+        eventually(Duration::from_secs(10), || async {
+            feeds
+                .requests("/phish.txt")
+                .iter()
+                .filter(|e| e.is_some())
+                .count()
+                >= 2
+        })
+        .await
+    );
+    let m = h.metrics().await;
+    assert!(metric(&m, "relink_reputation_feed_unchanged_total") >= 2.0);
+    assert_eq!(metric(&m, "relink_reputation_feed_updates_total"), 1.0);
+    assert_eq!(metric(&m, "relink_reputation_prefixes"), 3.0);
+    assert_eq!(metric(&m, "relink_reputation_blocked_total"), 9.0);
+    assert!(metric(&m, "relink_reputation_checks_total") >= 12.0);
+    assert_eq!(feed_row(&h, "phish").await.get::<i64, _>("generation"), 1);
+
+    // An instance that does not fetch holds the same entries.
+    let second = h
+        .second_instance(&[
+            ("RELINK_REPUTATION_FETCH", "false"),
+            ("RELINK_REPUTATION_POLL_MS", "60000"),
+        ])
+        .await;
+    wait_prefixes(&second.app, 3).await;
+    let second_base = format!("http://{}", second.addr);
+    let on_second = |url: &'static str| {
+        let http = h.http.clone();
+        let base = second_base.clone();
+        let key = h.alice.clone();
+        async move {
+            let resp = http
+                .post(format!("{base}/v1/links"))
+                .bearer_auth(key)
+                .header("content-type", "application/json")
+                .body(json!({ "url": url }).to_string())
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status().as_u16();
+            (
+                status,
+                serde_json::from_str::<Value>(&resp.text().await.unwrap()).unwrap(),
+            )
+        }
+    };
+    let (s, b) = on_second("https://evil.example.net/").await;
+    assert_blocked(s, &b, "destinations[0].url", "phish", "evil.example.net/");
+
+    // The feed drops one host and adds another; both instances follow, the
+    // second through the change notification alone (its poll is a minute).
+    feeds.set(
+        "phish.txt",
+        "http://phish.example.net/login/\nads.example.net\nnew-threat.example.net\n",
+    );
+    assert!(
+        eventually(Duration::from_secs(10), || async {
+            create(&h, json!({"url": "https://evil.example.net/"}))
+                .await
+                .0
+                == 201
+        })
+        .await,
+        "evil.example.net is still refused"
+    );
+    let (s, b) = create(&h, json!({"url": "https://new-threat.example.net/"})).await;
+    assert_blocked(
+        s,
+        &b,
+        "destinations[0].url",
+        "phish",
+        "new-threat.example.net/",
+    );
+    assert!(
+        eventually(Duration::from_secs(10), || async {
+            on_second("https://new-threat.example.net/").await.0 == 422
+        })
+        .await,
+        "the second instance did not reload"
+    );
+    assert_eq!(on_second("https://evil.example.net/x").await.0, 201);
+    let row = feed_row(&h, "phish").await;
+    assert_eq!(row.get::<i32, _>("entries"), 3);
+    assert_eq!(row.get::<i32, _>("skipped"), 0);
+    assert_eq!(row.get::<i64, _>("generation"), 2);
+    assert_eq!(
+        metric(&h.metrics().await, "relink_reputation_feed_updates_total"),
+        2.0
+    );
+
+    // A failing feed keeps its entries and backs off.
+    feeds.fail("phish.txt", 503);
+    assert!(
+        eventually(Duration::from_secs(10), || async {
+            feed_row(&h, "phish").await.get::<i32, _>("failures") >= 2
+        })
+        .await
+    );
+    let row = feed_row(&h, "phish").await;
+    assert_eq!(
+        row.get::<Option<String>, _>("last_error").as_deref(),
+        Some("answered 503")
+    );
+    assert!(metric(&h.metrics().await, "relink_reputation_feed_failures_total") >= 2.0);
+    let (s, _) = create(&h, json!({"url": "https://new-threat.example.net/"})).await;
+    assert_eq!(s, 422);
+
+    // So does one that suddenly lists nothing.
+    feeds.set("phish.txt", "# nothing today\n");
+    assert!(
+        eventually(Duration::from_secs(10), || async {
+            feed_row(&h, "phish")
+                .await
+                .get::<Option<String>, _>("last_error")
+                .is_some_and(|e| e.starts_with("has no entries"))
+        })
+        .await
+    );
+    assert_eq!(feed_row(&h, "phish").await.get::<i32, _>("entries"), 3);
+    let (s, _) = create(&h, json!({"url": "https://new-threat.example.net/"})).await;
+    assert_eq!(s, 422);
+
+    // Once it answers again the failures are cleared.
+    feeds.set("phish.txt", "new-threat.example.net\n");
+    assert!(
+        eventually(Duration::from_secs(10), || async {
+            let row = feed_row(&h, "phish").await;
+            row.get::<i32, _>("failures") == 0 && row.get::<i32, _>("entries") == 1
+        })
+        .await
+    );
+    wait_prefixes(h.app(), 1).await;
+    wait_prefixes(&second.app, 1).await;
+    assert_eq!(
+        create(&h, json!({"url": "https://ads.example.net/"}))
+            .await
+            .0,
+        201
+    );
+    second.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_stored_feeds_follow_the_configuration() {
+    let Some(admin) = admin_url() else { return };
+    let feeds = FeedServer::start().await;
+    feeds.set("a.txt", "a-listed.example.net\nshared.example.net\n");
+    // No validators: the body digest is what tells an unchanged feed.
+    feeds.set_feed(
+        "b.txt",
+        Feed {
+            body: b"b-listed.example.net\nshared.example.net\n".to_vec(),
+            status: 200,
+            etag: false,
+        },
+    );
+    feeds.set("c.txt", "c-listed.example.net\n");
+    // b is reached through a redirect, which a loopback feed may follow.
+    let both = format!(
+        "a={},b=http://{}/moved/b.txt",
+        feeds.url("a.txt"),
+        feeds.addr
+    );
+    let h = Harness::start(
+        &admin,
+        &[
+            ("RELINK_REPUTATION_FEEDS", &both),
+            ("RELINK_REPUTATION_REFRESH_S", "1"),
+            ("RELINK_REPUTATION_POLL_MS", "50"),
+        ],
+    )
+    .await;
+    // shared.example.net is in both feeds: four hashes, three prefixes.
+    wait_prefixes(h.app(), 3).await;
+    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM reputation_hashes")
+        .fetch_one(h.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(stored, 4);
+    let (s, b) = create(&h, json!({"url": "https://shared.example.net/"})).await;
+    // The first feed by name is the one reported.
+    assert_blocked(s, &b, "destinations[0].url", "a", "shared.example.net/");
+    let (s, b) = create(&h, json!({"url": "https://b-listed.example.net/"})).await;
+    assert_blocked(s, &b, "destinations[0].url", "b", "b-listed.example.net/");
+    // b is fetched again and again, and found unchanged by its digest.
+    assert!(
+        eventually(Duration::from_secs(10), || async {
+            feeds.requests("/b.txt").len() >= 3
+        })
+        .await
+    );
+    assert_eq!(feed_row(&h, "b").await.get::<i64, _>("generation"), 1);
+    assert!(feeds.requests("/b.txt").iter().all(Option::is_none));
+
+    // Another instance configured with a and c only: b and its entries
+    // go, c is added, and every instance reloads.
+    let ac = format!("a={},c={}", feeds.url("a.txt"), feeds.url("c.txt"));
+    let second = h
+        .second_instance(&[
+            ("RELINK_REPUTATION_FEEDS", &ac),
+            ("RELINK_REPUTATION_REFRESH_S", "1"),
+            ("RELINK_REPUTATION_POLL_MS", "50"),
+        ])
+        .await;
+    assert!(
+        eventually(Duration::from_secs(10), || async {
+            let names: Vec<String> =
+                sqlx::query_scalar("SELECT name FROM reputation_feeds ORDER BY name")
+                    .fetch_all(h.store.pool())
+                    .await
+                    .unwrap();
+            names == ["a", "c"]
+        })
+        .await
+    );
+    wait_prefixes(&second.app, 3).await;
+    wait_prefixes(h.app(), 3).await;
+    let feeds_of: Vec<String> =
+        sqlx::query_scalar("SELECT DISTINCT feed FROM reputation_hashes ORDER BY feed")
+            .fetch_all(h.store.pool())
+            .await
+            .unwrap();
+    assert_eq!(feeds_of, ["a", "c"]);
+    assert_eq!(
+        create(&h, json!({"url": "https://b-listed.example.net/"}))
+            .await
+            .0,
+        201
+    );
+    let (s, b) = create(&h, json!({"url": "https://c-listed.example.net/x"})).await;
+    assert_blocked(s, &b, "destinations[0].url", "c", "c-listed.example.net/");
+
+    // Moving a feed to another URL starts it over there.
+    feeds.set("a2.txt", "a-moved.example.net\n");
+    let moved = format!("a={},c={}", feeds.url("a2.txt"), feeds.url("c.txt"));
+    let third = h
+        .second_instance(&[
+            ("RELINK_REPUTATION_FEEDS", &moved),
+            ("RELINK_REPUTATION_REFRESH_S", "1"),
+            ("RELINK_REPUTATION_POLL_MS", "50"),
+        ])
+        .await;
+    assert!(
+        eventually(Duration::from_secs(10), || async {
+            create(&h, json!({"url": "https://a-moved.example.net/"}))
+                .await
+                .0
+                == 422
+        })
+        .await
+    );
+    assert!(feeds.requests("/a2.txt")[0].is_none());
+    // The first instance still lists the old URL but never stores it again:
+    // only a configuration change at start-up writes the list.
+    third.shutdown().await;
+    second.shutdown().await;
+    assert_eq!(
+        feed_row(&h, "a").await.get::<String, _>("url"),
+        feeds.url("a2.txt")
+    );
+}
+
+#[tokio::test]
+async fn oversized_feeds_are_refused_and_keep_nothing() {
+    let Some(admin) = admin_url() else { return };
+    let feeds = FeedServer::start().await;
+    feeds.set(
+        "many.txt",
+        "one.example.net\ntwo.example.net\nthree.example.net\n",
+    );
+    // Over 1 MiB of comments and one entry.
+    let mut big = "# padding\n".repeat(110_000);
+    big.push_str("big.example.net\n");
+    feeds.set("big.txt", &big);
+    feeds.set("ok.txt", "ok-listed.example.net\nok-two.example.net\n");
+    let cfg = format!(
+        "many={},big={},ok={}",
+        feeds.url("many.txt"),
+        feeds.url("big.txt"),
+        feeds.url("ok.txt")
+    );
+    let h = Harness::start(
+        &admin,
+        &[
+            ("RELINK_REPUTATION_FEEDS", &cfg),
+            ("RELINK_REPUTATION_REFRESH_S", "1"),
+            ("RELINK_REPUTATION_POLL_MS", "50"),
+            ("RELINK_REPUTATION_MAX_ENTRIES", "2"),
+            ("RELINK_REPUTATION_MAX_FEED_MB", "1"),
+        ],
+    )
+    .await;
+    assert!(
+        eventually(Duration::from_secs(10), || async {
+            let many = feed_row(&h, "many").await;
+            let big = feed_row(&h, "big").await;
+            many.get::<Option<String>, _>("last_error").is_some()
+                && big.get::<Option<String>, _>("last_error").is_some()
+        })
+        .await
+    );
+    assert_eq!(
+        feed_row(&h, "many")
+            .await
+            .get::<Option<String>, _>("last_error")
+            .as_deref(),
+        Some("has more than 2 entries")
+    );
+    assert_eq!(
+        feed_row(&h, "big")
+            .await
+            .get::<Option<String>, _>("last_error")
+            .as_deref(),
+        Some("is larger than 1048576 bytes")
+    );
+    wait_prefixes(h.app(), 2).await;
+    let per_feed: Vec<(String, i64)> = sqlx::query(
+        "SELECT feed, count(*) AS n FROM reputation_hashes GROUP BY feed ORDER BY feed",
+    )
+    .fetch_all(h.store.pool())
+    .await
+    .unwrap()
+    .iter()
+    .map(|r| (r.get("feed"), r.get("n")))
+    .collect();
+    assert_eq!(per_feed, [("ok".to_owned(), 2)]);
+    assert_eq!(
+        create(&h, json!({"url": "https://one.example.net/"}))
+            .await
+            .0,
+        201
+    );
+    assert_eq!(
+        create(&h, json!({"url": "https://ok-two.example.net/"}))
+            .await
+            .0,
+        422
+    );
+}
+
+#[tokio::test]
+async fn a_lost_notification_is_caught_by_the_poll() {
+    let Some(admin) = admin_url() else { return };
+    let h = Harness::start(
+        &admin,
+        &[
+            ("RELINK_REPUTATION_FETCH", "false"),
+            ("RELINK_REPUTATION_POLL_MS", "50"),
+        ],
+    )
+    .await;
+    // Written straight to the table, as a fetcher elsewhere would, without
+    // a notification.
+    sqlx::query(
+        "INSERT INTO reputation_feeds (name, url, refresh_s, generation, entries)
+         VALUES ('manual', 'https://feeds.invalid/x', 3600, 1, 1)",
+    )
+    .execute(h.store.pool())
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO reputation_hashes (hash, feed) VALUES ($1, 'manual')")
+        .bind(expression_hash("quiet.example.net/").to_vec())
+        .execute(h.store.pool())
+        .await
+        .unwrap();
+    wait_prefixes(h.app(), 1).await;
+    let (s, b) = create(&h, json!({"url": "https://quiet.example.net/"})).await;
+    assert_blocked(s, &b, "destinations[0].url", "manual", "quiet.example.net/");
+    // A notification alone (no new generation) changes nothing.
+    sqlx::query("SELECT pg_notify('relink_link_changes', $1)")
+        .bind(REPUTATION_CHANGED)
+        .execute(h.store.pool())
+        .await
+        .unwrap();
+    // This instance does not fetch, so the feed is never claimed.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let fetched: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT fetched_at FROM reputation_feeds WHERE name = 'manual'")
+            .fetch_one(h.store.pool())
+            .await
+            .unwrap();
+    assert!(fetched.is_none());
+    // With the database gone, a URL whose prefix matches cannot be
+    // confirmed, so it is not let through.
+    h.proxy.cut();
+    let (s, b) = create(&h, json!({"url": "https://quiet.example.net/"})).await;
+    assert_eq!(s, 503, "{b}");
+    h.proxy.restore();
+    assert_eq!(
+        metric(&h.metrics().await, "relink_reputation_prefixes"),
+        1.0
+    );
+}

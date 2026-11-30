@@ -192,7 +192,14 @@ turns on publishing to Workers KV; without it the origin works alone. With
 `RELINK_KV_ZONE_ID` as well, each verified domain is registered as a custom
 hostname of that Cloudflare zone, so its traffic reaches the Worker.
 `RELINK_ACME_DIRECTORY` turns on certificates for custom domains, and
-`RELINK_TLS_ADDR` serves them.
+`RELINK_TLS_ADDR` serves them. `RELINK_REPUTATION_FEEDS` names blocklist
+feeds (`name=https://...` pairs) of URLs, host names, hosts-file lines or
+`||host^` rules; they are fetched every `RELINK_REPUTATION_REFRESH_S`
+(an hour) with their validators, kept as SHA-256 hashes in Postgres and as
+4-byte prefixes in memory, and a link whose destinations, fallback, rule
+or app store URLs any feed lists is refused with 422
+`destination_blocked` (see
+[docs/DESIGN.md](docs/DESIGN.md#reputation-feeds)).
 
 ## Endpoints
 
@@ -358,7 +365,8 @@ Errors are `{"error":{"code":"invalid_argument","message":"...","request_id":"..
 The codes are `invalid_argument` 400, `unauthenticated` 401, `permission_denied`
 403, `quota_exceeded` 403, `not_found` 404,
 `method_not_allowed` 405, `already_exists` 409, `failed_precondition` 409,
-`payload_too_large` 413,
+`payload_too_large` 413, `destination_blocked` 422 (a URL a blocklist feed
+lists),
 `unsupported_media_type` 415, `resource_exhausted` 429, `internal` 500 and
 `unavailable` 503. Another owner's link answers `not_found`.
 

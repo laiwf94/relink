@@ -39,6 +39,7 @@ use crate::partitions;
 use crate::protect::{self, Hasher};
 use crate::ratelimit::{KeyedLimiter, Rate};
 use crate::redirect;
+use crate::reputation::{self, Reputation, ReputationWorker};
 use crate::resolver::{LinkSource, Resolver};
 use crate::schedule;
 use crate::session;
@@ -85,6 +86,8 @@ pub struct App {
     pub hasher: Hasher,
     /// Live click streams (src/live.rs).
     pub live: Arc<LiveHub>,
+    /// Blocklist prefixes, to screen links' URLs (src/reputation.rs).
+    pub reputation: Arc<Reputation>,
 }
 
 /// Credentials tracked by the API rate limiter (one bucket per key or person).
@@ -149,6 +152,7 @@ impl App {
             tls: cfg.tls.clone().map(Tls::new),
             hasher: Hasher::default(),
             live: Arc::new(LiveHub::new(cfg.live, metrics.clone())),
+            reputation: Arc::new(Reputation::default()),
             shutting_down: AtomicBool::new(false),
             change_feed: AtomicBool::new(false),
             kv_wake: Arc::new(Notify::new()),
@@ -172,6 +176,7 @@ impl App {
             db_pool_idle: self.db.pool_stats().1,
             tls_certificates: self.tls.as_ref().map_or(0, |t| t.store.len()),
             live_streams: self.live.streams(),
+            reputation_prefixes: self.reputation.prefixes().len(),
         }
     }
 
@@ -508,6 +513,19 @@ pub async fn start(cfg: Config, db: Db) -> Result<Running, String> {
         None
     };
 
+    // On every instance: it loads the prefix set; it fetches feeds only
+    // where RELINK_REPUTATION_FETCH is on.
+    let reputation_worker = tokio::spawn(
+        ReputationWorker::new(
+            db.clone(),
+            cfg.reputation.clone(),
+            app.reputation.clone(),
+            metrics.clone(),
+        )
+        .map_err(|e| format!("cannot build the blocklist feed client: {e}"))?
+        .run(bg_rx.clone()),
+    );
+
     let job_worker = cfg
         .jobs
         .enabled
@@ -589,7 +607,14 @@ pub async fn start(cfg: Config, db: Db) -> Result<Running, String> {
         // The flusher stops retrying a little early so it can still count
         // what it could not write before the supervisor gives up on it.
         let _ = drain_tx.send(Some(deadline - timeout / 10));
-        let mut tasks: Vec<JoinHandle<()>> = vec![flusher, listener, relay, maintenance, scheduler];
+        let mut tasks: Vec<JoinHandle<()>> = vec![
+            flusher,
+            listener,
+            relay,
+            maintenance,
+            scheduler,
+            reputation_worker,
+        ];
         tasks.extend(health);
         tasks.extend(deliveries);
         tasks.extend(job_worker);
@@ -677,6 +702,7 @@ async fn listen_for_changes(app: Arc<App>, mut stop: watch::Receiver<bool>) {
         domains::spawn_reload(app.clone());
         acme::spawn_reload(app.clone());
         tls::spawn_reload(app.clone());
+        app.reputation.wake.notify_one();
         app.change_feed.store(true, Ordering::Release);
         tracing::info!("listening for link changes");
         loop {
@@ -695,6 +721,8 @@ async fn listen_for_changes(app: Arc<App>, mut stop: watch::Receiver<bool>) {
                             tls::spawn_reload(app.clone());
                         } else if n.payload() == acme::CHALLENGES_CHANGED {
                             acme::spawn_reload(app.clone());
+                        } else if n.payload() == reputation::REPUTATION_CHANGED {
+                            app.reputation.wake.notify_one();
                         } else if let Some((id, key)) = parse_change(n.payload()) {
                             app.link_changed(id, key).await;
                         }
