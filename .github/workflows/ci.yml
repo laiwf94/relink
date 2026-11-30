@@ -38,13 +38,21 @@ jobs:
       # starts on its own mid-run stalls queries for seconds and once held
       # a click flush past its 2 s timeout (#83, #86). This Postgres is
       # thrown away with the job, so it checkpoints only once it is done.
+      # Slow statements, lock waits and autovacuum runs are logged, and the
+      # log is printed when the job ends, so a stalled query names its cause
+      # (#90).
       - name: No Postgres checkpoints during the run
         run: |
           psql "$RELINK_TEST_DATABASE_URL" -v ON_ERROR_STOP=1 \
             -c "ALTER SYSTEM SET max_wal_size = '8GB'" \
             -c "ALTER SYSTEM SET checkpoint_timeout = '1d'" \
+            -c "ALTER SYSTEM SET log_min_duration_statement = '250ms'" \
+            -c "ALTER SYSTEM SET log_lock_waits = on" \
+            -c "ALTER SYSTEM SET log_autovacuum_min_duration = 0" \
             -c "SELECT pg_reload_conf()"
-          psql "$RELINK_TEST_DATABASE_URL" -Atc "SHOW max_wal_size" -c "SHOW checkpoint_timeout"
+          psql "$RELINK_TEST_DATABASE_URL" -Atc "SHOW max_wal_size" -c "SHOW checkpoint_timeout" \
+            -c "SHOW log_min_duration_statement" -c "SHOW log_lock_waits" \
+            -c "SHOW log_autovacuum_min_duration"
       - name: Format
         run: cargo fmt --check
       - name: Clippy
