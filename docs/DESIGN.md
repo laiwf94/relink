@@ -17,9 +17,10 @@ Out of scope for now: a web console, and storage other than Postgres.
 URL validation, expiry, the geo rule, health-aware destination choice, A/B
 assignment and the cookie that makes it sticky, and the JSON shape of a link.
 It also holds the HyperLogLog++ sketches for unique counts, so the origin
-and the edge build the same bytes, and the QR encoder.
+and the edge build the same bytes, the QR encoder, and lookalike scoring.
 It does no I/O, owns no clock and no random source (callers pass both in), and
-depends only on `url`, `chrono` without its clock, `serde`, `sha2` and `hmac`.
+depends only on `url` (and the `idna` it brings), `chrono` without its
+clock, `serde`, `sha2` and `hmac`.
 That is what lets it build for `wasm32-unknown-unknown`, and CI checks that
 it still does.
 
@@ -2520,6 +2521,63 @@ prefix match that cannot be confirmed because Postgres is down is refused
 with 503 like any other write. Links written before a feed listed their
 destination are not rechecked yet.
 
+## Lookalike domains
+
+A phishing link rarely points at a domain a feed lists yet; it points at
+one registered this morning that reads like a brand the visitor trusts:
+`pаypal.com` with a Cyrillic `а`, `paypa1.com`, `paypal-verify.example`.
+`relink-core/src/lookalike.rs` scores hosts against the brands the operator
+protects, so the origin and, later, the edge score them alike.
+
+**Brands.** `RELINK_LOOKALIKE_BRANDS` lists the domains the brands own
+(`paypal.com, paypal.me, example-bank.co.uk`), up to 256. A brand's name is
+the first label of its domains, and domains with the same first label are
+one brand. A name must have three letters or more: `hp` or `ups` is inside
+too many honest words. A host that is one of a brand's domains, or under
+one, is never compared with that brand.
+
+**Skeletons.** Both sides are reduced to a skeleton before they are
+compared, the TR39 idea restricted to what passes for ASCII. The host is
+decoded from punycode and lower-cased. Characters drawn like a Latin letter
+become that letter: 258 of them from the Latin, IPA, Greek, Cyrillic and
+Armenian blocks, such as `а`, `ο`, `é`, `ı`, `ɡ` and `ӏ`. Fullwidth forms
+are narrowed. Combining marks and characters that draw nothing are dropped:
+zero-width spaces and joiners, the soft hyphen and the byte order mark. Then
+`0` reads as `o`, `1` as `l`, `rn` as `m` and `vv` as `w`. A skeleton of a
+skeleton is the same skeleton, which the `lookalike` fuzz target checks.
+
+**Scores.** Every label but the top-level one is compared with every brand,
+and the host gets its highest score:
+
+| Signal | Example for `paypal.com` | Score |
+|---|---|---|
+| Homograph: the brand's skeleton, other characters, some non-ASCII | `pаypal.com` | 95 |
+| Homograph in ASCII | `paypa1.com`, `rnicrosoft.com` | 90 |
+| The name on a domain the brand does not own | `paypal.co`; `paypal.evil.example` | 80; 70 below the registered label |
+| One edit (insert, delete, change, swap two neighbours), names of 5 letters or more | `paypall.com`, `pyapal.com` | 75 |
+| Two edits, names of 9 letters or more | `mikrosoftt.com` | 60 |
+| The name as a hyphen-separated part; inside a longer label, names of 6 letters or more | `paypal-login.example`; `mypaypalaccount.example` | 65; 60 |
+| Latin mixed with Greek, Cyrillic or Armenian in one label | `gооgle-docs.example` | 55 |
+
+The edit distance is the optimal string alignment distance, bounded: it
+keeps two rows of the table and stops when a whole row is over the bound,
+and it is checked against the full table on every pair of strings of up
+to four letters over three characters. Mixed scripts are flagged without
+any brand, because TR39's "highly restrictive" level forbids every such
+pair in a label and no honest name needs one; Latin with Han, kana or
+Hangul is not mixed. Fifty is the flag: everything above is suspicious.
+
+**Where hosts are scored.** Wherever links are screened against the feeds
+(create, import, template, patch and schedule), the host of every distinct
+URL is scored too. A flagged host is counted in
+`relink_lookalike_flagged_total` and logged with the field, label, brand,
+signal and score, and the link is still written: a lookalike is evidence
+for a moderator, not proof, and the moderation queue that holds it is the
+next part of this work. Scoring costs about 47 µs for a host of two
+ordinary labels against 256 brand domains and about 9 µs for a homograph,
+once per URL when a link is written and never per click (`cargo bench --
+lookalike`).
+
 ## Health checks and SSRF
 
 The worker claims due links with `FOR NO KEY UPDATE SKIP LOCKED`, so several
@@ -2635,6 +2693,7 @@ and counts the clicks it could not write.
 | Schedules | 20 pending per link; `run_at` within 10 years; due schedules looked for every second (`RELINK_SCHEDULE_POLL_MS`), 100 per query |
 | QR codes | byte mode, versions 1 to 40: 2,953 bytes at L, 2,331 at M, 1,663 at Q, 1,273 at H; quiet zone 0 to 16 modules (4 by default); 1 to 32 pixels per module (8 by default); `GET /v1/links/{code}/qr` cached privately for 5 minutes |
 | Blocklist feeds | 32; bodies up to 64 MiB (`RELINK_REPUTATION_MAX_FEED_MB`, 1 to 4,096); 2,000,000 distinct entries each (`RELINK_REPUTATION_MAX_ENTRIES`, 1 to 10⁸); lines up to 4 KiB; fetched hourly (`RELINK_REPUTATION_REFRESH_S`) within 2 minutes (`RELINK_REPUTATION_TIMEOUT_MS`); 5 redirects; 30 expressions per URL checked; 4 bytes of memory per entry |
+| Brand domains for lookalike scoring | 256 (`RELINK_LOOKALIKE_BRANDS`); names of 3 letters or more; hosts of 253 bytes or fewer are scored |
 | Domain apps | 8 iOS and 8 Android apps per domain, 8 fingerprints per Android app; bundle ID 155 characters |
 | Alias | 3 to 64 of `[A-Za-z0-9_-]`, alphanumeric at both ends |
 | Generated code | 7 base62 characters by default (4 to 32); collisions retried 5 times |
@@ -2698,7 +2757,7 @@ audit` known advisories.
 | `sqlx` | Postgres driver with a pool, `LISTEN/NOTIFY` and embedded migrations, without an ORM. Queries are plain SQL strings. |
 | `reqwest` | HTTP client for health probes, the KV API, the OpenID Connect provider and the ACME CA. It accepts a custom DNS resolver, which the SSRF defence depends on. |
 | `serde`, `serde_json` | JSON for the API, the KV record and the edge wire format. |
-| `url` | WHATWG URL parsing and IDNA; not something to hand-roll when the result decides where a server sends requests. |
+| `url` | WHATWG URL parsing and IDNA; not something to hand-roll when the result decides where a server sends requests. Its `idna` is named directly by relink-core to decode punycode labels for lookalike scoring, at the version `url` already brings. |
 | `rustls`, `tokio-rustls` | TLS termination: the handshake, record layer and certificate selection by SNI, on the aws-lc-rs provider. TLS is not code to hand-roll, and both are already in the tree through reqwest at these versions, so they add no new code to the build. |
 | `ring` | RS256 and ES256 signature verification for OpenID Connect ID tokens, and P-256 key generation and ES256 signing for ACME requests and certificate requests, and AES-256-GCM for keys at rest. RSA and ECDSA are not code to hand-roll, and `ring` is already in the tree through rustls, so it adds no new code to the build. |
 | `hmac`, `sha2`, `subtle` | HMAC-SHA256 for A/B cookies and visitor hashes, SHA-256 for keys and the audit chain, constant-time comparison. |

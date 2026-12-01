@@ -2,7 +2,8 @@
 //! schedule with their validators, stored as hashes and loaded as prefix
 //! sets; links refused at create, patch and schedule time; feed changes,
 //! failures and limits; the stored feed list following the configuration;
-//! and an instance that does not fetch picking up what another fetched.
+//! an instance that does not fetch picking up what another fetched; and
+//! lookalikes of protected brands counted when links are written.
 
 mod common;
 
@@ -706,4 +707,69 @@ async fn a_lost_notification_is_caught_by_the_poll() {
         metric(&h.metrics().await, "relink_reputation_prefixes"),
         1.0
     );
+}
+
+async fn flagged(h: &Harness) -> f64 {
+    metric(&h.metrics().await, "relink_lookalike_flagged_total")
+}
+
+#[tokio::test]
+async fn lookalikes_of_protected_brands_are_counted_and_written() {
+    let Some(admin) = admin_url() else { return };
+    let h = Harness::start(
+        &admin,
+        &[("RELINK_LOOKALIKE_BRANDS", "paypal.com,paypal.me")],
+    )
+    .await;
+    assert_eq!(flagged(&h).await, 0.0);
+
+    // The brand's own domains, and hosts like nothing, are not counted.
+    for url in [
+        "https://www.paypal.com/signin",
+        "https://paypal.me/someone",
+        "https://shop.example.net/",
+    ] {
+        let (s, b) = create(&h, json!({ "url": url })).await;
+        assert_eq!(s, 201, "{url}: {b}");
+    }
+    assert_eq!(flagged(&h).await, 0.0);
+
+    // A homograph (Cyrillic а, sent in Unicode and stored as punycode), a
+    // typo and the name inside a label are each counted once, and the link
+    // is still written: a score is for review, not a refusal.
+    let (s, b) = create(&h, json!({"url": "https://p\u{430}ypal.com/login"})).await;
+    assert_eq!(s, 201, "{b}");
+    assert_eq!(
+        b["destinations"][0]["url"],
+        "https://xn--pypal-4ve.com/login"
+    );
+    assert_eq!(flagged(&h).await, 1.0);
+    let (s, b) = create(&h, json!({"url": "https://paypall.com/"})).await;
+    assert_eq!(s, 201, "{b}");
+    assert_eq!(flagged(&h).await, 2.0);
+
+    // Every URL a visitor can be sent to is scored, each distinct URL once.
+    let (s, b) = create(
+        &h,
+        json!({"destinations": [
+            {"url": "https://paypal-verify.example.net/", "weight": 1},
+            {"url": "https://paypal-verify.example.net/", "weight": 1},
+            {"url": "https://shop.example.net/", "weight": 1},
+        ], "alias": "split"}),
+    )
+    .await;
+    assert_eq!(s, 201, "{b}");
+    assert_eq!(flagged(&h).await, 3.0);
+
+    // Changes are scored too.
+    let (s, b) = h
+        .api(
+            Method::PATCH,
+            "/v1/links/split",
+            &h.alice,
+            Some(json!({"url": "https://xn--pypal-4ve.com/"})),
+        )
+        .await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(flagged(&h).await, 4.0);
 }

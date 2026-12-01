@@ -12,6 +12,7 @@ pub mod gate;
 pub mod hex;
 pub mod hll;
 pub mod host;
+pub mod lookalike;
 pub mod model;
 pub mod netguard;
 pub mod qr;

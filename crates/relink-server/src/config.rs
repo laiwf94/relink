@@ -22,6 +22,7 @@ use crate::reputation::{self, ReputationConfig};
 use crate::tls::TlsConfig;
 use crate::trust::TrustedProxies;
 use crate::util::hex_decode;
+use relink_core::lookalike::BrandList;
 
 pub const DEFAULT_KV_API_BASE: &str = "https://api.cloudflare.com/client/v4";
 
@@ -675,6 +676,13 @@ impl Config {
                 timeout: v.millis("RELINK_REPUTATION_TIMEOUT_MS", 120_000, 100, 3_600_000)?,
                 max_bytes: v.parse::<u64>("RELINK_REPUTATION_MAX_FEED_MB", 64, 1, 4_096)? << 20,
                 max_entries: v.parse("RELINK_REPUTATION_MAX_ENTRIES", 2_000_000, 1, 100_000_000)?,
+                brands: v
+                    .raw("RELINK_LOOKALIKE_BRANDS")
+                    .map(|b| {
+                        BrandList::parse(&b).map_err(|e| format!("RELINK_LOOKALIKE_BRANDS: {e}"))
+                    })
+                    .transpose()?
+                    .unwrap_or_default(),
             },
             api_rate: Rate {
                 per_second: v.parse("RELINK_API_RATE", 10.0, 0.01, 100_000.0)?,
@@ -1193,6 +1201,7 @@ mod tests {
                 timeout: Duration::from_secs(120),
                 max_bytes: 64 << 20,
                 max_entries: 2_000_000,
+                brands: BrandList::default(),
             }
         );
         let c = from(&[
@@ -1207,8 +1216,14 @@ mod tests {
             ("RELINK_REPUTATION_TIMEOUT_MS", "5000"),
             ("RELINK_REPUTATION_MAX_FEED_MB", "2"),
             ("RELINK_REPUTATION_MAX_ENTRIES", "10"),
+            (
+                "RELINK_LOOKALIKE_BRANDS",
+                "paypal.com, paypal.me,example-bank.com",
+            ),
         ])
         .unwrap();
+        assert_eq!(c.reputation.brands.len(), 2);
+        assert!(c.reputation.brands.assess("paypa1.com").unwrap().flagged());
         let feeds = c.reputation.feeds.as_deref().unwrap();
         assert_eq!(feeds.len(), 1);
         assert_eq!(feeds[0].name, "urlhaus");
@@ -1237,6 +1252,8 @@ mod tests {
             ("RELINK_REPUTATION_TIMEOUT_MS", "99"),
             ("RELINK_REPUTATION_MAX_FEED_MB", "4097"),
             ("RELINK_REPUTATION_MAX_ENTRIES", "0"),
+            ("RELINK_LOOKALIKE_BRANDS", "hp.com"),
+            ("RELINK_LOOKALIKE_BRANDS", "not a domain"),
         ] {
             let e = from(&[base, (name, bad)]).unwrap_err();
             assert!(e.starts_with(&format!("{name}:")), "{name}={bad:?}: {e}");

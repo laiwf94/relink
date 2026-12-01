@@ -408,6 +408,7 @@ pub struct Metrics {
     pub reputation_failures: Counter,
     pub reputation_checks: Counter,
     pub reputation_blocked: Counter,
+    pub lookalike_flagged: Counter,
     /// Gauge: aggregated click rows held by the flusher.
     pub backlog: AtomicU64,
 }
@@ -479,6 +480,7 @@ impl Default for Metrics {
             reputation_failures: Counter::default(),
             reputation_checks: Counter::default(),
             reputation_blocked: Counter::default(),
+            lookalike_flagged: Counter::default(),
             live_relay_dropped: Counter::default(),
             live_refused: Counter::default(),
             backlog: AtomicU64::new(0),
@@ -597,7 +599,7 @@ impl Metrics {
             .iter()
             .map(|k| (k.as_str(), self.quota_exceeded_count(*k))),
         );
-        let counters: [(&str, &str, u64); 59] = [
+        let counters: [(&str, &str, u64); 60] = [
             (
                 "relink_kv_writes_total",
                 "Link and domain records written to Workers KV.",
@@ -737,6 +739,11 @@ impl Metrics {
                 "relink_reputation_blocked_total",
                 "Link URLs refused because a blocklist feed lists them.",
                 self.reputation_blocked.get(),
+            ),
+            (
+                "relink_lookalike_flagged_total",
+                "Link URLs written whose host looks like a protected brand's.",
+                self.lookalike_flagged.get(),
             ),
             (
                 "relink_conversions_total",

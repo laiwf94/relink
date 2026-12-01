@@ -30,6 +30,7 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use axum::http::header;
+use relink_core::lookalike::BrandList;
 use sha2::{Digest, Sha256};
 use sqlx::Row;
 use tokio::sync::{Notify, watch};
@@ -108,6 +109,8 @@ pub struct ReputationConfig {
     pub max_bytes: u64,
     /// Most distinct entries one feed may have.
     pub max_entries: u64,
+    /// Brands whose lookalikes are flagged (`RELINK_LOOKALIKE_BRANDS`).
+    pub brands: BrandList,
 }
 
 /// Parses `RELINK_REPUTATION_FEEDS`: `name=url` pairs separated by commas
@@ -834,6 +837,7 @@ pub(crate) async fn screen(app: &App, urls: &[(String, &str)]) -> Result<(), Api
         }
         seen.push(url);
         app.metrics.reputation_checks.inc();
+        flag_lookalike(app, field, url);
         let hit = app.reputation.check(&app.db, url).await.inspect_err(|_| {
             app.metrics.db_error(DbOp::Reputation);
         })?;
@@ -851,6 +855,28 @@ pub(crate) async fn screen(app: &App, urls: &[(String, &str)]) -> Result<(), Api
         }
     }
     Ok(())
+}
+
+/// Scores the host of `url` against the configured brands and counts and
+/// logs a lookalike (relink_core::lookalike). The link is still written;
+/// a flagged host is evidence for review, not proof of abuse.
+fn flag_lookalike(app: &App, field: &str, url: &str) {
+    let brands = &app.cfg.reputation.brands;
+    let Ok(parsed) = Url::parse(url) else { return };
+    let host = parsed.host_str().unwrap_or_default();
+    let Some(finding) = brands.assess(host).filter(|f| f.flagged()) else {
+        return;
+    };
+    app.metrics.lookalike_flagged.inc();
+    tracing::info!(
+        field,
+        host = %host,
+        label = %finding.label,
+        brand = finding.brand.as_deref().unwrap_or(""),
+        signal = finding.signal.as_str(),
+        score = finding.score,
+        "destination looks like a protected brand"
+    );
 }
 
 // ---------------------------------------------------------------------------

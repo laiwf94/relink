@@ -14,6 +14,7 @@ use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, Request};
 use criterion::{Criterion, criterion_group, criterion_main};
 use relink_core::conversion::{self, ClickId, Target};
+use relink_core::lookalike::{BrandList, MAX_BRAND_DOMAINS, skeleton};
 use relink_core::qr::{EcLevel, QrCode, Render};
 use relink_server::abtest::{Signer, choose};
 use relink_server::cache::{Cache, Config as CacheConfig};
@@ -445,5 +446,24 @@ fn qr_codes(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, redirect_path, components, qr_codes);
+/// Scoring a destination host against the most brand domains allowed:
+/// paid once per distinct URL when a link is written, never per click.
+fn lookalikes(c: &mut Criterion) {
+    let domains: Vec<String> = (0..MAX_BRAND_DOMAINS - 1)
+        .map(|i| format!("brandname{i}.example"))
+        .chain(["paypal.com".to_owned()])
+        .collect();
+    let brands = BrandList::parse(&domains.join(",")).unwrap();
+    c.bench_function("lookalike_clean_host_256_brands", |b| {
+        b.iter(|| brands.assess(std::hint::black_box("shop.example-store.net")))
+    });
+    c.bench_function("lookalike_homograph_256_brands", |b| {
+        b.iter(|| brands.assess(std::hint::black_box("login.xn--pypal-4ve.com")))
+    });
+    c.bench_function("lookalike_skeleton", |b| {
+        b.iter(|| skeleton(std::hint::black_box("secure-p\u{430}yp\u{430}l-verify")))
+    });
+}
+
+criterion_group!(benches, redirect_path, components, qr_codes, lookalikes);
 criterion_main!(benches);

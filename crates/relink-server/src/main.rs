@@ -100,6 +100,7 @@
 //! | `RELINK_REPUTATION_TIMEOUT_MS` | `120000` | Bound on one fetch, applying the entries included (100 to 3600000) |
 //! | `RELINK_REPUTATION_MAX_FEED_MB` | `64` | Largest feed body (1 to 4096); a larger feed fails and keeps its entries |
 //! | `RELINK_REPUTATION_MAX_ENTRIES` | `2000000` | Most distinct entries one feed may have (1 to 100000000) |
+//! | `RELINK_LOOKALIKE_BRANDS` | unset | Domains of brands to protect, separated by commas or spaces (at most 256; each brand name, the first label, 3 letters or more). A link URL whose host looks like one of them (homographs, the name on another domain, one or two edits, the name inside a label) or mixes Latin with Cyrillic, Greek or Armenian in one label is counted in `relink_lookalike_flagged_total` and logged |
 //! | `RELINK_API_RATE` / `RELINK_API_BURST` | `10` / `20` | Per-key token bucket for the API |
 //! | `RELINK_AUTH_LOOKUP_RATE` | `200` | Database lookups per second for API keys not in the auth cache; excess callers get 429 |
 //! | `RELINK_AUTH_LOOKUP_RATE_PER_IP` | `5` | The same per client address (burst twice that) |
