@@ -486,6 +486,11 @@ async fn late_clicks_and_lookalike_referrers_against_postgres() {
         .await
         .unwrap();
     let today = utc_day(now_ms());
+    // A database that was running three days ago has that day's partition,
+    // which a fresh one early in a month does not (#91).
+    relink_server::partitions::maintain(&store, today - 3, 13)
+        .await
+        .unwrap();
     let metrics = Arc::new(Metrics::default());
     let mut f = Flusher::new(Arc::new(store.clone()), metrics.clone(), flush_cfg());
     f.absorb(click(link.id, today - 3, None, [1; 16]));
