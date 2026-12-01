@@ -191,6 +191,26 @@ impl Link {
     pub fn weights(&self) -> Vec<u32> {
         self.destinations.iter().map(|d| d.weight).collect()
     }
+
+    /// Every web URL the link can send a visitor to: its destinations, its
+    /// targeting rules' URLs and its fallback, in that order, each once.
+    /// App targets are not included: they are deep links into an app, not
+    /// pages a redirect chain continues through.
+    pub fn web_urls(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::with_capacity(self.destinations.len() + 1);
+        let all = self
+            .destinations
+            .iter()
+            .map(|d| d.url.as_str())
+            .chain(self.rules.rules().iter().map(|r| r.url.as_str()))
+            .chain(self.fallback_url.as_deref());
+        for url in all {
+            if !out.contains(&url) {
+                out.push(url);
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]
@@ -218,6 +238,32 @@ mod tests {
         assert_eq!(GeoMode::parse("deny"), Some(GeoMode::Deny));
         assert_eq!(GeoMode::parse("x"), None);
         assert_eq!(GeoMode::Deny.as_str(), "deny");
+    }
+
+    #[test]
+    fn web_urls_lists_every_page_a_visitor_can_reach_once() {
+        let json = r#"{"id":7,"code":"abc","destinations":[
+            {"url":"https://a.example.com/","weight":1},
+            {"url":"https://b.example.com/","weight":1},
+            {"url":"https://a.example.com/","weight":1}],
+            "destinations_version":1,"redirect_status":302,"enabled":true,
+            "fallback_url":"https://fallback.example.com/"}"#;
+        let mut link: Link = serde_json::from_str(json).unwrap();
+        let rules: Vec<crate::rules_v2::Rule> = serde_json::from_str(
+            r#"[{"if":{"country":["US"]},"url":"https://us.example.com/"},
+                {"if":{"country":["DE"]},"url":"https://b.example.com/"}]"#,
+        )
+        .unwrap();
+        link.rules = RuleSet::new(rules).unwrap();
+        assert_eq!(
+            link.web_urls(),
+            [
+                "https://a.example.com/",
+                "https://b.example.com/",
+                "https://us.example.com/",
+                "https://fallback.example.com/",
+            ]
+        );
     }
 
     #[test]

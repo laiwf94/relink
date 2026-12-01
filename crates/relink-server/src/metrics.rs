@@ -409,6 +409,10 @@ pub struct Metrics {
     pub reputation_checks: Counter,
     pub reputation_blocked: Counter,
     pub lookalike_flagged: Counter,
+    pub chain_link_hops: Counter,
+    pub chain_redirect_hops: Counter,
+    pub chain_unresolved: Counter,
+    pub chain_cut: Counter,
     /// Gauge: aggregated click rows held by the flusher.
     pub backlog: AtomicU64,
 }
@@ -481,6 +485,10 @@ impl Default for Metrics {
             reputation_checks: Counter::default(),
             reputation_blocked: Counter::default(),
             lookalike_flagged: Counter::default(),
+            chain_link_hops: Counter::default(),
+            chain_redirect_hops: Counter::default(),
+            chain_unresolved: Counter::default(),
+            chain_cut: Counter::default(),
             live_relay_dropped: Counter::default(),
             live_refused: Counter::default(),
             backlog: AtomicU64::new(0),
@@ -599,7 +607,7 @@ impl Metrics {
             .iter()
             .map(|k| (k.as_str(), self.quota_exceeded_count(*k))),
         );
-        let counters: [(&str, &str, u64); 60] = [
+        let counters: [(&str, &str, u64); 64] = [
             (
                 "relink_kv_writes_total",
                 "Link and domain records written to Workers KV.",
@@ -744,6 +752,26 @@ impl Metrics {
                 "relink_lookalike_flagged_total",
                 "Link URLs written whose host looks like a protected brand's.",
                 self.lookalike_flagged.get(),
+            ),
+            (
+                "relink_chain_link_hops_total",
+                "Redirect chain hops through a link on this deployment, scored when links are screened.",
+                self.chain_link_hops.get(),
+            ),
+            (
+                "relink_chain_redirect_hops_total",
+                "Redirect chain hops through another site's redirect, scored when links are screened.",
+                self.chain_redirect_hops.get(),
+            ),
+            (
+                "relink_chain_unresolved_total",
+                "Redirect chain URLs whose next hop could not be learnt in time; the chain was scored as far as it was known.",
+                self.chain_unresolved.get(),
+            ),
+            (
+                "relink_chain_cut_total",
+                "Redirect chain hops not followed because the chain was over 5 hops deep or 32 URLs wide.",
+                self.chain_cut.get(),
             ),
             (
                 "relink_conversions_total",

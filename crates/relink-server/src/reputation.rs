@@ -23,14 +23,18 @@
 //!
 //! Links are screened when they are created or changed (and when a change
 //! is scheduled): a destination, fallback, rule or app store URL that
-//! matches any feed is refused with `422 destination_blocked`.
+//! matches any feed is refused with `422 destination_blocked`, and so is
+//! one whose redirect chain, followed five hops through this deployment's
+//! links and other sites' redirects ([`crate::resolver::Walk`]), reaches a
+//! URL that does.
 
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use axum::http::header;
 use relink_core::lookalike::BrandList;
+use relink_core::site::{self, Target};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
 use tokio::sync::{Notify, watch};
@@ -38,8 +42,9 @@ use url::{Host, Url};
 
 use crate::api::ApiError;
 use crate::metrics::{DbOp, Metrics};
+use crate::resolver::{Chain, ChainScope, Hop, HopFetcher, Local, Via, Walk};
 use crate::server::App;
-use crate::store::{CHANGES_CHANNEL, Db, DbError};
+use crate::store::{CHANGES_CHANNEL, Db, DbError, link_key};
 use crate::util::stopped;
 
 /// The [`CHANGES_CHANNEL`] payload sent when a feed's entries change.
@@ -111,6 +116,36 @@ pub struct ReputationConfig {
     pub max_entries: u64,
     /// Brands whose lookalikes are flagged (`RELINK_LOOKALIKE_BRANDS`).
     pub brands: BrandList,
+    /// Which redirect chains are followed when links are screened
+    /// (`RELINK_CHAIN_FOLLOW`).
+    pub chain: ChainFollow,
+    /// Time one screening may spend asking other sites where they redirect
+    /// (`RELINK_CHAIN_TIMEOUT_MS`).
+    pub chain_timeout: Duration,
+}
+
+/// How far redirect chains are followed when links are screened.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChainFollow {
+    /// Not at all: only the link's own URLs are scored.
+    Off,
+    /// Through links on this deployment's own domains, which costs no
+    /// request to anyone.
+    Links,
+    /// Through this deployment's links and other sites' redirects.
+    #[default]
+    All,
+}
+
+impl ChainFollow {
+    pub fn parse(raw: &str) -> Option<ChainFollow> {
+        match raw.trim() {
+            "off" => Some(ChainFollow::Off),
+            "links" => Some(ChainFollow::Links),
+            "all" => Some(ChainFollow::All),
+            _ => None,
+        }
+    }
 }
 
 /// Parses `RELINK_REPUTATION_FEEDS`: `name=url` pairs separated by commas
@@ -827,40 +862,147 @@ async fn load_prefixes(db: &Db) -> Result<PrefixSet, DbError> {
 // ---------------------------------------------------------------------------
 // Screening links
 
-/// Refuses the request if any of `urls` (a field name and its URL) is on a
-/// feed. Each URL is checked once.
+/// Refuses the request if any of `urls` (a field name and its URL), or any
+/// URL their redirect chains lead to, is on a feed. Each URL is checked
+/// once, and the link's own URLs before any chain is followed. Every URL is
+/// also scored for lookalikes.
 pub(crate) async fn screen(app: &App, urls: &[(String, &str)]) -> Result<(), ApiError> {
-    let mut seen: Vec<&str> = Vec::with_capacity(urls.len());
+    let mut starts: Vec<&str> = Vec::with_capacity(urls.len());
     for (field, url) in urls {
-        if seen.contains(url) {
+        if starts.contains(url) {
             continue;
         }
-        seen.push(url);
-        app.metrics.reputation_checks.inc();
-        flag_lookalike(app, field, url);
-        let hit = app.reputation.check(&app.db, url).await.inspect_err(|_| {
-            app.metrics.db_error(DbOp::Reputation);
-        })?;
-        if let Some(hit) = hit {
-            app.metrics.reputation_blocked.inc();
-            tracing::info!(feed = %hit.feed, expression = %hit.expression, "destination refused: on a blocklist");
-            return Err(ApiError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "destination_blocked",
-                format!(
-                    "{field} is on the {} blocklist (as {})",
-                    hit.feed, hit.expression
-                ),
-            ));
+        starts.push(url);
+        if let Some(hit) = check_hop(app, field, url, 0).await? {
+            return Err(blocked(field, None, &hit));
+        }
+    }
+    let follow = app.cfg.reputation.chain;
+    if follow == ChainFollow::Off || starts.is_empty() {
+        return Ok(());
+    }
+    let locate = |u: &Url| locate(app, u);
+    let scope = ChainScope {
+        locate: &locate,
+        fetcher: match follow {
+            ChainFollow::All => app.hops.as_ref().map(|h| h as &dyn HopFetcher),
+            _ => None,
+        },
+        deadline: Instant::now() + app.cfg.reputation.chain_timeout,
+    };
+    // Each depth is scored before the next is asked for, so a chain stops
+    // at its first listed URL and that URL is never requested.
+    let mut walk = Walk::new(&starts);
+    let result = loop {
+        if !walk.step(&app.resolver, &scope).await {
+            break Ok(());
+        }
+        let chain = walk.chain();
+        if let Err(e) = check_level(app, urls, chain, walk.level()).await {
+            break Err(e);
+        }
+    };
+    let chain = walk.chain();
+    app.metrics.chain_unresolved.add(chain.unresolved as u64);
+    app.metrics.chain_cut.add(chain.cut as u64);
+    result
+}
+
+/// Scores and checks the hops `level` of `chain`, counting them.
+async fn check_level(
+    app: &App,
+    urls: &[(String, &str)],
+    chain: &Chain,
+    level: std::ops::Range<usize>,
+) -> Result<(), ApiError> {
+    for i in level {
+        let hop = &chain.hops[i];
+        match hop.via {
+            Via::Link => app.metrics.chain_link_hops.inc(),
+            _ => app.metrics.chain_redirect_hops.inc(),
+        }
+        let start = &chain.start_of(i).url;
+        let field = urls
+            .iter()
+            .find(|(_, u)| u == start)
+            .map_or("url", |(f, _)| f.as_str());
+        if let Some(hit) = check_hop(app, field, &hop.url, hop.depth).await? {
+            return Err(blocked(field, Some(hop), &hit));
         }
     }
     Ok(())
 }
 
+/// Scores one URL of a chain for lookalikes and looks it up in the feeds.
+async fn check_hop(app: &App, field: &str, url: &str, hop: u8) -> Result<Option<Hit>, ApiError> {
+    app.metrics.reputation_checks.inc();
+    flag_lookalike(app, field, url, hop);
+    let hit = app.reputation.check(&app.db, url).await.inspect_err(|_| {
+        app.metrics.db_error(DbOp::Reputation);
+    })?;
+    if let Some(hit) = &hit {
+        app.metrics.reputation_blocked.inc();
+        tracing::info!(field, hop, feed = %hit.feed, expression = %hit.expression,
+            "destination refused: on a blocklist");
+    }
+    Ok(hit)
+}
+
+/// The refusal for a URL on a feed: the field's own URL, or a `hop` its
+/// chain leads to.
+fn blocked(field: &str, hop: Option<&Hop>, hit: &Hit) -> ApiError {
+    let message = match hop {
+        None => format!(
+            "{field} is on the {} blocklist (as {})",
+            hit.feed, hit.expression
+        ),
+        Some(hop) => format!(
+            "{field} leads, {} hop{} on, to a URL on the {} blocklist (as {})",
+            hop.depth,
+            if hop.depth == 1 { "" } else { "s" },
+            hit.feed,
+            hit.expression
+        ),
+    };
+    ApiError::new(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "destination_blocked",
+        message,
+    )
+}
+
+/// Whether `url` is on one of this deployment's domains, and the link it
+/// names there, the way a redirect would route it: the default domain by
+/// the host of `RELINK_PUBLIC_BASE_URL`, custom domains by the verified
+/// ones loaded on this instance.
+fn locate(app: &App, url: &Url) -> Local {
+    let Some(host) = url.host_str() else {
+        return Local::Foreign;
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let path = url.path().strip_prefix('/').unwrap_or_default();
+    let key = if host == app.cfg.default_host {
+        match site::target(path, None) {
+            Target::Code(code) | Target::Preview(code) if !code.contains('/') => {
+                link_key(None, &code)
+            }
+            _ => return Local::Ours,
+        }
+    } else if let Some(domain) = app.domains.get(&host) {
+        match site::target(path, Some(&domain.settings)) {
+            Target::Code(code) | Target::Preview(code) => link_key(Some(domain.id), &code),
+            _ => return Local::Ours,
+        }
+    } else {
+        return Local::Foreign;
+    };
+    Local::Link(key)
+}
+
 /// Scores the host of `url` against the configured brands and counts and
 /// logs a lookalike (relink_core::lookalike). The link is still written;
 /// a flagged host is evidence for review, not proof of abuse.
-fn flag_lookalike(app: &App, field: &str, url: &str) {
+fn flag_lookalike(app: &App, field: &str, url: &str, hop: u8) {
     let brands = &app.cfg.reputation.brands;
     let Ok(parsed) = Url::parse(url) else { return };
     let host = parsed.host_str().unwrap_or_default();
@@ -870,6 +1012,7 @@ fn flag_lookalike(app: &App, field: &str, url: &str) {
     app.metrics.lookalike_flagged.inc();
     tracing::info!(
         field,
+        hop,
         host = %host,
         label = %finding.label,
         brand = finding.brand.as_deref().unwrap_or(""),

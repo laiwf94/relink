@@ -109,7 +109,7 @@
       "post": {
         "summary": "Create a link",
         "operationId": "createLink",
-        "description": "Refused with quota_exceeded (403) when the workspace holds as many links as its plan allows or has used its plan's clicks for the current UTC month; see GET /v1/usage. Refused with destination_blocked (422) when a blocklist feed the operator configured (RELINK_REPUTATION_FEEDS) lists any destination, the fallback_url, a rule's url or an app store URL; the message names the field, the feed and the listed expression. Changes (PATCH) and scheduled changes are screened the same way. With domain, the code is on that verified custom domain and only needs to be unique there.",
+        "description": "Refused with quota_exceeded (403) when the workspace holds as many links as its plan allows or has used its plan's clicks for the current UTC month; see GET /v1/usage. Refused with destination_blocked (422) when a blocklist feed the operator configured (RELINK_REPUTATION_FEEDS) lists any destination, the fallback_url, a rule's url or an app store URL, or any URL their redirect chains lead to within five hops (through links on this deployment and other sites' redirects, per RELINK_CHAIN_FOLLOW); the message names the field, how many hops on when it was a later hop, the feed and the listed expression. Changes (PATCH) and scheduled changes are screened the same way. With domain, the code is on that verified custom domain and only needs to be unique there.",
         "security": [{ "apiKey": ["links:write"] }, { "session": [] }],
         "parameters": [{ "$ref": "#/components/parameters/Csrf" }],
         "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CreateLink" } } } },
@@ -1193,7 +1193,7 @@
         }
       },
       "Error": {
-        "description": "An error. Codes: invalid_argument 400, unauthenticated 401, permission_denied 403, quota_exceeded 403 (the workspace is at a plan limit, or has the most pending invitations it may have), not_found 404, method_not_allowed 405, already_exists 409, payload_too_large 413, unsupported_media_type 415, destination_blocked 422 (a URL a blocklist feed lists), resource_exhausted 429 (with Retry-After), internal 500, unavailable 503 (with Retry-After).",
+        "description": "An error. Codes: invalid_argument 400, unauthenticated 401, permission_denied 403, quota_exceeded 403 (the workspace is at a plan limit, or has the most pending invitations it may have), not_found 404, method_not_allowed 405, already_exists 409, payload_too_large 413, unsupported_media_type 415, destination_blocked 422 (a URL a blocklist feed lists, or a redirect chain leading to one), resource_exhausted 429 (with Retry-After), internal 500, unavailable 503 (with Retry-After).",
         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
       }
     },

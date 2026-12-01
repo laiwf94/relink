@@ -8,14 +8,23 @@
 //! When a lookup is attempted for an expired entry, the request waits at most
 //! [`EXPIRED_PATIENCE`] before falling back to the stale entry; the lookup
 //! itself carries on in the background.
+//!
+//! [`Resolver::follow`] walks the redirect chains that start at a link's
+//! URLs, at most [`MAX_HOPS`] hops deep: a URL on one of this deployment's
+//! domains is resolved here, like a visit, and continues at the URLs of the
+//! link it names; any other URL continues at the `Location` of its redirect,
+//! when a [`HopFetcher`] is given. src/reputation.rs scores every hop.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use futures_util::future::join_all;
 use tokio::sync::Semaphore;
+use url::Url;
 
 use crate::cache::{Cache, Freshness, Lookup};
+use crate::health::{SafeResolver, blocked_literal, is_blocked};
 use crate::metrics::{CacheResult, DbOp, Metrics};
 use crate::model::Link;
 use crate::singleflight::SingleFlight;
@@ -247,6 +256,296 @@ impl Resolver {
     pub fn invalidate(&self, code: &str) {
         self.metrics.invalidations.inc();
         self.cache.invalidate(code);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Redirect chains
+
+/// Most hops followed from a start URL. Browsers give up after about 20;
+/// a link that needs more than five to reach a page is hiding something,
+/// and is scored on what the first five show.
+pub const MAX_HOPS: u8 = 5;
+
+/// Most URLs one walk visits, start URLs included: a link's rules and
+/// destinations fan out, so a chain is a tree, and this bounds its size.
+pub const MAX_CHAIN_URLS: usize = 32;
+
+/// How a hop was reached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Via {
+    /// One of the URLs the walk started at.
+    Start,
+    /// A URL of the link that the previous hop names on this deployment.
+    Link,
+    /// The `Location` of the previous hop's redirect, with its status.
+    Redirect(u16),
+}
+
+/// One URL of a chain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hop {
+    pub url: String,
+    /// Hops from the start URL it was reached from: 0 for a start URL.
+    pub depth: u8,
+    pub via: Via,
+    /// The index in [`Chain::hops`] of the hop it was reached from.
+    pub parent: Option<usize>,
+}
+
+/// The URLs a walk reached, each once, in the order reached (start URLs
+/// first, then by depth).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Chain {
+    pub hops: Vec<Hop>,
+    /// URLs whose next hop could not be learnt: the database or the remote
+    /// server did not answer, or the time allowed ran out. The chain is
+    /// scored as far as it is known.
+    pub unresolved: usize,
+    /// Next hops not followed because they were more than [`MAX_HOPS`]
+    /// deep or the walk already had [`MAX_CHAIN_URLS`] URLs.
+    pub cut: usize,
+}
+
+impl Chain {
+    /// The start URL `index` was reached from.
+    pub fn start_of(&self, mut index: usize) -> &Hop {
+        while let Some(parent) = self.hops[index].parent {
+            index = parent;
+        }
+        &self.hops[index]
+    }
+}
+
+/// What a URL is to this deployment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Local {
+    /// Somewhere else.
+    Foreign,
+    /// A link here, by its [`crate::store::link_key`].
+    Link(String),
+    /// One of this deployment's domains, but not a path that names a link:
+    /// nothing to follow.
+    Ours,
+}
+
+/// Learns where a URL on another site redirects to.
+pub trait HopFetcher: Send + Sync {
+    /// The status and `Location` of the redirect `url` answers with,
+    /// `None` when it does not redirect. `Err` when it could not be asked.
+    fn redirect<'a>(&'a self, url: &'a Url) -> BoxFuture<'a, Result<Option<(u16, String)>, ()>>;
+}
+
+/// What a walk may do.
+pub struct ChainScope<'a> {
+    /// Which URLs are this deployment's own.
+    pub locate: &'a (dyn Fn(&Url) -> Local + Sync),
+    /// Follows redirects on other sites; `None` stops a chain at the first
+    /// URL that is not this deployment's.
+    pub fetcher: Option<&'a dyn HopFetcher>,
+    /// When remote servers stop being asked. Links here are still resolved.
+    pub deadline: Instant,
+}
+
+/// The next hops of one URL.
+enum Next {
+    Urls(Vec<(String, Via)>),
+    Unresolved,
+}
+
+/// A walk over the chains from a set of start URLs, one depth at a time,
+/// so a caller can score each depth before the next is asked for.
+#[derive(Clone, Debug, Default)]
+pub struct Walk {
+    chain: Chain,
+    level: std::ops::Range<usize>,
+}
+
+impl Walk {
+    /// The start URLs, each once, at most [`MAX_CHAIN_URLS`].
+    pub fn new(starts: &[&str]) -> Walk {
+        let mut chain = Chain::default();
+        for url in starts {
+            if chain.hops.iter().any(|h| h.url == *url) {
+                continue;
+            }
+            if chain.hops.len() >= MAX_CHAIN_URLS {
+                chain.cut += 1;
+                continue;
+            }
+            chain.hops.push(Hop {
+                url: (*url).to_owned(),
+                depth: 0,
+                via: Via::Start,
+                parent: None,
+            });
+        }
+        let level = 0..chain.hops.len();
+        Walk { chain, level }
+    }
+
+    pub fn chain(&self) -> &Chain {
+        &self.chain
+    }
+
+    pub fn into_chain(self) -> Chain {
+        self.chain
+    }
+
+    /// The indexes in [`Chain::hops`] of the depth reached last: the start
+    /// URLs before the first [`Walk::step`].
+    pub fn level(&self) -> std::ops::Range<usize> {
+        self.level.clone()
+    }
+
+    /// Learns the next hops of every URL of the last depth, concurrently.
+    /// Returns whether any new URL was reached.
+    pub async fn step(&mut self, resolver: &Resolver, scope: &ChainScope<'_>) -> bool {
+        let level = self.level.clone();
+        if level.is_empty() {
+            return false;
+        }
+        let chain = &mut self.chain;
+        let depth = chain.hops[level.start].depth;
+        let found = join_all(
+            level
+                .clone()
+                .map(|i| resolver.next(&chain.hops[i].url, scope)),
+        )
+        .await;
+        let end = chain.hops.len();
+        for (parent, next) in level.zip(found) {
+            let urls = match next {
+                Next::Urls(urls) => urls,
+                Next::Unresolved => {
+                    chain.unresolved += 1;
+                    continue;
+                }
+            };
+            for (url, via) in urls {
+                if chain.hops.iter().any(|h| h.url == url) {
+                    continue;
+                }
+                if depth >= MAX_HOPS || chain.hops.len() >= MAX_CHAIN_URLS {
+                    chain.cut += 1;
+                    continue;
+                }
+                chain.hops.push(Hop {
+                    url,
+                    depth: depth + 1,
+                    via,
+                    parent: Some(parent),
+                });
+            }
+        }
+        self.level = end..chain.hops.len();
+        !self.level.is_empty()
+    }
+}
+
+impl Resolver {
+    /// Walks the chains starting at `starts` to their ends (see [`Walk`]).
+    /// Links on this deployment are resolved through the cache, as a visit
+    /// would; links that are disabled or do not exist end their chain.
+    /// Remote servers are asked concurrently, one depth at a time, until
+    /// `scope.deadline`.
+    pub async fn follow(&self, starts: &[&str], scope: &ChainScope<'_>) -> Chain {
+        let mut walk = Walk::new(starts);
+        while walk.step(self, scope).await {}
+        walk.into_chain()
+    }
+
+    /// Where `url` leads next.
+    async fn next(&self, url: &str, scope: &ChainScope<'_>) -> Next {
+        let Ok(parsed) = Url::parse(url) else {
+            return Next::Urls(Vec::new());
+        };
+        match (scope.locate)(&parsed) {
+            Local::Ours => Next::Urls(Vec::new()),
+            Local::Link(key) => match self.resolve(&key).await {
+                Resolved::Found(link) if link.enabled => Next::Urls(
+                    link.web_urls()
+                        .into_iter()
+                        .map(|u| (u.to_owned(), Via::Link))
+                        .collect(),
+                ),
+                Resolved::Found(_) | Resolved::NotFound => Next::Urls(Vec::new()),
+                Resolved::Unavailable => Next::Unresolved,
+            },
+            Local::Foreign => {
+                let Some(fetcher) = scope.fetcher else {
+                    return Next::Urls(Vec::new());
+                };
+                let left = scope.deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Next::Unresolved;
+                }
+                match tokio::time::timeout(left, fetcher.redirect(&parsed)).await {
+                    Ok(Ok(Some((status, location)))) => Next::Urls(
+                        parsed
+                            .join(&location)
+                            .ok()
+                            .filter(|u| matches!(u.scheme(), "http" | "https"))
+                            .map(|u| (u.to_string(), Via::Redirect(status)))
+                            .into_iter()
+                            .collect(),
+                    ),
+                    Ok(Ok(None)) => Next::Urls(Vec::new()),
+                    Ok(Err(())) | Err(_) => Next::Unresolved,
+                }
+            }
+        }
+    }
+}
+
+/// [`HopFetcher`] over HTTP: one `GET` per URL, redirects not followed and
+/// bodies not read, through the health checker's resolver, so a chain can
+/// never be walked into a private network (src/health.rs).
+pub struct HttpHops {
+    client: reqwest::Client,
+    resolver: SafeResolver,
+}
+
+impl HttpHops {
+    pub fn new(allow_private: bool, timeout: Duration) -> Result<HttpHops, reqwest::Error> {
+        let resolver = SafeResolver { allow_private };
+        let client = reqwest::Client::builder()
+            .dns_resolver(resolver)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .timeout(timeout)
+            .connect_timeout(timeout)
+            .pool_max_idle_per_host(0)
+            .user_agent("relink-link-check/1.0")
+            .build()?;
+        Ok(HttpHops { client, resolver })
+    }
+}
+
+impl HopFetcher for HttpHops {
+    fn redirect<'a>(&'a self, url: &'a Url) -> BoxFuture<'a, Result<Option<(u16, String)>, ()>> {
+        Box::pin(async move {
+            // A host the health checker may not reach is not asked, and
+            // not counted as unanswered: that is policy, not an outage.
+            if blocked_literal(url, self.resolver) {
+                return Ok(None);
+            }
+            let resp = match self.client.get(url.as_str()).send().await {
+                Ok(r) => r,
+                Err(e) if is_blocked(&e) => return Ok(None),
+                Err(_) => return Err(()),
+            };
+            let status = resp.status().as_u16();
+            if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+                return Ok(None);
+            }
+            Ok(resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .filter(|l| !l.is_empty() && l.len() <= 4096)
+                .map(|l| (status, l.to_owned())))
+        })
     }
 }
 
@@ -542,5 +841,290 @@ mod tests {
         assert_eq!(r.resolve("bbb").await, Resolved::Unavailable);
         assert_eq!(metrics.lookups_shed.get(), 1);
         assert_eq!(slow.await.unwrap(), Resolved::NotFound);
+    }
+
+    // -----------------------------------------------------------------------
+    // Redirect chains
+
+    /// Remote redirects by URL, with a call counter and optional failures.
+    #[derive(Default)]
+    struct Remote {
+        redirects: std::collections::HashMap<String, (u16, String)>,
+        failing: Vec<String>,
+        delay: Duration,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl HopFetcher for Remote {
+        fn redirect<'a>(
+            &'a self,
+            url: &'a Url,
+        ) -> BoxFuture<'a, Result<Option<(u16, String)>, ()>> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if !self.delay.is_zero() {
+                    tokio::time::sleep(self.delay).await;
+                }
+                if self.failing.iter().any(|f| f == url.as_str()) {
+                    return Err(());
+                }
+                Ok(self.redirects.get(url.as_str()).cloned())
+            })
+        }
+    }
+
+    /// `s.test/<code>` is a link here; `s.test/` itself is ours too.
+    fn locate_test(u: &Url) -> Local {
+        if u.host_str() != Some("s.test") {
+            return Local::Foreign;
+        }
+        match u.path().trim_start_matches('/') {
+            "" => Local::Ours,
+            code => Local::Link(code.to_owned()),
+        }
+    }
+
+    fn to(code: &str, urls: &[&str]) -> Link {
+        let mut l = link(code);
+        l.destinations = urls
+            .iter()
+            .map(|u| Destination {
+                url: (*u).into(),
+                weight: 1,
+            })
+            .collect();
+        l
+    }
+
+    fn put(src: &MemorySource, l: Link) {
+        src.links.lock().unwrap().insert(l.code.clone(), l);
+    }
+
+    fn urls(c: &Chain) -> Vec<(&str, u8, Via)> {
+        c.hops
+            .iter()
+            .map(|h| (h.url.as_str(), h.depth, h.via))
+            .collect()
+    }
+
+    async fn walk(r: &Resolver, starts: &[&str], remote: Option<&Remote>) -> Chain {
+        let scope = ChainScope {
+            locate: &locate_test,
+            fetcher: remote.map(|f| f as &dyn HopFetcher),
+            deadline: Instant::now() + Duration::from_secs(5),
+        };
+        r.follow(starts, &scope).await
+    }
+
+    #[tokio::test]
+    async fn chains_go_through_links_here_and_redirects_elsewhere() {
+        let src = Arc::new(MemorySource::default());
+        put(
+            &src,
+            to("a", &["https://s.test/b", "https://plain.example/"]),
+        );
+        let mut b = to("b", &["https://short.example/x"]);
+        b.fallback_url = Some("https://s.test/".into());
+        put(&src, b);
+        let (r, _) = resolver(src.clone(), cfg());
+        let remote = Remote {
+            redirects: [
+                (
+                    "https://short.example/x".to_owned(),
+                    (301, "/y?z=1".to_owned()),
+                ),
+                (
+                    "https://short.example/y?z=1".to_owned(),
+                    (302, "https://evil.example/login".to_owned()),
+                ),
+            ]
+            .into(),
+            ..Remote::default()
+        };
+        let c = walk(&r, &["https://s.test/a"], Some(&remote)).await;
+        assert_eq!(
+            urls(&c),
+            [
+                ("https://s.test/a", 0, Via::Start),
+                ("https://s.test/b", 1, Via::Link),
+                ("https://plain.example/", 1, Via::Link),
+                ("https://short.example/x", 2, Via::Link),
+                ("https://s.test/", 2, Via::Link),
+                ("https://short.example/y?z=1", 3, Via::Redirect(301)),
+                ("https://evil.example/login", 4, Via::Redirect(302)),
+            ]
+        );
+        assert_eq!(c.start_of(6).url, "https://s.test/a");
+        assert_eq!(c.hops[6].parent, Some(5));
+        assert_eq!((c.unresolved, c.cut), (0, 0));
+        // plain.example, short.example twice and evil.example were asked;
+        // this deployment's own URLs never are.
+        assert_eq!(remote.calls.load(Ordering::SeqCst), 4);
+
+        // Without a fetcher a chain stops at the first other site, and the
+        // links here are served from the cache the walk filled.
+        let calls = src.calls.load(Ordering::SeqCst);
+        let c = walk(&r, &["https://s.test/a"], None).await;
+        assert_eq!(c.hops.len(), 5);
+        assert_eq!(src.calls.load(Ordering::SeqCst), calls);
+    }
+
+    #[tokio::test]
+    async fn chains_stop_at_five_hops_and_thirty_two_urls_and_never_loop() {
+        let src = Arc::new(MemorySource::default());
+        // l0 -> l1 -> ... -> l7, and l7 back to l0.
+        for i in 0..8 {
+            put(
+                &src,
+                to(
+                    &format!("l{i}"),
+                    &[&format!("https://s.test/l{}", (i + 1) % 8)],
+                ),
+            );
+        }
+        let (r, _) = resolver(src.clone(), cfg());
+        let c = walk(&r, &["https://s.test/l0"], None).await;
+        assert_eq!(c.hops.len(), 1 + MAX_HOPS as usize);
+        assert_eq!(c.hops.last().unwrap().url, "https://s.test/l5");
+        assert_eq!(c.hops.last().unwrap().depth, MAX_HOPS);
+        assert_eq!(c.cut, 1, "l6 is one hop too deep");
+        // A loop shorter than five hops ends where it closes.
+        put(&src, to("x", &["https://s.test/y"]));
+        put(&src, to("y", &["https://s.test/x"]));
+        let c = walk(&r, &["https://s.test/x"], None).await;
+        assert_eq!(c.hops.len(), 2);
+        assert_eq!(c.cut, 0);
+        // A wide fan-out is bounded.
+        let wide: Vec<String> = (0..40).map(|i| format!("https://w{i}.example/")).collect();
+        let wide_refs: Vec<&str> = wide.iter().map(String::as_str).collect();
+        put(&src, to("wide", &wide_refs));
+        let c = walk(&r, &["https://s.test/wide"], None).await;
+        assert_eq!(c.hops.len(), MAX_CHAIN_URLS);
+        assert_eq!(c.cut, 40 - (MAX_CHAIN_URLS - 1));
+        let c = walk(&r, &wide_refs, None).await;
+        assert_eq!(c.hops.len(), MAX_CHAIN_URLS);
+        assert_eq!(c.cut, 40 - MAX_CHAIN_URLS);
+        // Starts are taken once each.
+        let c = walk(&r, &["https://a.example/", "https://a.example/"], None).await;
+        assert_eq!(c.hops.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn disabled_missing_and_unreachable_links_end_their_chain() {
+        let src = Arc::new(MemorySource::default());
+        let mut off = to("off", &["https://evil.example/"]);
+        off.enabled = false;
+        put(&src, off);
+        let (r, m) = resolver(src.clone(), cfg());
+        let c = walk(
+            &r,
+            &["https://s.test/off", "https://s.test/gone", "nonsense"],
+            None,
+        )
+        .await;
+        assert_eq!(c.hops.len(), 3);
+        assert_eq!(c.unresolved, 0);
+        // With the database down a link here cannot be resolved: counted.
+        src.down.store(true, Ordering::SeqCst);
+        let c = walk(&r, &["https://s.test/other"], None).await;
+        assert_eq!((c.hops.len(), c.unresolved), (1, 1));
+        assert_eq!(m.db_error_count(DbOp::Lookup), 1);
+    }
+
+    #[tokio::test]
+    async fn remote_failures_and_the_deadline_leave_hops_unresolved() {
+        let src = Arc::new(MemorySource::default());
+        let (r, _) = resolver(src.clone(), cfg());
+        let remote = Remote {
+            redirects: [
+                (
+                    "https://a.example/".to_owned(),
+                    (308, "ftp://files.example/".to_owned()),
+                ),
+                (
+                    "https://b.example/".to_owned(),
+                    (302, "http://[::1".to_owned()),
+                ),
+            ]
+            .into(),
+            failing: vec!["https://down.example/".to_owned()],
+            ..Remote::default()
+        };
+        let c = walk(
+            &r,
+            &[
+                "https://a.example/",
+                "https://b.example/",
+                "https://down.example/",
+            ],
+            Some(&remote),
+        )
+        .await;
+        // Not-web and malformed locations end the chain; a failure is counted.
+        assert_eq!(c.hops.len(), 3);
+        assert_eq!(c.unresolved, 1);
+
+        let slow = Remote {
+            delay: Duration::from_millis(200),
+            ..Remote::default()
+        };
+        let scope = ChainScope {
+            locate: &locate_test,
+            fetcher: Some(&slow),
+            deadline: Instant::now() + Duration::from_millis(50),
+        };
+        let started = Instant::now();
+        let c = r.follow(&["https://slow.example/"], &scope).await;
+        assert!(started.elapsed() < Duration::from_millis(180));
+        assert_eq!(c.unresolved, 1);
+        // Past the deadline nobody is asked at all.
+        let calls = slow.calls.load(Ordering::SeqCst);
+        let c = r.follow(&["https://late.example/"], &scope).await;
+        assert_eq!(c.unresolved, 1);
+        assert_eq!(slow.calls.load(Ordering::SeqCst), calls);
+    }
+
+    /// One redirect, then a page, then a server that is not listening.
+    #[tokio::test]
+    async fn http_hops_read_the_location_of_redirects_only() {
+        use axum::http::{StatusCode, header};
+        use axum::response::IntoResponse;
+        let app = axum::Router::new()
+            .route(
+                "/r",
+                axum::routing::get(|| async {
+                    (StatusCode::FOUND, [(header::LOCATION, "/page")]).into_response()
+                }),
+            )
+            .route(
+                "/empty",
+                axum::routing::get(|| async {
+                    (StatusCode::MOVED_PERMANENTLY, [(header::LOCATION, "")]).into_response()
+                }),
+            )
+            .route("/page", axum::routing::get(|| async { "hello" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let hops = HttpHops::new(true, Duration::from_secs(2)).unwrap();
+        let at = |p: &str| Url::parse(&format!("http://{addr}{p}")).unwrap();
+        assert_eq!(
+            hops.redirect(&at("/r")).await,
+            Ok(Some((302, "/page".to_owned())))
+        );
+        assert_eq!(hops.redirect(&at("/page")).await, Ok(None));
+        assert_eq!(hops.redirect(&at("/empty")).await, Ok(None));
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead = Url::parse(&format!("http://{}/", closed.local_addr().unwrap())).unwrap();
+        drop(closed);
+        assert_eq!(hops.redirect(&dead).await, Err(()));
+        // Without private destinations allowed, loopback is never asked:
+        // not by address, and not by a name that resolves only to it.
+        let strict = HttpHops::new(false, Duration::from_secs(2)).unwrap();
+        assert_eq!(strict.redirect(&at("/r")).await, Ok(None));
+        let named = Url::parse(&format!("http://localhost:{}/r", addr.port())).unwrap();
+        assert_eq!(strict.redirect(&named).await, Ok(None));
     }
 }

@@ -773,3 +773,250 @@ async fn lookalikes_of_protected_brands_are_counted_and_written() {
     assert_eq!(s, 200, "{b}");
     assert_eq!(flagged(&h).await, 4.0);
 }
+
+/// Redirects on loopback: `/to/{n}` answers 302 to the URL stored as `n`,
+/// anything else 200, and every request is recorded.
+#[derive(Default)]
+struct Redirects {
+    targets: Mutex<std::collections::HashMap<String, String>>,
+    asked: Mutex<Vec<String>>,
+}
+
+async fn redirect_to(State(st): State<Arc<Redirects>>, Path(name): Path<String>) -> Response {
+    st.asked.lock().unwrap().push(format!("/to/{name}"));
+    match st.targets.lock().unwrap().get(&name) {
+        Some(to) => (StatusCode::FOUND, [(header::LOCATION, to.clone())]).into_response(),
+        None => "a page".into_response(),
+    }
+}
+
+async fn record_page(State(st): State<Arc<Redirects>>, uri: axum::http::Uri) -> Response {
+    st.asked.lock().unwrap().push(uri.path().to_owned());
+    "a page".into_response()
+}
+
+#[tokio::test]
+async fn redirect_chains_to_listed_urls_are_refused_at_every_hop() {
+    let Some(admin) = admin_url() else { return };
+    let st = Arc::new(Redirects::default());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let router = axum::Router::new()
+        .route("/to/{name}", get(redirect_to))
+        .fallback(record_page)
+        .with_state(st.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let remote = |name: &str| format!("http://localhost:{port}/to/{name}");
+    // The page that will be listed, also on loopback, so nothing in this
+    // test leaves the machine. Listed as `localhost/kit/`.
+    let kit = format!("http://localhost:{port}/kit/login");
+    let h = Harness::start(
+        &admin,
+        &[
+            ("RELINK_PUBLIC_BASE_URL", "https://s.example.test"),
+            ("RELINK_CHAIN_FOLLOW", "all"),
+            // The remote redirects are served on loopback.
+            ("RELINK_ALLOW_PRIVATE_DESTINATIONS", "true"),
+            ("RELINK_REPUTATION_FETCH", "false"),
+            ("RELINK_REPUTATION_POLL_MS", "50"),
+            ("RELINK_LOOKALIKE_BRANDS", "paypal.com"),
+        ],
+    )
+    .await;
+
+    // Written while nothing is listed: inner sends visitors to the page
+    // that will be listed, mid to inner, and a remote redirect to inner.
+    let (s, b) = create(&h, json!({"url": kit, "alias": "inner"})).await;
+    assert_eq!(s, 201, "{b}");
+    let (s, b) = create(
+        &h,
+        json!({"url": "https://s.example.test/inner", "alias": "mid"}),
+    )
+    .await;
+    assert_eq!(s, 201, "{b}");
+    st.targets
+        .lock()
+        .unwrap()
+        .insert("phish".into(), format!("http://localhost:{port}/kit/other"));
+    st.targets
+        .lock()
+        .unwrap()
+        .insert("inner".into(), "https://s.example.test/inner".into());
+    st.targets
+        .lock()
+        .unwrap()
+        .insert("page".into(), "/to/end".into());
+    st.targets
+        .lock()
+        .unwrap()
+        .insert("lookalike".into(), "https://paypa1.com/".into());
+
+    let kit_asked = || {
+        st.asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.starts_with("/kit/"))
+            .count()
+    };
+    // Screening inner and mid asked the page where it leads (nowhere).
+    assert_eq!(kit_asked(), 2);
+    sqlx::query(
+        "INSERT INTO reputation_feeds (name, url, refresh_s, generation, entries)
+         VALUES ('manual', 'https://feeds.invalid/x', 3600, 1, 1)",
+    )
+    .execute(h.store.pool())
+    .await
+    .unwrap();
+    for e in ["localhost/kit/", "paypa1.com/"] {
+        sqlx::query("INSERT INTO reputation_hashes (hash, feed) VALUES ($1, 'manual')")
+            .bind(expression_hash(e).to_vec())
+            .execute(h.store.pool())
+            .await
+            .unwrap();
+    }
+    wait_prefixes(h.app(), 2).await;
+    let hops_refused = |status: u16, body: &Value, field: &str, hops: &str| {
+        assert_eq!(status, 422, "{body}");
+        assert_eq!(body["error"]["code"], "destination_blocked", "{body}");
+        assert_eq!(
+            body["error"]["message"],
+            format!(
+                "{field} leads, {hops} on, to a URL on the manual blocklist (as localhost/kit/)"
+            ),
+        );
+    };
+
+    // Through links here, one and two hops, in a destination or a rule.
+    let (s, b) = create(&h, json!({"url": "https://s.example.test/inner"})).await;
+    hops_refused(s, &b, "destinations[0].url", "1 hop");
+    let (s, b) = create(
+        &h,
+        json!({"url": "https://s.example.test/", "rules": [
+            {"if": {"country": ["US"]}, "url": "https://s.example.test/mid"}
+        ]}),
+    )
+    .await;
+    hops_refused(s, &b, "rules[0].url", "2 hops");
+    // Through another site's redirect, and through a redirect back to a
+    // link here.
+    let (s, b) = create(
+        &h,
+        json!({"url": "https://s.example.test/", "fallback_url": remote("phish")}),
+    )
+    .await;
+    hops_refused(s, &b, "fallback_url", "1 hop");
+    let (s, b) = create(&h, json!({"url": remote("inner")})).await;
+    hops_refused(s, &b, "destinations[0].url", "2 hops");
+    // A chain stops at its first listed URL: the listed page is not asked
+    // where it leads.
+    assert_eq!(kit_asked(), 2);
+    // Changes and schedules are screened the same way.
+    let (s, b) = h
+        .api(
+            Method::PATCH,
+            "/v1/links/mid",
+            &h.alice,
+            Some(json!({"url": remote("phish")})),
+        )
+        .await;
+    hops_refused(s, &b, "destinations[0].url", "1 hop");
+    let run_at = (chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339();
+    let (s, b) = h
+        .api(
+            Method::POST,
+            "/v1/links/mid/schedules",
+            &h.alice,
+            Some(json!({"run_at": run_at, "url": "https://s.example.test/inner"})),
+        )
+        .await;
+    hops_refused(s, &b, "destinations[0].url", "1 hop");
+
+    // A clean chain is written, and every hop is counted.
+    let before = h.metrics().await;
+    let (s, b) = create(&h, json!({"url": remote("page"), "alias": "clean"})).await;
+    assert_eq!(s, 201, "{b}");
+    assert_eq!(
+        st.asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| *p == "/to/end")
+            .count(),
+        1
+    );
+    let after = h.metrics().await;
+    assert_eq!(
+        metric(&after, "relink_chain_redirect_hops_total")
+            - metric(&before, "relink_chain_redirect_hops_total"),
+        1.0
+    );
+    assert!(metric(&after, "relink_chain_link_hops_total") >= 3.0);
+    // A hop that does not answer is counted and does not block the write.
+    let dead = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let (s, b) = create(&h, json!({"url": format!("http://localhost:{dead}/")})).await;
+    assert_eq!(s, 201, "{b}");
+    assert_eq!(
+        metric(&h.metrics().await, "relink_chain_unresolved_total"),
+        1.0
+    );
+    // Lookalikes are scored at every hop too; this one is also listed.
+    let flagged_before = flagged(&h).await;
+    let (s, b) = create(&h, json!({"url": remote("lookalike")})).await;
+    assert_eq!(s, 422, "{b}");
+    assert!(
+        b["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("(as paypa1.com/)"),
+        "{b}"
+    );
+    assert_eq!(flagged(&h).await, flagged_before + 1.0);
+}
+
+#[tokio::test]
+async fn chains_are_followed_only_as_far_as_configured() {
+    let Some(admin) = admin_url() else { return };
+    for (follow, refused) in [("off", false), ("links", true)] {
+        let h = Harness::start(
+            &admin,
+            &[
+                ("RELINK_PUBLIC_BASE_URL", "https://s.example.com"),
+                ("RELINK_CHAIN_FOLLOW", follow),
+                ("RELINK_REPUTATION_FETCH", "false"),
+                ("RELINK_REPUTATION_POLL_MS", "50"),
+            ],
+        )
+        .await;
+        let (s, b) = create(
+            &h,
+            json!({"url": "https://phish.example.net/", "alias": "inner"}),
+        )
+        .await;
+        assert_eq!(s, 201, "{b}");
+        sqlx::query(
+            "INSERT INTO reputation_feeds (name, url, refresh_s, generation, entries)
+             VALUES ('manual', 'https://feeds.invalid/x', 3600, 1, 1)",
+        )
+        .execute(h.store.pool())
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO reputation_hashes (hash, feed) VALUES ($1, 'manual')")
+            .bind(expression_hash("phish.example.net/").to_vec())
+            .execute(h.store.pool())
+            .await
+            .unwrap();
+        wait_prefixes(h.app(), 1).await;
+        let (s, b) = create(&h, json!({"url": "https://s.example.com/inner"})).await;
+        assert_eq!(s == 422, refused, "{follow}: {b}");
+        assert!(
+            h.app().hops.is_none(),
+            "no client unless chains go elsewhere"
+        );
+    }
+}

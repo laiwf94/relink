@@ -39,8 +39,8 @@ use crate::partitions;
 use crate::protect::{self, Hasher};
 use crate::ratelimit::{KeyedLimiter, Rate};
 use crate::redirect;
-use crate::reputation::{self, Reputation, ReputationWorker};
-use crate::resolver::{LinkSource, Resolver};
+use crate::reputation::{self, ChainFollow, Reputation, ReputationWorker};
+use crate::resolver::{HttpHops, LinkSource, Resolver};
 use crate::schedule;
 use crate::session;
 use crate::store::{CHANGES_CHANNEL, DOMAINS_CHANGED, Db, DbConfig, parse_change};
@@ -88,6 +88,9 @@ pub struct App {
     pub live: Arc<LiveHub>,
     /// Blocklist prefixes, to screen links' URLs (src/reputation.rs).
     pub reputation: Arc<Reputation>,
+    /// Asks other sites where they redirect, to follow links' redirect
+    /// chains when they are screened (`RELINK_CHAIN_FOLLOW=all`).
+    pub hops: Option<HttpHops>,
 }
 
 /// Credentials tracked by the API rate limiter (one bucket per key or person).
@@ -153,6 +156,13 @@ impl App {
             hasher: Hasher::default(),
             live: Arc::new(LiveHub::new(cfg.live, metrics.clone())),
             reputation: Arc::new(Reputation::default()),
+            hops: (cfg.reputation.chain == ChainFollow::All).then(|| {
+                HttpHops::new(
+                    cfg.destination_policy.allow_private,
+                    cfg.reputation.chain_timeout,
+                )
+                .expect("the HTTP client for redirect chains builds")
+            }),
             shutting_down: AtomicBool::new(false),
             change_feed: AtomicBool::new(false),
             kv_wake: Arc::new(Notify::new()),

@@ -199,11 +199,18 @@ feeds (`name=https://...` pairs) of URLs, host names, hosts-file lines or
 4-byte prefixes in memory, and a link whose destinations, fallback, rule
 or app store URLs any feed lists is refused with 422
 `destination_blocked` (see
-[docs/DESIGN.md](docs/DESIGN.md#reputation-feeds)).
+[docs/DESIGN.md](docs/DESIGN.md#reputation-feeds)). So is a link whose
+redirect chain reaches a listed URL: through links on this deployment
+and other sites' redirects, five hops deep and 32 URLs wide, with remote
+servers asked for at most `RELINK_CHAIN_TIMEOUT_MS` (3 s) through the
+health checker's SSRF-safe client. `RELINK_CHAIN_FOLLOW=links` follows
+only this deployment's links, `off` none (see
+[docs/DESIGN.md](docs/DESIGN.md#redirect-chains)).
 `RELINK_LOOKALIKE_BRANDS` lists the domains of brands to protect; a link
 URL whose host reads like one of them (`pаypal.com` with a Cyrillic `а`,
 `paypa1.com`, `paypal.co`, `paypall.com`, `paypal-login.example`) or mixes
-Latin with Cyrillic, Greek or Armenian in one label is scored, counted in
+Latin with Cyrillic, Greek or Armenian in one label, at any hop of its
+redirect chain, is scored, counted in
 `relink_lookalike_flagged_total` and logged (see
 [docs/DESIGN.md](docs/DESIGN.md#lookalike-domains)).
 
@@ -372,7 +379,7 @@ The codes are `invalid_argument` 400, `unauthenticated` 401, `permission_denied`
 403, `quota_exceeded` 403, `not_found` 404,
 `method_not_allowed` 405, `already_exists` 409, `failed_precondition` 409,
 `payload_too_large` 413, `destination_blocked` 422 (a URL a blocklist feed
-lists),
+lists, or a redirect chain leading to one),
 `unsupported_media_type` 415, `resource_exhausted` 429, `internal` 500 and
 `unavailable` 503. Another owner's link answers `not_found`.
 

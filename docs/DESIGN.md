@@ -2441,7 +2441,8 @@ A shortener anyone can use is a way to hide a phishing or malware URL
 behind a trusted domain, so relink checks where its links go against
 blocklists the operator chooses (`src/reputation.rs`). This first part is
 the blocklist itself and the check when a link is written; lookalike
-scoring, redirect chains, reports and takedowns build on it.
+scoring, redirect chains (see "Redirect chains"), reports and takedowns
+build on it.
 
 **Feeds.** `RELINK_REPUTATION_FEEDS` names them as `name=url` pairs. A
 feed is plain text, one entry a line, in whichever of the shapes public
@@ -2578,6 +2579,48 @@ ordinary labels against 256 brand domains and about 9 µs for a homograph,
 once per URL when a link is written and never per click (`cargo bench --
 lookalike`).
 
+## Redirect chains
+
+A clean URL can still be a door to a listed one: a link here whose
+destination is another link here, or another shortener's link, or a page
+that answers with a redirect. When a link is screened, relink therefore
+walks the redirect chain from every URL a visitor can be sent to and
+scores every hop the way it scores the link's own URLs
+(`Resolver::follow` in `src/resolver.rs`, scored in `src/reputation.rs`).
+
+**Hops.** A URL on this deployment's domains (the host of
+`RELINK_PUBLIC_BASE_URL`, or a verified custom domain, read with the same
+path rules as a visit) is resolved through the redirect cache, so a hop
+here costs what a visit costs and usually no query. Its next hops are the
+link's destinations, rules' URLs and fallback; a link that is disabled or
+does not exist ends its chain, and so does one of the domain's other paths.
+Any other URL is asked with one `GET` that follows no redirect and reads
+no body, through the health checker's resolver (see "Health checks and
+SSRF"), so a chain can never be walked into a private network; a 301, 302,
+303, 307 or 308 with a `Location` continues the chain at that URL, resolved
+against the one that sent it, if it is http or https. Anything else ends it.
+
+**Bounds.** A chain is followed at most five hops from the link's URL, and
+one screening visits at most 32 URLs, each once, so loops and fan-out end.
+A depth's URLs are asked concurrently, and each depth is scored before the
+next is asked for: a chain stops at its first listed URL, which is never
+requested. Remote servers are asked only until `RELINK_CHAIN_TIMEOUT_MS`
+(3 s) after screening began; a hop that could not be learnt in time, or
+whose server or database did not answer, is counted in
+`relink_chain_unresolved_total` and the chain is scored as far as it is
+known. Hops past the bounds are counted in `relink_chain_cut_total`.
+
+**Scores.** Every hop is looked up in the feeds and scored for lookalikes.
+A listed hop refuses the write with 422 `destination_blocked`, naming the
+field whose chain reached it, how many hops on, the feed and the
+expression. A lookalike hop is counted and logged with its hop number.
+
+**Settings.** `RELINK_CHAIN_FOLLOW` is `all` (the default), `links` to
+follow only links on this deployment, which asks nobody, or `off`. A
+write's latency grows by the round trips of its longest chain, bounded by
+the timeout; links whose destinations do not redirect pay one request
+each.
+
 ## Health checks and SSRF
 
 The worker claims due links with `FOR NO KEY UPDATE SKIP LOCKED`, so several
@@ -2693,6 +2736,7 @@ and counts the clicks it could not write.
 | Schedules | 20 pending per link; `run_at` within 10 years; due schedules looked for every second (`RELINK_SCHEDULE_POLL_MS`), 100 per query |
 | QR codes | byte mode, versions 1 to 40: 2,953 bytes at L, 2,331 at M, 1,663 at Q, 1,273 at H; quiet zone 0 to 16 modules (4 by default); 1 to 32 pixels per module (8 by default); `GET /v1/links/{code}/qr` cached privately for 5 minutes |
 | Blocklist feeds | 32; bodies up to 64 MiB (`RELINK_REPUTATION_MAX_FEED_MB`, 1 to 4,096); 2,000,000 distinct entries each (`RELINK_REPUTATION_MAX_ENTRIES`, 1 to 10⁸); lines up to 4 KiB; fetched hourly (`RELINK_REPUTATION_REFRESH_S`) within 2 minutes (`RELINK_REPUTATION_TIMEOUT_MS`); 5 redirects; 30 expressions per URL checked; 4 bytes of memory per entry |
+| Redirect chains screened | 5 hops from each URL, 32 URLs per screening, remote servers asked for 3 s (`RELINK_CHAIN_TIMEOUT_MS`, 100 to 60,000); `Location` up to 4 KiB |
 | Brand domains for lookalike scoring | 256 (`RELINK_LOOKALIKE_BRANDS`); names of 3 letters or more; hosts of 253 bytes or fewer are scored |
 | Domain apps | 8 iOS and 8 Android apps per domain, 8 fingerprints per Android app; bundle ID 155 characters |
 | Alias | 3 to 64 of `[A-Za-z0-9_-]`, alphanumeric at both ends |
@@ -2739,7 +2783,8 @@ errors and reconciled drift, edge clicks, API requests and refusals, link creati
 limit, certificates issued and failed orders, HTTP-01 answers served, TLS
 handshakes completed and failed, certificates loaded and those that could
 not be, blocklist feed fetches that changed, kept or failed a feed, URLs
-checked and refused and the prefixes held, and pool usage.
+checked and refused and the prefixes held, redirect chain hops followed,
+unresolved and cut, and pool usage.
 
 ## Dependencies
 

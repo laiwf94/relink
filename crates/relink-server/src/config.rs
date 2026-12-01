@@ -18,7 +18,7 @@ use crate::live::LiveConfig;
 use crate::oidc::OidcConfig;
 use crate::partitions;
 use crate::ratelimit::Rate;
-use crate::reputation::{self, ReputationConfig};
+use crate::reputation::{self, ChainFollow, ReputationConfig};
 use crate::tls::TlsConfig;
 use crate::trust::TrustedProxies;
 use crate::util::hex_decode;
@@ -683,6 +683,12 @@ impl Config {
                     })
                     .transpose()?
                     .unwrap_or_default(),
+                chain: match v.raw("RELINK_CHAIN_FOLLOW") {
+                    None => ChainFollow::default(),
+                    Some(raw) => ChainFollow::parse(&raw)
+                        .ok_or("RELINK_CHAIN_FOLLOW: must be off, links or all")?,
+                },
+                chain_timeout: v.millis("RELINK_CHAIN_TIMEOUT_MS", 3_000, 100, 60_000)?,
             },
             api_rate: Rate {
                 per_second: v.parse("RELINK_API_RATE", 10.0, 0.01, 100_000.0)?,
@@ -1202,6 +1208,8 @@ mod tests {
                 max_bytes: 64 << 20,
                 max_entries: 2_000_000,
                 brands: BrandList::default(),
+                chain: ChainFollow::All,
+                chain_timeout: Duration::from_secs(3),
             }
         );
         let c = from(&[
@@ -1216,6 +1224,8 @@ mod tests {
             ("RELINK_REPUTATION_TIMEOUT_MS", "5000"),
             ("RELINK_REPUTATION_MAX_FEED_MB", "2"),
             ("RELINK_REPUTATION_MAX_ENTRIES", "10"),
+            ("RELINK_CHAIN_FOLLOW", "links"),
+            ("RELINK_CHAIN_TIMEOUT_MS", "250"),
             (
                 "RELINK_LOOKALIKE_BRANDS",
                 "paypal.com, paypal.me,example-bank.com",
@@ -1232,6 +1242,19 @@ mod tests {
         assert_eq!(c.reputation.poll, Duration::from_millis(50));
         assert_eq!(c.reputation.max_bytes, 2 << 20);
         assert_eq!(c.reputation.max_entries, 10);
+        assert_eq!(c.reputation.chain, ChainFollow::Links);
+        assert_eq!(c.reputation.chain_timeout, Duration::from_millis(250));
+        for (raw, want) in [
+            ("off", ChainFollow::Off),
+            (" links ", ChainFollow::Links),
+            ("all", ChainFollow::All),
+        ] {
+            let c = from(&[base, ("RELINK_CHAIN_FOLLOW", raw)]).unwrap();
+            assert_eq!(c.reputation.chain, want);
+        }
+        let e = from(&[base, ("RELINK_CHAIN_FOLLOW", "some")]).unwrap_err();
+        assert!(e.starts_with("RELINK_CHAIN_FOLLOW:"), "{e}");
+        assert!(from(&[base, ("RELINK_CHAIN_TIMEOUT_MS", "50")]).is_err());
         // The feed's path and query may hold a token and are not printed.
         let printed = format!("{c:?}");
         assert!(

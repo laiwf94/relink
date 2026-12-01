@@ -220,6 +220,10 @@ pub fn config(database_url: &str, extra: &[(&str, &str)]) -> Config {
         // here, so lookups fail at once. Tests that verify domains run a
         // FakeDns and point RELINK_DNS_SERVERS at it.
         ("RELINK_DNS_SERVERS", "127.0.0.1:1"),
+        // Redirect chains are followed through this server's own links
+        // only, so creating a link to example.com asks nobody. Tests of
+        // other sites' redirects serve them on loopback and set `all`.
+        ("RELINK_CHAIN_FOLLOW", "links"),
         // Certificate and ACME account keys are sealed under this.
         ("RELINK_KEY_ENCRYPTION_KEY", TEST_KEK),
     ]
