@@ -1552,10 +1552,15 @@ million rows as for ten. A `DELETE ... WHERE at < cutoff` on one large
 table does none of that.
 
 The partition manager (`src/partitions.rs`) runs in every instance's
-housekeeping loop, once a minute. It creates the partitions for the
-current month and the two after it, and drops those older than the
-retention. Months are created two ahead, so a month boundary never finds
-its partition missing, even after the servers were stopped for weeks.
+housekeeping loop, once a minute. It creates the partitions for
+yesterday's month, the current month and the two after it, and drops those
+older than the retention. Months are created two ahead, so a month boundary
+never finds its partition missing, even after the servers were stopped for
+weeks. Yesterday's month is there because clicks from yesterday are still
+written (an edge batch or a flush late across midnight), and on the 1st it
+is the month before: a database created this month would otherwise have
+nowhere to put them, and a one-month retention would drop it at midnight.
+It is kept, whatever the retention, until the 2nd (#91).
 Without a partition an insert fails, and the table has no default
 partition. A default partition would hide the problem, and Postgres would
 then have to scan it before it could create the missing month.
@@ -2641,7 +2646,7 @@ and counts the clicks it could not write.
 | Cache | 100,000 entries |
 | Unique-count sketch | precision 14; sparse up to 3,072 entries (4 bytes each in memory), then dense: 16 KiB in memory, 12,291 bytes stored |
 | Click queue / backlog | 65,536 clicks / 200,000 aggregated rows |
-| Raw click events | 13 calendar months, the current one included (`RELINK_CLICK_EVENTS_RETENTION_MONTHS`, 1 to 120); partitions created two months ahead |
+| Raw click events | 13 calendar months, the current one included (`RELINK_CLICK_EVENTS_RETENTION_MONTHS`, 1 to 120), and on the 1st also the month before; partitions created two months ahead |
 | Flush transaction | 5,000 hourly count rows (and the daily rows they add up to), 5,000 visitor rows and 5,000 raw events |
 | Raw event backlog | 200,000 events while the database is down (`RELINK_CLICK_EVENT_BACKLOG`, 0 to 5×10⁷); past it only raw events are dropped |
 | Analytics queries | 1,000,000 rollup rows and sketches read (`RELINK_ANALYTICS_MAX_ROWS`, 1,000 to 10⁸); 366 days and 1,000 points; 3 group-by dimensions; 50 values per filter; top 1 to 100 groups |

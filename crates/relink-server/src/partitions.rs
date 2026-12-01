@@ -6,9 +6,12 @@
 //!
 //! - creates the partitions for the current month and the [`AHEAD`] months
 //!   after it, so an insert never finds its month missing, even after the
-//!   server was down across a month boundary; and
+//!   server was down across a month boundary, and for yesterday's month,
+//!   because clicks from yesterday are still accepted (an edge batch or a
+//!   flush late across midnight) and on the 1st that is the month before;
+//!   and
 //! - drops partitions older than the retention, which is a number of whole
-//!   months counting the current one. Dropping a partition frees its space
+//!   months counting the current one, but never yesterday's month. Dropping a partition frees its space
 //!   at once, without a `DELETE`, dead tuples or vacuum.
 //!
 //! Only one instance does the work at a time: each run takes a transaction
@@ -96,21 +99,24 @@ impl Month {
 /// What a run should change, given the partitions that exist.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Plan {
-    /// Missing months from the current one to [`AHEAD`] months later, oldest
-    /// first.
+    /// Missing months from yesterday's to [`AHEAD`] months after the
+    /// current one, oldest first.
     pub create: Vec<Month>,
     /// Existing months older than the retention, oldest first.
     pub drop: Vec<Month>,
 }
 
-/// The months to create and drop so that partitions exist from `current`
-/// to `current + AHEAD` and none is older than `retention` months counting
-/// `current` (so `retention = 1` keeps only the current month and later).
-pub fn plan(existing: &[Month], current: Month, retention: u32) -> Plan {
+/// The months to create and drop so that partitions exist from `earliest`
+/// (the month of yesterday, which is `current` or the month before) to
+/// `current + AHEAD`, and none is older than `retention` months counting
+/// `current` (so `retention = 1` keeps only the current month and later)
+/// except `earliest`, which late clicks may still be written to.
+pub fn plan(existing: &[Month], earliest: Month, current: Month, retention: u32) -> Plan {
     let retention = retention.clamp(1, MAX_RETENTION_MONTHS) as i32;
-    let oldest_kept = current.plus(1 - retention);
-    let create = (0..=AHEAD as i32)
-        .map(|n| current.plus(n))
+    let earliest = earliest.min(current);
+    let oldest_kept = current.plus(1 - retention).min(earliest);
+    let create = (0..=AHEAD as i32 + current.0 - earliest.0)
+        .map(|n| earliest.plus(n))
         .filter(|m| !existing.contains(m))
         .collect();
     let mut drop: Vec<Month> = existing
@@ -144,6 +150,7 @@ pub enum Outcome {
 /// (days since the epoch), in one transaction.
 pub async fn maintain(db: &Db, today: i32, retention: u32) -> Result<Outcome, DbError> {
     let current = Month::of_day(today);
+    let earliest = Month::of_day(today - 1);
     db.timed(async {
         let mut tx = db.pool().begin().await?;
         // How long creating or dropping a partition waits for its lock.
@@ -175,7 +182,7 @@ pub async fn maintain(db: &Db, today: i32, retention: u32) -> Result<Outcome, Db
                 None => report.unknown.push(name),
             }
         }
-        let todo = plan(&existing, current, retention);
+        let todo = plan(&existing, earliest, current, retention);
         for m in todo.create {
             let created: bool = sqlx::query_scalar("SELECT relink_click_events_partition($1)")
                 .bind(m.first_day())
@@ -267,7 +274,7 @@ mod tests {
 
     #[test]
     fn plan_from_nothing_creates_the_current_month_and_two_ahead() {
-        let p = plan(&[], m(2026, 11), 13);
+        let p = plan(&[], m(2026, 11), m(2026, 11), 13);
         assert_eq!(p.create, vec![m(2026, 11), m(2026, 12), m(2027, 1)]);
         assert!(p.drop.is_empty());
     }
@@ -276,14 +283,14 @@ mod tests {
     fn plan_drops_months_past_retention_and_keeps_the_rest() {
         let existing: Vec<Month> = (0..20).map(|n| m(2025, 1).plus(n)).collect();
         // Current is 2026-06; 13 months keeps 2025-06 to 2026-06.
-        let p = plan(&existing, m(2026, 6), 13);
+        let p = plan(&existing, m(2026, 6), m(2026, 6), 13);
         assert_eq!(
             p.drop,
             (0..5).map(|n| m(2025, 1).plus(n)).collect::<Vec<_>>()
         );
         assert!(p.create.is_empty(), "2026-07 and 2026-08 exist: {p:?}");
         // One month keeps only the current month and later.
-        let p = plan(&existing, m(2026, 6), 1);
+        let p = plan(&existing, m(2026, 6), m(2026, 6), 1);
         assert_eq!(p.drop.len(), 17);
         assert_eq!(*p.drop.last().unwrap(), m(2026, 5));
     }
@@ -293,44 +300,80 @@ mod tests {
         // The server was off from 2026-02 to 2026-09; months ahead of the
         // clock (a clock that went backwards) are left alone.
         let existing = [m(2026, 1), m(2026, 2), m(2026, 3), m(2027, 6)];
-        let p = plan(&existing, m(2026, 9), 3);
+        let p = plan(&existing, m(2026, 9), m(2026, 9), 3);
         assert_eq!(p.create, vec![m(2026, 9), m(2026, 10), m(2026, 11)]);
         assert_eq!(p.drop, vec![m(2026, 1), m(2026, 2), m(2026, 3)]);
     }
 
     #[test]
+    fn on_the_first_yesterdays_month_is_created_and_kept() {
+        // A fresh database on 2026-12-01: November is created for clicks
+        // from yesterday that arrive late.
+        let p = plan(&[], m(2026, 11), m(2026, 12), 13);
+        assert_eq!(
+            p.create,
+            vec![m(2026, 11), m(2026, 12), m(2027, 1), m(2027, 2)]
+        );
+        // Even when the retention is one month, until the 2nd.
+        let existing = [m(2026, 10), m(2026, 11)];
+        let p = plan(&existing, m(2026, 11), m(2026, 12), 1);
+        assert_eq!(p.drop, vec![m(2026, 10)]);
+        assert_eq!(p.create, vec![m(2026, 12), m(2027, 1), m(2027, 2)]);
+        let p = plan(&existing, m(2026, 12), m(2026, 12), 1);
+        assert_eq!(p.drop, vec![m(2026, 10), m(2026, 11)]);
+        // Across a year.
+        let p = plan(&[], m(2026, 12), m(2027, 1), 13);
+        assert_eq!(p.create[0], m(2026, 12));
+    }
+
+    #[test]
     fn retention_is_clamped() {
         let existing = [m(2026, 10)];
-        assert_eq!(plan(&existing, m(2026, 11), 0).drop, vec![m(2026, 10)]);
+        assert_eq!(
+            plan(&existing, m(2026, 11), m(2026, 11), 0).drop,
+            vec![m(2026, 10)]
+        );
         let old = [m(2010, 1)];
-        assert!(plan(&old, m(2019, 12), u32::MAX).drop.is_empty());
-        assert_eq!(plan(&old, m(2020, 1), u32::MAX).drop, vec![m(2010, 1)]);
+        assert!(
+            plan(&old, m(2019, 12), m(2019, 12), u32::MAX)
+                .drop
+                .is_empty()
+        );
+        assert_eq!(
+            plan(&old, m(2020, 1), m(2020, 1), u32::MAX).drop,
+            vec![m(2010, 1)]
+        );
     }
 
     proptest! {
         #[test]
         fn plan_holds_its_invariants(
             existing in proptest::collection::vec(0i32..400, 0..40),
-            current in 0i32..400,
+            current in 1i32..400,
+            first_of_month in any::<bool>(),
             retention in 1u32..=MAX_RETENTION_MONTHS,
         ) {
             let base = m(2000, 1);
             let existing: Vec<Month> = existing.into_iter().map(|n| base.plus(n)).collect();
             let current = base.plus(current);
-            let p = plan(&existing, current, retention);
+            let earliest = if first_of_month { current.plus(-1) } else { current };
+            let p = plan(&existing, earliest, current, retention);
             let after: Vec<Month> = existing
                 .iter()
                 .copied()
                 .filter(|x| !p.drop.contains(x))
                 .chain(p.create.iter().copied())
                 .collect();
-            // Every month from current to current + AHEAD exists afterwards.
+            // Every month from yesterday's to current + AHEAD exists
+            // afterwards.
+            prop_assert!(after.contains(&earliest));
             for n in 0..=AHEAD as i32 {
                 prop_assert!(after.contains(&current.plus(n)));
             }
-            // Nothing older than the retention survives, everything within
-            // it does, and only existing months are dropped.
-            let oldest = current.plus(1 - retention as i32);
+            // Nothing older than the retention (or yesterday's month)
+            // survives, everything within it does, and only existing months
+            // are dropped.
+            let oldest = current.plus(1 - retention as i32).min(earliest);
             for x in &after {
                 prop_assert!(*x >= oldest);
             }
@@ -338,7 +381,7 @@ mod tests {
                 prop_assert_eq!(p.drop.contains(x), *x < oldest);
             }
             // Running the plan again changes nothing.
-            prop_assert_eq!(plan(&after, current, retention), Plan::default());
+            prop_assert_eq!(plan(&after, earliest, current, retention), Plan::default());
         }
     }
 }

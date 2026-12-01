@@ -108,13 +108,16 @@ async fn migration_creates_the_current_month_and_two_ahead() {
     let (months, other) = existing(&store).await;
     assert_eq!(months, vec![current, current.plus(1), current.plus(2)]);
     assert!(other.is_empty(), "{other:?}");
-    // The manager agrees: nothing to do today.
-    let r = done(
-        partitions::maintain(&store, utc_day(now_ms()), 13)
-            .await
-            .unwrap(),
-    );
-    assert_eq!(r, Report::default());
+    // The manager agrees, except on the 1st, when it adds the month before
+    // for clicks from yesterday that arrive late.
+    let today = utc_day(now_ms());
+    let r = done(partitions::maintain(&store, today, 13).await.unwrap());
+    let yesterdays = Month::of_day(today - 1);
+    let mut want = Report::default();
+    if yesterdays != current {
+        want.created.push(yesterdays);
+    }
+    assert_eq!(r, want);
     // An insert for now lands in the current month's partition.
     let now = Utc::now();
     insert(&store, 1, 1, now).await.unwrap();
@@ -240,6 +243,8 @@ async fn retention_drops_whole_old_months_and_nothing_else() {
     );
     let real_now = Month::of_day(utc_day(now_ms()));
     let mut expected: Vec<Month> = (0..3).map(|n| real_now.plus(n)).collect();
+    // The run on 2030-01-01 made 2029-12 for yesterday's late clicks.
+    expected.push(m(2029, 12));
     expected.extend((0..6).map(|n| m(2030, 1).plus(n)));
     expected.sort();
     expected.dedup();
@@ -315,7 +320,11 @@ async fn one_instance_at_a_time() {
         }
     }
     created.sort();
-    assert_eq!(created, vec![m(2031, 5), m(2031, 6), m(2031, 7)]);
+    // April too: on the 1st, yesterday's month takes late clicks.
+    assert_eq!(
+        created,
+        vec![m(2031, 4), m(2031, 5), m(2031, 6), m(2031, 7)]
+    );
 }
 
 #[tokio::test]
@@ -339,7 +348,8 @@ async fn a_busy_partition_makes_the_run_give_up_quickly_and_retry() {
         .await
         .unwrap();
     let start = Instant::now();
-    let err = partitions::maintain(&store, day(2030, 2, 1), 1)
+    // On the 2nd, January is no longer yesterday's month and is dropped.
+    let err = partitions::maintain(&store, day(2030, 2, 2), 1)
         .await
         .unwrap_err();
     assert!(
@@ -357,7 +367,7 @@ async fn a_busy_partition_makes_the_run_give_up_quickly_and_retry() {
 
     sqlx::query("COMMIT").execute(&mut reader).await.unwrap();
     let r = done(
-        partitions::maintain(&store, day(2030, 2, 1), 1)
+        partitions::maintain(&store, day(2030, 2, 2), 1)
             .await
             .unwrap(),
     );
