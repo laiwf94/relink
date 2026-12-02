@@ -312,7 +312,9 @@ async fn feeds_refuse_links_and_follow_their_changes() {
     assert_eq!(s, 200);
     assert_eq!(b["destinations"][0]["url"], "https://fine.example.net/");
 
-    // Fetches after the first send the ETag back and get 304s.
+    // Fetches after the first send the ETag back and get 304s. The feed
+    // server sees a request before the fetcher has handled its answer, so
+    // wait for the count of 304s handled, not only for the requests.
     assert!(
         eventually(Duration::from_secs(10), || async {
             feeds
@@ -321,11 +323,11 @@ async fn feeds_refuse_links_and_follow_their_changes() {
                 .filter(|e| e.is_some())
                 .count()
                 >= 2
+                && metric(&h.metrics().await, "relink_reputation_feed_unchanged_total") >= 2.0
         })
         .await
     );
     let m = h.metrics().await;
-    assert!(metric(&m, "relink_reputation_feed_unchanged_total") >= 2.0);
     assert_eq!(metric(&m, "relink_reputation_feed_updates_total"), 1.0);
     assert_eq!(metric(&m, "relink_reputation_prefixes"), 3.0);
     assert_eq!(metric(&m, "relink_reputation_blocked_total"), 9.0);
