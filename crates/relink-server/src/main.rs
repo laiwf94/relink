@@ -103,6 +103,9 @@
 //! | `RELINK_LOOKALIKE_BRANDS` | unset | Domains of brands to protect, separated by commas or spaces (at most 256; each brand name, the first label, 3 letters or more). A link URL whose host looks like one of them (homographs, the name on another domain, one or two edits, the name inside a label) or mixes Latin with Cyrillic, Greek or Armenian in one label is counted in `relink_lookalike_flagged_total` and logged |
 //! | `RELINK_CHAIN_FOLLOW` | `all` | Redirect chains followed when links are screened: `all` (links on this deployment and other sites' redirects), `links` (this deployment's links only, asking nobody) or `off`. Every hop, five deep and 32 URLs at most, is checked against the feeds and scored for lookalikes |
 //! | `RELINK_CHAIN_TIMEOUT_MS` | `3000` | Time one screening may spend asking other sites where they redirect (100 to 60000); hops not learnt in time are counted in `relink_chain_unresolved_total` |
+//! | `RELINK_ABUSE_POW_BITS` | `18` | Leading zero bits the proof of work of an abuse report needs (0 to 28): about 2^bits SHA-256 hashes, a second or two in a browser |
+//! | `RELINK_ABUSE_REPORTS_PER_HOUR` | `30` | Abuse reports accepted per client address and hour, in bursts of up to 10 (1 to 1000000) |
+//! | `RELINK_MODERATION_TOKEN` | unset | Shared secret (32+ characters) of the moderation API (`/v1/moderation/...`): the queue of reported links, takedowns, dismissals and restores; unset disables those routes |
 //! | `RELINK_API_RATE` / `RELINK_API_BURST` | `10` / `20` | Per-key token bucket for the API |
 //! | `RELINK_AUTH_LOOKUP_RATE` | `200` | Database lookups per second for API keys not in the auth cache; excess callers get 429 |
 //! | `RELINK_AUTH_LOOKUP_RATE_PER_IP` | `5` | The same per client address (burst twice that) |
@@ -304,7 +307,11 @@ async fn kv_record(code: &str) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("no link with code {code:?}"))?;
-    let json = serde_json::to_string(&stored.link).map_err(|e| e.to_string())?;
+    // What the KV sync would publish: nothing for a protected link, the
+    // tombstone for one that was taken down.
+    let record = relink_server::kvsync::edge_record(&stored.link)
+        .ok_or_else(|| format!("link {code:?} is protected and is not published to the edge"))?;
+    let json = serde_json::to_string(&record).map_err(|e| e.to_string())?;
     println!("{json}");
     Ok(())
 }

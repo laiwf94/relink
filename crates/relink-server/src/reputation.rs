@@ -975,7 +975,7 @@ fn blocked(field: &str, hop: Option<&Hop>, hit: &Hit) -> ApiError {
 /// names there, the way a redirect would route it: the default domain by
 /// the host of `RELINK_PUBLIC_BASE_URL`, custom domains by the verified
 /// ones loaded on this instance.
-fn locate(app: &App, url: &Url) -> Local {
+pub(crate) fn locate(app: &App, url: &Url) -> Local {
     let Some(host) = url.host_str() else {
         return Local::Foreign;
     };

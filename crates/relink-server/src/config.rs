@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use axum::http::HeaderName;
 
+use crate::abuse::{AbuseConfig, DEFAULT_POW_BITS, MAX_POW_BITS};
 use crate::acme::AcmeConfig;
 use crate::analytics;
 use crate::cache;
@@ -160,6 +161,8 @@ pub struct Config {
     pub jobs: JobConfig,
     /// Blocklist feeds (src/reputation.rs).
     pub reputation: ReputationConfig,
+    /// Abuse reports and moderation (src/abuse.rs).
+    pub abuse: AbuseConfig,
     pub api_rate: Rate,
     /// Database lookups per second for API keys not in the auth cache.
     pub auth_lookup_rate: f64,
@@ -231,6 +234,7 @@ impl fmt::Debug for Config {
             .field("webhooks", &self.webhooks)
             .field("jobs", &self.jobs)
             .field("reputation", &self.reputation)
+            .field("abuse", &self.abuse)
             .field("api_rate", &self.api_rate)
             .field("auth_lookup_rate", &self.auth_lookup_rate)
             .field("auth_lookup_rate_per_ip", &self.auth_lookup_rate_per_ip)
@@ -689,6 +693,17 @@ impl Config {
                         .ok_or("RELINK_CHAIN_FOLLOW: must be off, links or all")?,
                 },
                 chain_timeout: v.millis("RELINK_CHAIN_TIMEOUT_MS", 3_000, 100, 60_000)?,
+            },
+            abuse: AbuseConfig {
+                pow_bits: v.parse("RELINK_ABUSE_POW_BITS", DEFAULT_POW_BITS, 0, MAX_POW_BITS)?,
+                reports_per_hour: v.parse("RELINK_ABUSE_REPORTS_PER_HOUR", 30, 1, 1_000_000)?,
+                moderation_token: match v.raw("RELINK_MODERATION_TOKEN") {
+                    Some(t) if t.trim().len() >= 32 => Some(t.trim().to_owned()),
+                    Some(_) => {
+                        return Err("RELINK_MODERATION_TOKEN must be at least 32 characters".into());
+                    }
+                    None => None,
+                },
             },
             api_rate: Rate {
                 per_second: v.parse("RELINK_API_RATE", 10.0, 0.01, 100_000.0)?,
@@ -1190,6 +1205,39 @@ mod tests {
         ] {
             let e = from(&[base, (name, bad)]).unwrap_err();
             assert!(e.starts_with(&format!("{name}:")), "{name}={bad:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn abuse_settings_are_bounded() {
+        let base = ("RELINK_DATABASE_URL", "postgres://x/y");
+        let c = from(&[base]).unwrap();
+        assert_eq!(c.abuse, AbuseConfig::default());
+        assert_eq!(c.abuse.pow_bits, 18);
+        assert_eq!(c.abuse.reports_per_hour, 30);
+        assert!(c.abuse.moderation_token.is_none());
+        let token = "m".repeat(32);
+        let c = from(&[
+            base,
+            ("RELINK_ABUSE_POW_BITS", "0"),
+            ("RELINK_ABUSE_REPORTS_PER_HOUR", "500"),
+            ("RELINK_MODERATION_TOKEN", &format!(" {token} ")),
+        ])
+        .unwrap();
+        assert_eq!(c.abuse.pow_bits, 0);
+        assert_eq!(c.abuse.reports_per_hour, 500);
+        assert_eq!(c.abuse.moderation_token.as_deref(), Some(token.as_str()));
+        assert!(
+            !format!("{c:?}").contains(&token),
+            "the token is not printed"
+        );
+        for (name, bad) in [
+            ("RELINK_ABUSE_POW_BITS", "29"),
+            ("RELINK_ABUSE_REPORTS_PER_HOUR", "0"),
+            ("RELINK_MODERATION_TOKEN", "short"),
+        ] {
+            let e = from(&[base, (name, bad)]).unwrap_err();
+            assert!(e.starts_with(name), "{name}={bad:?}: {e}");
         }
     }
 

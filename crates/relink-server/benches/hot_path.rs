@@ -60,6 +60,7 @@ fn link(code: &str, destinations: usize) -> Link {
         app: Default::default(),
         protection: Default::default(),
         conversion_window_days: None,
+        takedown: None,
     }
 }
 

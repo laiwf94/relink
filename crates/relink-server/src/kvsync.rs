@@ -30,6 +30,7 @@ use tokio::sync::{Notify, watch};
 
 use crate::config::KvConfig;
 use crate::metrics::{DbOp, Metrics};
+use crate::model::Link;
 use crate::store::Db;
 use crate::util::{BoxFuture, stopped};
 use relink_core::wire::{EdgeDomain, HOST_PREFIX, KV_PREFIX, KvKey, host_kv_key};
@@ -472,16 +473,13 @@ impl KvSync {
     }
 
     /// The JSON of the link with `code` on `domain` (the default domain when
-    /// `None`), if there is one to publish. A protected link is not: only
-    /// the origin can check its password, and an edge deployed before
-    /// protection existed would redirect without asking. Its key is
-    /// deleted, so the edge sends its visitors to the origin.
+    /// `None`), if there is one to publish ([`edge_record`]).
     async fn link_json(&self, code: &str, domain: Option<i64>) -> Result<Option<String>, KvError> {
         let key = link_key(domain, code);
         match self.db.link_by_key(&key).await {
-            Ok(Some(stored)) if stored.is_protected() => Ok(None),
-            Ok(Some(stored)) => serde_json::to_string(&stored.link)
-                .map(Some)
+            Ok(Some(stored)) => edge_record(&stored)
+                .map(|link| serde_json::to_string(&link))
+                .transpose()
                 .map_err(|e| KvError(format!("encoding {key}: {e}"))),
             Ok(None) => Ok(None),
             Err(e) => Err(KvError(format!("reading {key}: {e}"))),
@@ -609,4 +607,20 @@ impl KvSync {
             while self.round().await as i64 == BATCH {}
         }
     }
+}
+
+/// What the edge is sent for `link`, if anything. A link that was taken
+/// down is sent as its tombstone, protected or not: the edge answers it
+/// with the warning page and the destination never reaches KV. A protected
+/// link is not sent at all: only the origin can check its password, and an
+/// edge deployed before protection existed would redirect without asking,
+/// so its key is deleted and the edge sends its visitors to the origin.
+pub fn edge_record(link: &Link) -> Option<Link> {
+    if link.takedown.is_some() {
+        return Some(link.tombstone());
+    }
+    if link.is_protected() {
+        return None;
+    }
+    Some(link.clone())
 }

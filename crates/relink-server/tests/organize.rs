@@ -469,17 +469,22 @@ async fn csv_imports_and_exports_carry_tags_and_folders() {
 
 /// The filters' predicates are the ones the indexes of migration 0026 are
 /// built for: with sequential scans off, the planner can serve each one
-/// from its index (it would not if an expression differed).
+/// from its index (it would not if an expression differed). Plain index
+/// scans are off too: on a table that was never analyzed the planner
+/// guesses its size from the width of its rows, and a walk of the primary
+/// key in `ORDER BY id` order, filtering as it goes, came within a few
+/// cost units of the bitmap scan, so adding a column to `links` (migration
+/// 0028) tipped it. A bitmap scan needs an index whose expression matches
+/// the predicate, so the check is as strict as before.
 #[tokio::test]
 async fn filters_are_served_by_their_indexes() {
     let mut h = harness!();
     h.create(json!({"url": "https://example.com/", "tags": ["a"], "folder": "F"}))
         .await;
     let mut conn = h.store.pool().acquire().await.unwrap();
-    sqlx::query("SET enable_seqscan = off")
-        .execute(&mut *conn)
-        .await
-        .unwrap();
+    for setting in ["SET enable_seqscan = off", "SET enable_indexscan = off"] {
+        sqlx::query(setting).execute(&mut *conn).await.unwrap();
+    }
     for (predicate, index) in [
         ("tags @> ARRAY['a']", "links_tags"),
         ("workspace_id = 1 AND folder = 'F'", "links_folder"),

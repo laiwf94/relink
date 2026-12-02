@@ -37,7 +37,7 @@ use crate::store::link_key;
 use crate::util::{fast_random, now_ms};
 use relink_core::conversion;
 use relink_core::deeplink::{APP_FILE_CACHE, JSON, app_file};
-use relink_core::gate::preview;
+use relink_core::gate::{TAKEDOWN_STATUS, preview, takedown_page};
 use relink_core::site::{
     DomainSettings, EXPIRED_TEXT, HTML, PAGE_CSP, PageKind, Target, page, target,
 };
@@ -333,6 +333,13 @@ pub fn stopped(
     path: &str,
 ) -> (Response, Outcome) {
     match decision {
+        Decision::TakenDown(reason) => (
+            protect::html(
+                StatusCode::from_u16(TAKEDOWN_STATUS).expect("a valid status"),
+                takedown_page(reason),
+            ),
+            Outcome::TakenDown,
+        ),
         Decision::NotFound | Decision::Redirect(_) => {
             error_page(PageKind::NotFound, pages, path, EXPIRED_TEXT)
         }

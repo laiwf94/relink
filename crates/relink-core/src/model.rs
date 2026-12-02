@@ -161,6 +161,57 @@ pub struct Link {
     /// then carries a click id. Omitted when off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversion_window_days: Option<u16>,
+    /// Set while an operator has taken the link down after an abuse report
+    /// (the server's `src/abuse.rs`): every visit gets the warning page
+    /// instead of a redirect, whatever else the link says. Omitted when
+    /// the link is live. The edge is sent a [`Link::tombstone`], not the
+    /// link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub takedown: Option<Takedown>,
+}
+
+/// What an abuse report says is wrong with a link, and why a link was
+/// taken down. A wire format, like the rest of the link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AbuseCategory {
+    /// A page made to look like one the visitor trusts, to take a password
+    /// or payment details.
+    Phishing,
+    /// Malicious software, or a page that tries to install it.
+    Malware,
+    /// Unsolicited bulk messages.
+    Spam,
+    /// Anything else against the operator's rules.
+    Other,
+}
+
+impl AbuseCategory {
+    pub const ALL: [AbuseCategory; 4] = [
+        AbuseCategory::Phishing,
+        AbuseCategory::Malware,
+        AbuseCategory::Spam,
+        AbuseCategory::Other,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AbuseCategory::Phishing => "phishing",
+            AbuseCategory::Malware => "malware",
+            AbuseCategory::Spam => "spam",
+            AbuseCategory::Other => "other",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<AbuseCategory> {
+        AbuseCategory::ALL.into_iter().find(|c| c.as_str() == s)
+    }
+}
+
+/// A link taken down by an operator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Takedown {
+    pub reason: AbuseCategory,
 }
 
 /// Reads an optional RFC 3339 time, as chrono writes it, with chrono's
@@ -186,6 +237,34 @@ impl Link {
     /// Whether visitors must pass a password or consent page first.
     pub fn is_protected(&self) -> bool {
         !self.protection.is_none()
+    }
+
+    /// What the edge is sent for a link that is taken down: its ID, code
+    /// and takedown, with no destinations, rules, fallback or app targets,
+    /// and disabled. The new edge answers it with the warning page; an
+    /// edge deployed before takedowns existed reads a disabled link with
+    /// nowhere to go and answers 404. Neither can redirect, and the
+    /// destination the link was taken down for never leaves the origin.
+    pub fn tombstone(&self) -> Link {
+        Link {
+            id: self.id,
+            code: self.code.clone(),
+            destinations: Vec::new(),
+            destinations_version: self.destinations_version,
+            redirect_status: self.redirect_status,
+            expires_at: None,
+            max_clicks: None,
+            geo: None,
+            fallback_url: None,
+            enabled: false,
+            health_check: false,
+            unhealthy: Vec::new(),
+            rules: RuleSet::default(),
+            app: AppTargets::default(),
+            protection: Protection::default(),
+            conversion_window_days: None,
+            takedown: self.takedown,
+        }
     }
 
     pub fn weights(&self) -> Vec<u32> {
@@ -216,6 +295,38 @@ impl Link {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn abuse_categories_and_tombstones() {
+        for c in AbuseCategory::ALL {
+            assert_eq!(AbuseCategory::parse(c.as_str()), Some(c));
+            let json = serde_json::to_string(&c).unwrap();
+            assert_eq!(json, format!("\"{}\"", c.as_str()));
+        }
+        assert_eq!(AbuseCategory::parse("Phishing"), None);
+        let link: Link = serde_json::from_str(
+            r#"{"id":4,"code":"lure","destinations":[{"url":"https://x.example.com/","weight":3}],
+                "destinations_version":7,"redirect_status":301,"enabled":true,
+                "max_clicks":9,"fallback_url":"https://y.example.com/",
+                "protection":{"password":true,"consent":"ok"},"conversion_window_days":3,
+                "takedown":{"reason":"phishing"}}"#,
+        )
+        .unwrap();
+        let tomb = link.tombstone();
+        assert_eq!((tomb.id, tomb.code.as_str()), (4, "lure"));
+        assert_eq!((tomb.destinations_version, tomb.redirect_status), (7, 301));
+        assert_eq!(tomb.takedown, link.takedown);
+        assert!(!tomb.enabled && tomb.destinations.is_empty() && tomb.web_urls().is_empty());
+        assert!(tomb.max_clicks.is_none() && !tomb.is_protected());
+        assert!(tomb.conversion_window_days.is_none());
+        let json = serde_json::to_string(&tomb).unwrap();
+        assert!(!json.contains("example.com"), "{json}");
+        assert_eq!(serde_json::from_str::<Link>(&json).unwrap(), tomb);
+        // A live link's JSON has no takedown field at all.
+        let mut live = link.clone();
+        live.takedown = None;
+        assert!(!serde_json::to_string(&live).unwrap().contains("takedown"));
+    }
 
     #[test]
     fn geo_rules() {

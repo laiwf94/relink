@@ -36,7 +36,7 @@ use relink_core::classify::{UNKNOWN_COUNTRY, device_class, referrer_host};
 use relink_core::code::is_plausible_code;
 use relink_core::conversion;
 use relink_core::deeplink::{APP_FILE_CACHE, JSON, app_file_at};
-use relink_core::gate::{GATE_CSP, preview};
+use relink_core::gate::{GATE_CSP, TAKEDOWN_STATUS, preview, takedown_page};
 use relink_core::hex;
 use relink_core::host::{custom_host, host_part};
 use relink_core::model::Link;
@@ -360,6 +360,10 @@ async fn stopped<K: Kv, O: Origin>(
     decision: Decision<'_>,
 ) -> Outcome {
     let kind = match decision {
+        // The tombstone the origin publishes for a link it took down.
+        Decision::TakenDown(reason) => {
+            return edge(gate_response(TAKEDOWN_STATUS, takedown_page(reason)), None);
+        }
         Decision::NotFound => PageKind::NotFound,
         Decision::Expired => PageKind::Gone,
         Decision::GeoBlocked {
@@ -766,6 +770,7 @@ mod tests {
             app: Default::default(),
             protection: Default::default(),
             conversion_window_days: None,
+            takedown: None,
         }
     }
 
@@ -809,6 +814,48 @@ mod tests {
         );
         assert_eq!(click.referrer.as_deref(), Some("news.example.org"));
         assert_eq!(click.fingerprint.len(), 32);
+    }
+
+    #[test]
+    fn tombstones_get_the_warning_page_at_the_edge_without_a_click() {
+        use relink_core::model::{AbuseCategory, Takedown};
+        // Whatever the link had, its tombstone has none of it: not even a
+        // limited or protected link goes to the origin.
+        let mut l = link("lure");
+        l.max_clicks = Some(5);
+        l.takedown = Some(Takedown {
+            reason: AbuseCategory::Malware,
+        });
+        let tomb = l.tombstone();
+        let json = serde_json::to_string(&tomb).unwrap();
+        assert!(!json.contains("example.com"), "{json}");
+        let kv = MemoryKv::with(&tomb);
+        let origin = FakeOrigin::default();
+        for path in ["lure", "lure+"] {
+            let out = run(handle(&kv, &origin, &SETTINGS, DEFAULT, &req(path)));
+            assert_eq!(out.served, Served::Edge, "{path}");
+            assert_eq!(out.response.status, TAKEDOWN_STATUS);
+            assert!(out.click.is_none());
+            assert_eq!(out.response.header("cache-control"), Some("no-store"));
+            assert_eq!(out.response.header("referrer-policy"), Some("no-referrer"));
+            assert!(out.response.body.contains("malicious software"));
+            assert!(!out.response.body.contains("example.com"));
+        }
+        assert_eq!(origin.calls.get(), 0);
+        // A Worker that predates takedowns reads the same record as a
+        // disabled link with nowhere to go: 404, never a redirect.
+        let old: Link =
+            serde_json::from_str(&json.replace(",\"takedown\":{\"reason\":\"malware\"}", ""))
+                .unwrap();
+        assert!(old.takedown.is_none());
+        let out = run(handle(
+            &MemoryKv::with(&old),
+            &origin,
+            &SETTINGS,
+            DEFAULT,
+            &req("lure"),
+        ));
+        assert_eq!(out.response.status, 404);
     }
 
     #[test]

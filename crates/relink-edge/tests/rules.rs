@@ -179,6 +179,7 @@ fn with_app(id: i64, rules: Vec<Rule>, limited: bool, app: Option<&str>) -> Link
             .unwrap_or_default(),
         protection: Default::default(),
         conversion_window_days: None,
+        takedown: None,
     }
 }
 

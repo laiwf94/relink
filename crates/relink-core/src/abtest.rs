@@ -37,6 +37,17 @@ impl Signer {
         HmacSha256::new_from_slice(&self.key).expect("HMAC accepts any key length")
     }
 
+    /// HMAC-SHA256 of `data` under this key, after the domain-separation
+    /// `label`, for tokens other than A/B cookies (such as the abuse report
+    /// challenges). A label must never be one the crate uses itself.
+    pub fn tag(&self, label: &[u8], data: &[u8]) -> [u8; 32] {
+        let mut mac = self.hmac();
+        mac.update(label);
+        mac.update(b"\0");
+        mac.update(data);
+        mac.finalize().into_bytes().into()
+    }
+
     fn mac(&self, link_id: i64, version: i32, variant: usize) -> HmacSha256 {
         let mut mac = self.hmac();
         mac.update(b"relink-ab\0");
@@ -148,6 +159,18 @@ mod tests {
 
     fn signer() -> Signer {
         Signer::new([7u8; 32])
+    }
+
+    #[test]
+    fn tags_are_separated_by_label_and_key() {
+        let s = signer();
+        let t = s.tag(b"one", b"data");
+        assert_eq!(t, s.tag(b"one", b"data"));
+        assert_ne!(t, s.tag(b"two", b"data"));
+        assert_ne!(t, s.tag(b"one", b"datb"));
+        // The separator keeps label and data from sliding into each other.
+        assert_ne!(s.tag(b"ab", b"c"), s.tag(b"a", b"bc"));
+        assert_ne!(t, Signer::new([8u8; 32]).tag(b"one", b"data"));
     }
 
     #[test]

@@ -18,6 +18,7 @@ use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::abtest::Signer;
+use crate::abuse;
 use crate::acme::{self, AcmeWorker, ChallengeMap};
 use crate::api;
 use crate::auth::{Authenticator, Credential, LookupLimits};
@@ -91,6 +92,8 @@ pub struct App {
     /// Asks other sites where they redirect, to follow links' redirect
     /// chains when they are screened (`RELINK_CHAIN_FOLLOW=all`).
     pub hops: Option<HttpHops>,
+    /// Abuse reports per client address (src/abuse.rs).
+    pub report_limiter: KeyedLimiter<std::net::IpAddr>,
 }
 
 /// Credentials tracked by the API rate limiter (one bucket per key or person).
@@ -163,6 +166,10 @@ impl App {
                 )
                 .expect("the HTTP client for redirect chains builds")
             }),
+            report_limiter: KeyedLimiter::new(
+                cfg.abuse.report_rate(),
+                crate::abuse::MAX_REPORTERS_TRACKED,
+            ),
             shutting_down: AtomicBool::new(false),
             change_feed: AtomicBool::new(false),
             kv_wake: Arc::new(Notify::new()),
@@ -304,6 +311,23 @@ pub fn public_router(app: Arc<App>) -> Router {
         )
         .route("/v1/invites/{token}", get(invite::preview_invite))
         .route("/v1/invites/{token}/accept", post(invite::accept_invite))
+        .route("/v1/abuse/challenge", get(abuse::challenge))
+        .route("/v1/abuse/reports", post(abuse::report))
+        .route("/v1/moderation/cases", get(abuse::list_cases))
+        .route("/v1/moderation/cases/{id}", get(abuse::get_case))
+        .route(
+            "/v1/moderation/cases/{id}/takedown",
+            post(abuse::takedown_case),
+        )
+        .route(
+            "/v1/moderation/cases/{id}/dismiss",
+            post(abuse::dismiss_case),
+        )
+        .route(
+            "/v1/moderation/cases/{id}/restore",
+            post(abuse::restore_case),
+        )
+        .route("/v1/moderation/takedowns", post(abuse::takedown_url))
         .layer(DefaultBodyLimit::max(api::MAX_BODY));
     let edge = Router::new()
         .route("/v1/edge/clicks", post(api::edge_clicks))

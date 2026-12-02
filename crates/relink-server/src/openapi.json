@@ -23,7 +23,7 @@
           "307": { "$ref": "#/components/responses/Redirect" },
           "308": { "$ref": "#/components/responses/Redirect" },
           "404": { "description": "Unknown or disabled code.", "content": { "text/plain": { "schema": { "type": "string" } } } },
-          "410": { "description": "Expired or click limit reached.", "content": { "text/plain": { "schema": { "type": "string" } } } },
+          "410": { "description": "Expired or click limit reached (plain text), or taken down after an abuse report (an HTML warning page that does not name the destination).", "content": { "text/plain": { "schema": { "type": "string" } }, "text/html": { "schema": { "type": "string" } } } },
           "451": { "description": "Not available in the visitor's country and no fallback URL is set.", "content": { "text/plain": { "schema": { "type": "string" } } } },
           "503": { "description": "The link is not cached and the database is unavailable, or the host may be a custom domain and the verified domains have not been loaded yet.", "headers": { "Retry-After": { "schema": { "type": "integer" } } }, "content": { "text/plain": { "schema": { "type": "string" } } } }
         }
@@ -53,7 +53,7 @@
           "400": { "description": "The consent field is missing; the page again.", "content": { "text/html": { "schema": { "type": "string" } } } },
           "401": { "description": "Wrong or missing password; the page again.", "content": { "text/html": { "schema": { "type": "string" } } } },
           "404": { "description": "Unknown or disabled code.", "content": { "text/plain": { "schema": { "type": "string" } } } },
-          "410": { "description": "Expired.", "content": { "text/plain": { "schema": { "type": "string" } } } },
+          "410": { "description": "Expired (plain text), or taken down after an abuse report (an HTML warning page).", "content": { "text/plain": { "schema": { "type": "string" } }, "text/html": { "schema": { "type": "string" } } } },
           "413": { "description": "The form is larger than 4 KiB.", "content": { "text/plain": { "schema": { "type": "string" } } } },
           "415": { "description": "Not an application/x-www-form-urlencoded form.", "content": { "text/plain": { "schema": { "type": "string" } } } },
           "429": { "description": "The link's attempts for the hour are used up; the password was not checked.", "headers": { "Retry-After": { "schema": { "type": "integer" } } }, "content": { "text/html": { "schema": { "type": "string" } } } },
@@ -941,6 +941,143 @@
         }
       }
     },
+    "/v1/abuse/challenge": {
+      "get": {
+        "summary": "A proof-of-work challenge for an abuse report",
+        "operationId": "abuseChallenge",
+        "description": "Public. A report must carry a nonce such that SHA-256 of the challenge, a colon and the nonce starts with `bits` zero bits (RELINK_ABUSE_POW_BITS, 18 by default). A challenge is valid for ten minutes and is spent by the first report that uses it.",
+        "security": [],
+        "responses": {
+          "200": { "description": "A challenge.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AbuseChallenge" } } } }
+        }
+      }
+    },
+    "/v1/abuse/reports": {
+      "post": {
+        "summary": "Report a short link",
+        "operationId": "abuseReport",
+        "description": "Public, behind the proof of work and a per-address limit (RELINK_ABUSE_REPORTS_PER_HOUR). The report joins the link's open moderation case, or opens one. A reported link whose URLs a blocklist feed now lists is taken down at once. A refused challenge (unsolved, expired, forged or already used) is 403 challenge_failed; a URL that is not a short link here is 404.",
+        "security": [],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AbuseReport" } } } },
+        "responses": {
+          "202": { "description": "Filed.", "content": { "application/json": { "schema": { "type": "object", "required": ["status"], "properties": { "status": { "const": "received" } } } } } },
+          "400": { "$ref": "#/components/responses/Error" },
+          "403": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" },
+          "413": { "$ref": "#/components/responses/Error" },
+          "415": { "$ref": "#/components/responses/Error" },
+          "429": { "$ref": "#/components/responses/Error" },
+          "503": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/v1/moderation/cases": {
+      "get": {
+        "summary": "The moderation queue",
+        "operationId": "listCases",
+        "description": "Cases with the given status, oldest first. Only present when RELINK_MODERATION_TOKEN is set; 404 otherwise.",
+        "security": [{ "moderationToken": [] }],
+        "parameters": [
+          { "name": "status", "in": "query", "schema": { "enum": ["open", "taken_down", "dismissed", "restored"], "default": "open" } },
+          { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 50 } },
+          { "name": "cursor", "in": "query", "schema": { "type": "string" }, "description": "next_cursor from the previous page." }
+        ],
+        "responses": {
+          "200": { "description": "A page of cases.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CaseList" } } } },
+          "400": { "$ref": "#/components/responses/Error" },
+          "401": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" },
+          "503": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/v1/moderation/cases/{id}": {
+      "parameters": [{ "$ref": "#/components/parameters/CaseId" }],
+      "get": {
+        "summary": "A moderation case and its newest reports",
+        "operationId": "getCase",
+        "security": [{ "moderationToken": [] }],
+        "responses": {
+          "200": { "description": "The case, with recent_reports (newest 100).", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Case" } } } },
+          "401": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" },
+          "503": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/v1/moderation/cases/{id}/takedown": {
+      "parameters": [{ "$ref": "#/components/parameters/CaseId" }],
+      "post": {
+        "summary": "Take the case's link down",
+        "operationId": "takedownCase",
+        "description": "The case must be open. Every visit to the link then gets the warning page (410), at the origin at once and at the edge once its tombstone reaches KV. The workspace sees the takedown on its link and in its audit log, and cannot lift it.",
+        "security": [{ "moderationToken": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Decision" } } } },
+        "responses": {
+          "200": { "description": "The case, decided.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Case" } } } },
+          "400": { "$ref": "#/components/responses/Error" },
+          "401": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" },
+          "409": { "$ref": "#/components/responses/Error" },
+          "503": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/v1/moderation/cases/{id}/dismiss": {
+      "parameters": [{ "$ref": "#/components/parameters/CaseId" }],
+      "post": {
+        "summary": "Dismiss the case",
+        "operationId": "dismissCase",
+        "description": "The case must be open; reason is not taken. New reports on the link open a new case.",
+        "security": [{ "moderationToken": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Decision" } } } },
+        "responses": {
+          "200": { "description": "The case, decided.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Case" } } } },
+          "400": { "$ref": "#/components/responses/Error" },
+          "401": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" },
+          "409": { "$ref": "#/components/responses/Error" },
+          "503": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/v1/moderation/cases/{id}/restore": {
+      "parameters": [{ "$ref": "#/components/parameters/CaseId" }],
+      "post": {
+        "summary": "Lift the takedown of the case's link",
+        "operationId": "restoreCase",
+        "description": "The case must be taken_down; reason is not taken. The link redirects again.",
+        "security": [{ "moderationToken": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Decision" } } } },
+        "responses": {
+          "200": { "description": "The case, decided.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Case" } } } },
+          "400": { "$ref": "#/components/responses/Error" },
+          "401": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" },
+          "409": { "$ref": "#/components/responses/Error" },
+          "503": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/v1/moderation/takedowns": {
+      "post": {
+        "summary": "Take down a link found without a report",
+        "operationId": "takedownUrl",
+        "description": "Opens a case for the link at url (or uses its open one) and takes the link down. 409 if it is already down.",
+        "security": [{ "moderationToken": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TakedownRequest" } } } },
+        "responses": {
+          "200": { "description": "The case, decided.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Case" } } } },
+          "400": { "$ref": "#/components/responses/Error" },
+          "401": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" },
+          "409": { "$ref": "#/components/responses/Error" },
+          "413": { "$ref": "#/components/responses/Error" },
+          "415": { "$ref": "#/components/responses/Error" },
+          "503": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
     "/v1/links/{code}/stats": {
       "parameters": [{ "$ref": "#/components/parameters/Code" }, { "$ref": "#/components/parameters/Workspace" }, { "$ref": "#/components/parameters/Domain" }],
       "get": {
@@ -1168,6 +1305,7 @@
   "components": {
     "securitySchemes": {
       "edgeToken": { "type": "http", "scheme": "bearer", "description": "The shared secret in RELINK_EDGE_TOKEN, held by the edge worker." },
+      "moderationToken": { "type": "http", "scheme": "bearer", "description": "The shared secret in RELINK_MODERATION_TOKEN, held by the operator's moderators." },
       "session": { "type": "apiKey", "in": "cookie", "name": "relink_session", "description": "Set by signing in (GET /v1/auth/login). Acts with the rights of the person's role in the workspace named by Relink-Workspace, or in their personal workspace. Every request other than GET, HEAD and OPTIONS must also send the session's CSRF token (from GET /v1/auth/session) in X-CSRF-Token, or it is refused with permission_denied. When Authorization is present, the API key is used and the cookie ignored." },
       "apiKey": { "type": "http", "scheme": "bearer", "description": "rlk_ followed by 64 hex characters, created with `relink create-key OWNER`. A key carries scopes (links:read, links:write, stats:read, conversions:write); each operation lists the one it needs. A key can use a scope only if its owner's role in the workspace grants it: viewers get links:read and stats:read, editors, admins and owners all four. A missing scope or right is 403 permission_denied; an expired key is 401." }
     },
@@ -1178,6 +1316,7 @@
       "TemplateName": { "name": "name", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$" }, "description": "The template's name." },
       "WebhookId": { "name": "id", "in": "path", "required": true, "schema": { "type": "integer", "minimum": 1 }, "description": "The webhook endpoint's ID." },
       "JobId": { "name": "id", "in": "path", "required": true, "schema": { "type": "integer", "minimum": 1 }, "description": "The job's ID." },
+      "CaseId": { "name": "id", "in": "path", "required": true, "schema": { "type": "integer", "minimum": 1 }, "description": "The moderation case's ID." },
       "DeliveryId": { "name": "delivery", "in": "path", "required": true, "schema": { "type": "integer", "minimum": 1 }, "description": "The delivery's ID, as the delivery log and the Relink-Delivery header show it." },
       "Workspace": { "name": "Relink-Workspace", "in": "header", "required": false, "schema": { "type": "string", "pattern": "^[0-9]{1,19}$" }, "description": "The workspace the request is meant for. An API key acts only in its own workspace, which is the default; naming another is refused with permission_denied. A session acts in the named workspace if the person is a member, else in their personal workspace." },
       "InviteToken": { "name": "token", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^rli_[0-9a-f]{64}$" }, "description": "The token from the invitation link. It is a credential: relink never logs it." },
@@ -1193,11 +1332,118 @@
         }
       },
       "Error": {
-        "description": "An error. Codes: invalid_argument 400, unauthenticated 401, permission_denied 403, quota_exceeded 403 (the workspace is at a plan limit, or has the most pending invitations it may have), not_found 404, method_not_allowed 405, already_exists 409, payload_too_large 413, unsupported_media_type 415, destination_blocked 422 (a URL a blocklist feed lists, or a redirect chain leading to one), resource_exhausted 429 (with Retry-After), internal 500, unavailable 503 (with Retry-After).",
+        "description": "An error. Codes: invalid_argument 400, unauthenticated 401, permission_denied 403, quota_exceeded 403 (the workspace is at a plan limit, or has the most pending invitations it may have), not_found 404, method_not_allowed 405, already_exists 409, payload_too_large 413, unsupported_media_type 415, challenge_failed 403 (an abuse report whose proof of work was refused), failed_precondition 409 (a moderation decision on a case in another status), destination_blocked 422 (a URL a blocklist feed lists, or a redirect chain leading to one), resource_exhausted 429 (with Retry-After), internal 500, unavailable 503 (with Retry-After).",
         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
       }
     },
     "schemas": {
+      "AbuseCategory": { "enum": ["phishing", "malware", "spam", "other"] },
+      "Takedown": {
+        "type": "object",
+        "required": ["reason", "at"],
+        "properties": {
+          "reason": { "$ref": "#/components/schemas/AbuseCategory" },
+          "at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "AbuseChallenge": {
+        "type": "object",
+        "required": ["challenge", "bits", "expires_at"],
+        "properties": {
+          "challenge": { "type": "string", "pattern": "^[A-Za-z0-9_-]{56}$" },
+          "bits": { "type": "integer", "minimum": 0, "maximum": 28 },
+          "expires_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "AbuseReport": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["url", "category", "challenge", "nonce"],
+        "properties": {
+          "url": { "type": "string", "maxLength": 2048, "description": "The short URL, with or without its scheme." },
+          "category": { "$ref": "#/components/schemas/AbuseCategory" },
+          "comment": { "type": "string", "maxLength": 2000 },
+          "contact": { "type": "string", "maxLength": 254, "description": "How to reach the reporter, if they want to be reached." },
+          "challenge": { "type": "string" },
+          "nonce": { "type": "string", "pattern": "^[A-Za-z0-9]{1,32}$" }
+        }
+      },
+      "Decision": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["moderator"],
+        "properties": {
+          "reason": { "$ref": "#/components/schemas/AbuseCategory", "description": "Required by a takedown; refused otherwise." },
+          "moderator": { "type": "string", "minLength": 1, "maxLength": 64, "description": "Who decided, for the record. Must not start with blocklist:, which marks automatic takedowns." },
+          "note": { "type": "string", "maxLength": 2000 }
+        }
+      },
+      "TakedownRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["url", "reason", "moderator"],
+        "properties": {
+          "url": { "type": "string", "maxLength": 2048 },
+          "reason": { "$ref": "#/components/schemas/AbuseCategory" },
+          "moderator": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "note": { "type": "string", "maxLength": 2000 }
+        }
+      },
+      "Case": {
+        "type": "object",
+        "required": ["id", "status", "link", "reporters", "reports", "opened_at", "reported_at", "decided_at", "decided_by", "reason", "note"],
+        "properties": {
+          "id": { "type": "integer" },
+          "status": { "enum": ["open", "taken_down", "dismissed", "restored"] },
+          "link": {
+            "type": "object",
+            "required": ["id", "workspace_id", "code", "domain", "short_url", "urls", "enabled", "created_at", "takedown"],
+            "properties": {
+              "id": { "type": "integer" },
+              "workspace_id": { "type": "integer" },
+              "code": { "type": "string" },
+              "domain": { "type": ["string", "null"] },
+              "short_url": { "type": "string" },
+              "urls": { "type": "array", "items": { "type": "string" }, "description": "Every web URL the link can send a visitor to: destinations, rules' URLs and the fallback." },
+              "enabled": { "type": "boolean" },
+              "created_at": { "type": "string", "format": "date-time" },
+              "takedown": { "oneOf": [{ "$ref": "#/components/schemas/Takedown" }, { "type": "null" }] }
+            }
+          },
+          "reporters": { "type": "integer", "description": "Distinct reporting addresses." },
+          "reports": { "type": "object", "required": ["phishing", "malware", "spam", "other"], "additionalProperties": { "type": "integer" }, "description": "Reports by category." },
+          "opened_at": { "type": "string", "format": "date-time" },
+          "reported_at": { "type": "string", "format": "date-time" },
+          "decided_at": { "type": ["string", "null"], "format": "date-time" },
+          "decided_by": { "type": ["string", "null"], "description": "The moderator, or blocklist:FEED for an automatic takedown." },
+          "reason": { "oneOf": [{ "$ref": "#/components/schemas/AbuseCategory" }, { "type": "null" }] },
+          "note": { "type": ["string", "null"] },
+          "recent_reports": {
+            "type": "array",
+            "description": "On GET /v1/moderation/cases/{id} only.",
+            "items": {
+              "type": "object",
+              "required": ["id", "category", "url", "comment", "contact", "created_at"],
+              "properties": {
+                "id": { "type": "integer" },
+                "category": { "$ref": "#/components/schemas/AbuseCategory" },
+                "url": { "type": "string" },
+                "comment": { "type": ["string", "null"] },
+                "contact": { "type": ["string", "null"] },
+                "created_at": { "type": "string", "format": "date-time" }
+              }
+            }
+          }
+        }
+      },
+      "CaseList": {
+        "type": "object",
+        "required": ["cases", "next_cursor"],
+        "properties": {
+          "cases": { "type": "array", "items": { "$ref": "#/components/schemas/Case" } },
+          "next_cursor": { "type": ["string", "null"] }
+        }
+      },
       "Session": {
         "type": "object",
         "required": ["user", "csrf_token", "expires_at", "workspaces"],
@@ -1422,7 +1668,7 @@
       },
       "Link": {
         "type": "object",
-        "required": ["code", "domain", "short_url", "destinations", "redirect_type", "expires_at", "max_clicks", "geo", "fallback_url", "enabled", "health_check", "health_checked_at", "rules", "app", "protection", "conversion_window_days", "tags", "folder", "version", "created_at", "updated_at"],
+        "required": ["code", "domain", "short_url", "destinations", "redirect_type", "expires_at", "max_clicks", "geo", "fallback_url", "enabled", "health_check", "health_checked_at", "rules", "app", "protection", "conversion_window_days", "tags", "folder", "takedown", "version", "created_at", "updated_at"],
         "properties": {
           "code": { "type": "string" },
           "domain": { "type": ["string", "null"], "description": "The custom domain the link is on; null for the default domain." },
@@ -1453,6 +1699,7 @@
           "conversion_window_days": { "type": ["integer", "null"], "description": "Days a conversion is attributed to a click; null when the link does not track conversions." },
           "tags": { "type": "array", "items": { "type": "string" }, "description": "Tags, lower case and sorted; [] for none." },
           "folder": { "type": ["string", "null"], "description": "The folder the link is in; null for none." },
+          "takedown": { "oneOf": [{ "$ref": "#/components/schemas/Takedown" }, { "type": "null" }], "description": "Why and when the operator took the link down after an abuse report; null while it is live. Visitors get a warning page instead of the redirect, and only the operator can lift it." },
           "version": { "type": "integer", "minimum": 1, "description": "The link's current version; see GET /v1/links/{code}/versions." },
           "created_at": { "type": "string", "format": "date-time" },
           "updated_at": { "type": "string", "format": "date-time" }

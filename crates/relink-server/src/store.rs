@@ -23,7 +23,7 @@ use sqlx::{PgPool, Postgres, Row, Transaction};
 use crate::audit::{self, Action, Actor, Change};
 use crate::auth::{Role, Scopes};
 use crate::limiter::{LeaseStore, StoreUnavailable};
-use crate::model::{Destination, GeoMode, GeoRule, Link};
+use crate::model::{AbuseCategory, Destination, GeoMode, GeoRule, Link, Takedown};
 use crate::util::BoxFuture;
 use relink_core::deeplink::AppLink;
 use relink_core::gate::{DEFAULT_MAX_ATTEMPTS, Protection};
@@ -37,7 +37,8 @@ macro_rules! columns {
         "id, code, owner, workspace_id, domain_id, destinations, destinations_version, redirect_status, \
          expires_at, max_clicks, geo_mode, geo_countries, fallback_url, enabled, health_check, \
          health_failures, health_checked_at, created_at, updated_at, rules, app, version, \
-         password_hash, password_attempts, consent, conversion_window_days, tags, folder"
+         password_hash, password_attempts, consent, conversion_window_days, tags, folder, \
+         takedown_reason, takedown_at"
     };
 }
 pub(crate) use columns;
@@ -199,6 +200,8 @@ pub struct StoredLink {
     pub tags: Vec<String>,
     /// The folder the link is filed in ([`normalize_folder`]), if any.
     pub folder: Option<String>,
+    /// When the link was taken down (`link.takedown` says why), if it is.
+    pub takedown_at: Option<DateTime<Utc>>,
 }
 
 impl std::ops::Deref for StoredLink {
@@ -1234,6 +1237,14 @@ impl Db {
             conversion_window_days: row
                 .try_get::<Option<i16>, _>("conversion_window_days")?
                 .and_then(|d| u16::try_from(d).ok()),
+            takedown: row
+                .try_get::<Option<String>, _>("takedown_reason")?
+                .map(|r| {
+                    AbuseCategory::parse(&r)
+                        .map(|reason| Takedown { reason })
+                        .ok_or_else(|| sqlx::Error::Decode("unknown takedown reason".into()))
+                })
+                .transpose()?,
         };
         Ok(StoredLink {
             link,
@@ -1256,6 +1267,7 @@ impl Db {
             version: row.try_get("version")?,
             tags: row.try_get("tags")?,
             folder: row.try_get("folder")?,
+            takedown_at: row.try_get("takedown_at")?,
         })
     }
 

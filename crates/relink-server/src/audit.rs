@@ -165,6 +165,10 @@ pub enum Action {
     TemplateCreate,
     TemplateUpdate,
     TemplateDelete,
+    /// An operator took a link down after an abuse report (src/abuse.rs).
+    LinkTakedown,
+    /// An operator lifted a link's takedown.
+    LinkRestore,
 }
 
 impl Action {
@@ -200,6 +204,8 @@ impl Action {
             Action::TemplateCreate => "template.create",
             Action::TemplateUpdate => "template.update",
             Action::TemplateDelete => "template.delete",
+            Action::LinkTakedown => "link.takedown",
+            Action::LinkRestore => "link.restore",
         }
     }
 }

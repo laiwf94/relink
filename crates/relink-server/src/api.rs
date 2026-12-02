@@ -644,6 +644,10 @@ pub struct LinkView {
     pub tags: Vec<String>,
     /// The folder the link is in; `null` for none.
     pub folder: Option<String>,
+    /// Why and when an operator took the link down after an abuse report;
+    /// `null` while it is live. Visitors get a warning page instead of the
+    /// redirect, and only the operator can lift it.
+    pub takedown: Option<crate::abuse::TakedownView>,
     /// The link's current version (`GET /v1/links/{code}/versions`).
     pub version: i32,
     pub created_at: DateTime<Utc>,
@@ -692,6 +696,7 @@ impl LinkView {
             conversion_window_days: link.conversion_window_days,
             tags: link.tags.clone(),
             folder: link.folder.clone(),
+            takedown: crate::abuse::TakedownView::of(link),
             version: link.version,
             created_at: link.created_at,
             updated_at: link.updated_at,
@@ -1740,6 +1745,14 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("get", "/v1/invites/{token}"),
     ("post", "/v1/invites/{token}/accept"),
     ("post", "/v1/edge/clicks"),
+    ("get", "/v1/abuse/challenge"),
+    ("post", "/v1/abuse/reports"),
+    ("get", "/v1/moderation/cases"),
+    ("get", "/v1/moderation/cases/{id}"),
+    ("post", "/v1/moderation/cases/{id}/takedown"),
+    ("post", "/v1/moderation/cases/{id}/dismiss"),
+    ("post", "/v1/moderation/cases/{id}/restore"),
+    ("post", "/v1/moderation/takedowns"),
 ];
 
 #[cfg(test)]

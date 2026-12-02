@@ -24,6 +24,7 @@
 //! commands. The rules shared with the edge come from `relink_core` and are
 //! re-exported below.
 
+pub mod abuse;
 pub mod acme;
 pub mod analytics;
 pub mod api;

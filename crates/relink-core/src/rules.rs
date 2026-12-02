@@ -18,7 +18,7 @@
 
 use crate::abtest::{Signer, choose, cookie_name, find_cookie};
 use crate::conversion::Target;
-use crate::model::Link;
+use crate::model::{AbuseCategory, Link};
 use crate::rules_v2::Request;
 
 /// How long an A/B assignment cookie lives (30 days).
@@ -69,6 +69,9 @@ pub struct Settings<'a> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Decision<'a> {
+    /// Taken down by an operator after an abuse report: the warning page
+    /// ([`crate::gate::takedown_page`]), before anything else is decided.
+    TakenDown(AbuseCategory),
     /// Unknown or disabled. Disabled links answer like missing ones.
     NotFound,
     Expired,
@@ -102,6 +105,9 @@ pub struct Redirect<'a> {
 }
 
 pub fn evaluate<'a>(link: &'a Link, visit: &Visit<'_>, settings: &Settings<'_>) -> Decision<'a> {
+    if let Some(t) = link.takedown {
+        return Decision::TakenDown(t.reason);
+    }
     if !link.enabled || link.destinations.is_empty() {
         return Decision::NotFound;
     }
@@ -266,6 +272,7 @@ mod tests {
             app: Default::default(),
             protection: Default::default(),
             conversion_window_days: None,
+            takedown: None,
         }
     }
 
@@ -288,6 +295,28 @@ mod tests {
             Decision::Redirect(r) => r,
             other => panic!("expected a redirect, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_takedown_comes_before_every_other_decision() {
+        use crate::model::{AbuseCategory, Takedown};
+        let mut l = link(&["https://a.example.com/"]);
+        l.takedown = Some(Takedown {
+            reason: AbuseCategory::Spam,
+        });
+        let taken = Decision::TakenDown(AbuseCategory::Spam);
+        assert_eq!(evaluate(&l, &visit(&[]), &SETTINGS), taken);
+        // Disabled, expired, geo-blocked or limited: still the warning.
+        l.enabled = false;
+        l.expires_at = Some(Utc.timestamp_millis_opt(1).unwrap());
+        l.geo = Some(GeoRule {
+            mode: GeoMode::Allow,
+            countries: vec![*b"US"],
+        });
+        l.max_clicks = Some(1);
+        assert_eq!(evaluate(&l, &visit(&[]), &SETTINGS), taken);
+        // And its tombstone decides the same with nothing else in it.
+        assert_eq!(evaluate(&l.tombstone(), &visit(&[]), &SETTINGS), taken);
     }
 
     #[test]

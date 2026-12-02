@@ -213,6 +213,17 @@ Latin with Cyrillic, Greek or Armenian in one label, at any hop of its
 redirect chain, is scored, counted in
 `relink_lookalike_flagged_total` and logged (see
 [docs/DESIGN.md](docs/DESIGN.md#lookalike-domains)).
+Anyone can report a short link with `POST /v1/abuse/reports`, after
+solving a proof-of-work challenge from `GET /v1/abuse/challenge`
+(`RELINK_ABUSE_POW_BITS`, 18 bits by default) and within
+`RELINK_ABUSE_REPORTS_PER_HOUR` per address. Reports gather in one
+moderation case per link; moderators holding `RELINK_MODERATION_TOKEN`
+take the link down, dismiss the case or restore a link. A taken-down link
+answers every visit with a warning page (410) that does not name its
+destination, the edge is sent a tombstone in its place, and the
+workspace sees the takedown but cannot lift it. A reported link whose
+URL a blocklist feed now lists is taken down at once (see
+[docs/DESIGN.md](docs/DESIGN.md#reports-and-takedowns)).
 
 ## Endpoints
 
@@ -371,6 +382,12 @@ $ curl -s localhost:8080/v1/domains/go.example.com -H "Authorization: Bearer $KE
 | `GET /v1/invites/{token}` | The invitation link: what accepting would give, for a signed-in person. |
 | `POST /v1/invites/{token}/accept` | Join the workspace, if you are the person invited. |
 | `POST /v1/edge/clicks` | Click batches from the Worker, authenticated with `RELINK_EDGE_TOKEN`. Absent unless that is set. |
+| `GET /v1/abuse/challenge` | Public: a proof-of-work challenge for one report, valid ten minutes. |
+| `POST /v1/abuse/reports` | Public: report a short `url` as `phishing`, `malware`, `spam` or `other`, with an optional `comment` and `contact`, and the `challenge` and a `nonce` such that SHA-256 of `challenge:nonce` starts with the challenge's `bits` zero bits. |
+| `GET /v1/moderation/cases?status=` | The moderation queue (`open` by default, or `taken_down`, `dismissed`, `restored`), oldest first, with each link's URLs and the reports by category. Needs `RELINK_MODERATION_TOKEN`; absent unless that is set. |
+| `GET /v1/moderation/cases/{id}` | One case and its newest 100 reports. |
+| `POST /v1/moderation/cases/{id}/takedown`, `/dismiss`, `/restore` | Decide a case, as `moderator` with an optional `note`; a takedown names its `reason`. |
+| `POST /v1/moderation/takedowns` | Take down the link at `url` without a report. |
 | `GET /healthz`, `/readyz`, `/openapi.json` | Liveness, readiness (stays ready with the database down, and says so), the API document. |
 | `GET /metrics` (admin listener) | Prometheus metrics. |
 
@@ -378,6 +395,7 @@ Errors are `{"error":{"code":"invalid_argument","message":"...","request_id":"..
 The codes are `invalid_argument` 400, `unauthenticated` 401, `permission_denied`
 403, `quota_exceeded` 403, `not_found` 404,
 `method_not_allowed` 405, `already_exists` 409, `failed_precondition` 409,
+`challenge_failed` 403 (an abuse report's proof of work was refused),
 `payload_too_large` 413, `destination_blocked` 422 (a URL a blocklist feed
 lists, or a redirect chain leading to one),
 `unsupported_media_type` 415, `resource_exhausted` 429, `internal` 500 and

@@ -1242,7 +1242,8 @@ the link has no click limit: redirects, 404 for disabled links, 410 for
 expired ones, 451 or the fallback for geo-blocked visitors. It forwards to the
 origin, without following redirects, when the record is missing (KV may not
 have caught up with a new link), when KV fails, and for every link with a
-click limit. Protected links are never in KV, and a POST (a protected
+click limit. Protected links are never in KV (only the tombstone of one
+that was taken down, "Reports and takedowns"), and a POST (a protected
 link's form) is forwarded unread ("Protected links" above). The country and
 region come from Cloudflare's `cf` object,
 which clients cannot set; the visitor's address from `CF-Connecting-IP`. They
@@ -1271,8 +1272,8 @@ KV holds three kinds of record (`relink_core::wire`):
 
 | Key | Value | Written while |
 |---|---|---|
-| `link:<code>` | the link | the link exists on the default domain |
-| `link:<host>/<code>` | the link | the link exists on the verified domain `<host>` |
+| `link:<code>` | the link, or its tombstone while it is taken down ("Reports and takedowns") | the link exists on the default domain |
+| `link:<host>/<code>` | the link, or its tombstone | the link exists on the verified domain `<host>` |
 | `host:<host>` | `{"id": <domain id>, "settings": {...}, "files": [<apple-app-site-association>, <assetlinks.json>]}` (settings left out while they are the defaults, `apps` always; `files` left out without apps) | `<host>` is a verified domain |
 
 Hostnames and codes never contain `/`, so no two records share a key, and
@@ -2520,7 +2521,8 @@ and the app targets' web URLs. A listed one is refused with 422
 `destination_blocked`, naming the field, the feed and the expression. A
 prefix match that cannot be confirmed because Postgres is down is refused
 with 503 like any other write. Links written before a feed listed their
-destination are not rechecked yet.
+destination are not rechecked on a schedule yet; one that is reported is
+taken down at once ("Reports and takedowns").
 
 ## Lookalike domains
 
@@ -2573,8 +2575,8 @@ Hangul is not mixed. Fifty is the flag: everything above is suspicious.
 URL is scored too. A flagged host is counted in
 `relink_lookalike_flagged_total` and logged with the field, label, brand,
 signal and score, and the link is still written: a lookalike is evidence
-for a moderator, not proof, and the moderation queue that holds it is the
-next part of this work. Scoring costs about 47 µs for a host of two
+for a moderator, not proof. The moderation queue now exists ("Reports and
+takedowns"); opening a case in it for a flagged host is the next step. Scoring costs about 47 µs for a host of two
 ordinary labels against 256 brand domains and about 9 µs for a homograph,
 once per URL when a link is written and never per click (`cargo bench --
 lookalike`).
@@ -2620,6 +2622,86 @@ follow only links on this deployment, which asks nobody, or `off`. A
 write's latency grows by the round trips of its longest chain, bounded by
 the timeout; links whose destinations do not redirect pay one request
 each.
+
+## Reports and takedowns
+
+Feeds and scores catch what is already known or looks wrong when a link is
+written. What slips past them is found by people, so anyone may report a
+short link, and the operator's moderators decide (`src/abuse.rs`,
+migration 0028).
+
+**Reporting.** `GET /v1/abuse/challenge` hands out a proof-of-work
+challenge: a version byte, an expiry ten minutes away, the number of bits
+of work (`RELINK_ABUSE_POW_BITS`, 18 by default) and 16 random bytes,
+with an HMAC-SHA256 tag under the cookie key (domain-separated from A/B
+cookies and click ids), 56 characters of base64url in all. Issuing one
+costs an HMAC and stores nothing. `POST /v1/abuse/reports` carries the
+short URL, a category (`phishing`, `malware`, `spam`, `other`), an optional
+comment and contact, the challenge and a nonce of up to 32 letters and
+digits such that SHA-256 of `challenge:nonce` starts with that many zero
+bits. That is about 2^18 hashes, a second or two of a browser's WebCrypto
+and nothing to a person, while a flood of reports costs the flooder the
+same work for every one. The tag is checked before the work, so a forged
+or altered challenge (less work, a later expiry) costs one HMAC to refuse,
+and the challenge's random bytes are stored with the report under a
+unique index, so each is spent once, in the same transaction. Only then
+is the reporter's address (the trusted proxy's, as everywhere) charged
+one report against `RELINK_ABUSE_REPORTS_PER_HOUR` (30, in bursts of up to
+10): an address cannot be locked out by someone else's unsolved
+challenges. The URL is routed exactly as a visit would route it, on the
+default domain or a verified one, with or without its scheme; one that is
+not a link here is 404. The address itself is never stored, only a keyed
+hash that tells reporters apart.
+
+**Cases.** Reports on one link gather in its one open case (a partial
+unique index on `link_id` where the status is `open`, so concurrent
+reports cannot open two), which counts distinct reporters and reports by
+category. A report on a link that is already down joins the case that
+took it down. When a reported link has a URL a blocklist feed now lists,
+which happens when the link was written before the feed listed it, the
+report takes it down at once, recorded as decided by `blocklist:<feed>`
+with the expression in the note; any other report waits for a moderator.
+
+**Moderation.** The moderation API exists only with
+`RELINK_MODERATION_TOKEN` (32 characters or more, compared in constant
+time), held by the operator's moderators rather than any workspace: it
+lists cases by status, oldest first, with each link's code, workspace and
+every URL it can send a visitor to; shows a case's newest 100 reports;
+and decides. A case that is `open` can be taken down (with a reason) or
+dismissed; one that is `taken_down` can be restored. `POST
+/v1/moderation/takedowns` takes down a link nobody reported, through its
+open case or a new one. A decision names its moderator, which may not
+start with `blocklist:`, and may carry a note.
+
+**Takedowns.** A takedown is two columns on the link,
+`takedown_reason` and `takedown_at`, written in one transaction with the
+case's decision, the link's change notification, its KV outbox entry and
+a `link.takedown` entry in the workspace's audit log (`link.restore` when
+lifted). Every instance drops the link from its cache on the notification
+and answers visits, previews and protected links' forms alike with the
+warning page: 410, so crawlers and caches drop the short link, with the
+reason in words and nothing about the destination, under the same
+headers as the other HTML pages (`no-store`, a CSP without scripts,
+`no-referrer`). `relink_core::rules::evaluate` decides it before anything
+else, so neither a disabled, expired, geo-blocked or limited link nor a
+change by its owner can reach a redirect. The owner sees the takedown on
+the link and can still edit or delete it, but cannot lift it: a trigger
+refuses any change to the two columns from a tenant transaction, so not
+even a bug in the API can.
+
+**At the edge.** The KV sync publishes a taken-down link as its
+tombstone (`Link::tombstone`): the ID, code and takedown, no destinations,
+rules, fallback or app targets, and `enabled: false`, protected or not.
+The Worker answers it with the same warning page, from the same function,
+without asking the origin; a Worker deployed before takedowns existed
+reads a disabled link with nowhere to go and answers 404. Neither can
+redirect, and the destination never reaches KV. The tombstone reaches a
+location within the outbox delay plus KV's propagation (about a minute,
+see "Consistency between KV and Postgres"); the origin answers with the
+warning page from the moment the transaction commits. Restoring the link
+publishes the link again. `crates/relink-edge/tests/domains.rs` generates
+taken-down links among the others and checks that origin and edge answer
+them alike.
 
 ## Health checks and SSRF
 
@@ -2717,6 +2799,8 @@ and counts the clicks it could not write.
 | Instance dies mid-order | Its claim lapses after 15 minutes and another instance orders again; its challenges expire after an hour. |
 | Health target hangs | 5 s timeout, counted as a failure. |
 | Blocklist feed down, wrong or empty | The fetch rolls back and the feed keeps the entries it had; retried after 30 s, doubling to the refresh interval, with the reason in `reputation_feeds.last_error`. |
+| Reports while Postgres is down | 503; the challenge is not spent, so the reporter can send it again within its ten minutes. |
+| Takedown while the KV API is failing | The origin serves the warning page at once; the tombstone waits in the outbox and the edge keeps serving the old record until a retry succeeds. |
 | Blocklist notification lost | The prefix set is reloaded at the next poll (`RELINK_REPUTATION_POLL_MS`, 10 s). |
 
 ## Limits
@@ -2737,6 +2821,8 @@ and counts the clicks it could not write.
 | QR codes | byte mode, versions 1 to 40: 2,953 bytes at L, 2,331 at M, 1,663 at Q, 1,273 at H; quiet zone 0 to 16 modules (4 by default); 1 to 32 pixels per module (8 by default); `GET /v1/links/{code}/qr` cached privately for 5 minutes |
 | Blocklist feeds | 32; bodies up to 64 MiB (`RELINK_REPUTATION_MAX_FEED_MB`, 1 to 4,096); 2,000,000 distinct entries each (`RELINK_REPUTATION_MAX_ENTRIES`, 1 to 10⁸); lines up to 4 KiB; fetched hourly (`RELINK_REPUTATION_REFRESH_S`) within 2 minutes (`RELINK_REPUTATION_TIMEOUT_MS`); 5 redirects; 30 expressions per URL checked; 4 bytes of memory per entry |
 | Redirect chains screened | 5 hops from each URL, 32 URLs per screening, remote servers asked for 3 s (`RELINK_CHAIN_TIMEOUT_MS`, 100 to 60,000); `Location` up to 4 KiB |
+| Abuse reports | proof of work of 18 bits (`RELINK_ABUSE_POW_BITS`, 0 to 28); challenges valid 10 minutes and spent once; 30 reports per address and hour in bursts of 10 (`RELINK_ABUSE_REPORTS_PER_HOUR`); URL 2,048 characters, comment 2,000, contact 254; 100,000 addresses tracked |
+| Moderation | moderator names 64 characters, notes 2,000; 1 to 100 cases a page; the newest 100 reports shown with a case |
 | Brand domains for lookalike scoring | 256 (`RELINK_LOOKALIKE_BRANDS`); names of 3 letters or more; hosts of 253 bytes or fewer are scored |
 | Domain apps | 8 iOS and 8 Android apps per domain, 8 fingerprints per Android app; bundle ID 155 characters |
 | Alias | 3 to 64 of `[A-Za-z0-9_-]`, alphanumeric at both ends |
@@ -2784,7 +2870,10 @@ limit, certificates issued and failed orders, HTTP-01 answers served, TLS
 handshakes completed and failed, certificates loaded and those that could
 not be, blocklist feed fetches that changed, kept or failed a feed, URLs
 checked and refused and the prefixes held, redirect chain hops followed,
-unresolved and cut, and pool usage.
+unresolved and cut, abuse challenges issued, reports filed and refused,
+links taken down (automatically among them) and takedowns lifted,
+redirects answered with the warning page (`outcome="taken_down"`), and
+pool usage.
 
 ## Dependencies
 

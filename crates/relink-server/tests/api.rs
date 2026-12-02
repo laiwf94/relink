@@ -415,6 +415,39 @@ async fn key_guessing_is_limited_per_client_address() {
 }
 
 const EDGE_TOKEN: &str = "edge-token-for-tests-0123456789abcdef";
+const MODERATION_TOKEN: &str = "moderation-token-for-tests-0123456789";
+
+/// A report on `short_url`, with a fresh challenge solved (the harness
+/// asks for no work).
+async fn report_body(h: &Harness, short_url: &str) -> String {
+    let (status, c) = h.api(Method::GET, "/v1/abuse/challenge", "", None).await;
+    assert_eq!(status, 200, "{c}");
+    let token = c["challenge"].as_str().unwrap();
+    let nonce = relink_server::abuse::solve(token, c["bits"].as_u64().unwrap() as u8);
+    json!({"url": short_url, "category": "spam", "challenge": token, "nonce": nonce}).to_string()
+}
+
+/// Reports `short_url` and returns its case's ID.
+async fn report_link(h: &Harness, short_url: &str) -> i64 {
+    let resp = h
+        .http
+        .post(format!("{}/v1/abuse/reports", h.base))
+        .header("content-type", "application/json")
+        .body(report_body(h, short_url).await)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 202);
+    let code = short_url.rsplit('/').next().unwrap();
+    sqlx::query_scalar(
+        "SELECT c.id FROM moderation_cases c JOIN links l ON l.id = c.link_id \
+          WHERE l.code = $1 AND c.status = 'open'",
+    )
+    .bind(code)
+    .fetch_one(h.store.pool())
+    .await
+    .unwrap()
+}
 
 #[tokio::test]
 async fn edge_clicks_endpoint() {
@@ -622,7 +655,11 @@ async fn per_key_rate_limit() {
 
 #[tokio::test]
 async fn openapi_matches_the_router_and_responses() {
-    let mut h = harness!(("RELINK_EDGE_TOKEN", EDGE_TOKEN));
+    let mut h = harness!(
+        ("RELINK_EDGE_TOKEN", EDGE_TOKEN),
+        ("RELINK_MODERATION_TOKEN", MODERATION_TOKEN),
+        ("RELINK_ABUSE_POW_BITS", "0")
+    );
     let doc: Value = h
         .http
         .get(format!("{}/openapi.json", h.base))
@@ -750,6 +787,31 @@ async fn openapi_matches_the_router_and_responses() {
     .fetch_one(h.store.pool())
     .await
     .unwrap();
+    // A case in the state each moderation route needs: open for takedown
+    // and dismissal, taken down for restoring; and a link without a case
+    // for a takedown by URL.
+    let mut cases = Vec::new();
+    for _ in 0..3 {
+        let link = h
+            .create(json!({"url": "https://example.com/reported"}))
+            .await;
+        cases.push(report_link(&h, link["short_url"].as_str().unwrap()).await);
+    }
+    let (status, case) = h
+        .api(
+            Method::POST,
+            &format!("/v1/moderation/cases/{}/takedown", cases[2]),
+            MODERATION_TOKEN,
+            Some(json!({"reason": "spam", "moderator": "docs"})),
+        )
+        .await;
+    assert_eq!(status, 200, "{case}");
+    let unreported = h.create(json!({"url": "https://example.com/found"})).await;
+    let takedown_body =
+        json!({"url": unreported["short_url"], "reason": "spam", "moderator": "docs"}).to_string();
+    let reported = h
+        .create(json!({"url": "https://example.com/reported"}))
+        .await;
     // Deletion last, and the link's own last of all, so the other routes
     // still find the link.
     let mut ordered: Vec<&(String, String)> = routes.iter().collect();
@@ -766,10 +828,35 @@ async fn openapi_matches_the_router_and_responses() {
                 .replace("{name}", "docs")
                 .replace("/jobs/{id}/cancel", &format!("/jobs/{cancel_id}/cancel"))
                 .replace("/jobs/{id}", &format!("/jobs/{export_id}"))
+                .replace(
+                    "/cases/{id}/takedown",
+                    &format!("/cases/{}/takedown", cases[0])
+                )
+                .replace(
+                    "/cases/{id}/dismiss",
+                    &format!("/cases/{}/dismiss", cases[1])
+                )
+                .replace(
+                    "/cases/{id}/restore",
+                    &format!("/cases/{}/restore", cases[2])
+                )
+                .replace("/cases/{id}", &format!("/cases/{}", cases[0]))
         );
         let m = Method::from_bytes(method.to_uppercase().as_bytes()).unwrap();
         let edge = path.starts_with("/v1/edge/");
-        let key = if edge { EDGE_TOKEN } else { h.alice.as_str() };
+        let key = if edge {
+            EDGE_TOKEN
+        } else if path.starts_with("/v1/moderation/") {
+            MODERATION_TOKEN
+        } else {
+            h.alice.as_str()
+        };
+        // Each report spends a challenge of its own.
+        let report_body = if path == "/v1/abuse/reports" {
+            report_body(&h, reported["short_url"].as_str().unwrap()).await
+        } else {
+            String::new()
+        };
         let mut req = h.http.request(m, url).bearer_auth(key);
         if (method == "post" || method == "patch")
             && !path.ends_with("/verify")
@@ -800,6 +887,14 @@ async fn openapi_matches_the_router_and_responses() {
                 r#"{"format":"ndjson"}"#
             } else if path == "/v1/jobs/patch" {
                 r#"{"filter":{"all":true},"patch":{"enabled":true}}"#
+            } else if path == "/v1/abuse/reports" {
+                report_body.as_str()
+            } else if path.ends_with("/takedown") {
+                r#"{"reason":"phishing","moderator":"docs"}"#
+            } else if path.starts_with("/v1/moderation/cases/") {
+                r#"{"moderator":"docs","note":"docs"}"#
+            } else if path == "/v1/moderation/takedowns" {
+                takedown_body.as_str()
             } else {
                 r#"{"enabled":true,"url":"https://example.com/"}"#
             };
@@ -907,6 +1002,38 @@ async fn openapi_matches_the_router_and_responses() {
         .await;
     let keys: BTreeSet<String> = log.as_object().unwrap().keys().cloned().collect();
     assert_eq!(keys, schema_keys("DeliveryList"));
+    let (_, list) = h
+        .api(
+            Method::GET,
+            "/v1/moderation/cases?status=taken_down",
+            MODERATION_TOKEN,
+            None,
+        )
+        .await;
+    let keys: BTreeSet<String> = list.as_object().unwrap().keys().cloned().collect();
+    assert_eq!(keys, schema_keys("CaseList"));
+    let keys: BTreeSet<String> = list["cases"][0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(keys, schema_keys("Case"));
+    let (_, case) = h
+        .api(
+            Method::GET,
+            &format!("/v1/moderation/cases/{}", cases[0]),
+            MODERATION_TOKEN,
+            None,
+        )
+        .await;
+    let keys: BTreeSet<String> = case.as_object().unwrap().keys().cloned().collect();
+    let mut want = schema_keys("Case");
+    want.insert("recent_reports".into());
+    assert_eq!(keys, want);
+    let (_, challenge) = h.api(Method::GET, "/v1/abuse/challenge", "", None).await;
+    let keys: BTreeSet<String> = challenge.as_object().unwrap().keys().cloned().collect();
+    assert_eq!(keys, schema_keys("AbuseChallenge"));
     h.create(json!({"url": "https://example.com/", "tags": ["docs"], "folder": "Docs"}))
         .await;
     for (path, list, item) in [

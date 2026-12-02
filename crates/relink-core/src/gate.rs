@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 
 use crate::abtest::{HmacSha256, Signer, TAG_LEN};
 use crate::hex;
-use crate::model::Link;
+use crate::model::{AbuseCategory, Link};
 use crate::rules::{Decision, Settings, Visit, evaluate};
 use crate::site::escape;
 use hmac::Mac;
@@ -405,6 +405,39 @@ pub fn gate_page(protection: &Protection, notice: Option<Notice>) -> String {
     shell(title, &body)
 }
 
+/// HTTP status of the warning page for a link that was taken down: 410,
+/// so crawlers and caches drop the short link, as for one that expired.
+pub const TAKEDOWN_STATUS: u16 = 410;
+
+/// The warning page every visit to a link that was taken down gets
+/// ([`crate::rules::Decision::TakenDown`]), at the origin and at the edge
+/// alike. It never names the destination: that is what was taken down.
+pub fn takedown_page(reason: AbuseCategory) -> String {
+    let why = match reason {
+        AbuseCategory::Phishing => {
+            "It was reported as a phishing page: a site made to look like one you trust, so \
+             that you type in a password or payment details."
+        }
+        AbuseCategory::Malware => {
+            "It was reported as leading to malicious software, or to a page that tries to \
+             install it."
+        }
+        AbuseCategory::Spam => "It was reported as being sent in spam.",
+        AbuseCategory::Other => "It was reported for breaking this service's rules.",
+    };
+    let mut body = String::with_capacity(768);
+    body.push_str(
+        "<h1>Warning: this link has been disabled</h1><p class=\"notice\" role=\"alert\">",
+    );
+    body.push_str(why);
+    body.push_str(
+        " This service reviewed the report and took the link down.</p><p>Its destination is \
+         not shown. If a message asked you to open this link, do not enter any personal \
+         details where it was going, and treat the message with suspicion.</p>",
+    );
+    shell("Link disabled", &body)
+}
+
 /// What a preview shows about where a link goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Preview<'a> {
@@ -496,6 +529,29 @@ pub fn form_field(body: &[u8], name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn takedown_pages_warn_for_each_reason_without_a_destination() {
+        let pages: Vec<String> = AbuseCategory::ALL.into_iter().map(takedown_page).collect();
+        for (page, reason) in pages.iter().zip(AbuseCategory::ALL) {
+            assert!(page.starts_with("<!doctype html>"), "{reason:?}");
+            assert!(page.contains("<title>Link disabled</title>"));
+            assert!(page.contains("this link has been disabled"));
+            assert!(page.contains("role=\"alert\""));
+            assert!(page.contains("noindex"));
+            // No script, form or link: the CSP forbids them anyway.
+            assert!(!page.contains("<script") && !page.contains("<form") && !page.contains("href"));
+        }
+        for (i, a) in pages.iter().enumerate() {
+            for b in &pages[i + 1..] {
+                assert_ne!(a, b, "each reason says why");
+            }
+        }
+        assert!(pages[0].contains("phishing"));
+        assert!(pages[1].contains("malicious software"));
+        assert!(pages[2].contains("spam"));
+        assert_eq!(TAKEDOWN_STATUS, 410);
+    }
 
     fn protected(password: Option<&str>, consent: Option<&str>) -> Protection {
         Protection {

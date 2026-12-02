@@ -105,10 +105,12 @@ pub enum Outcome {
     GateRejected,
     /// A password refused unchecked: the link's attempts are used up.
     GateLocked,
+    /// The warning page of a link taken down after an abuse report.
+    TakenDown,
 }
 
 impl Outcome {
-    const ALL: [Outcome; 15] = [
+    const ALL: [Outcome; 16] = [
         Outcome::Redirect,
         Outcome::Fallback,
         Outcome::NotFound,
@@ -124,6 +126,7 @@ impl Outcome {
         Outcome::GateAccepted,
         Outcome::GateRejected,
         Outcome::GateLocked,
+        Outcome::TakenDown,
     ];
     fn label(self) -> &'static str {
         match self {
@@ -142,6 +145,7 @@ impl Outcome {
             Outcome::GateAccepted => "gate_accepted",
             Outcome::GateRejected => "gate_rejected",
             Outcome::GateLocked => "gate_locked",
+            Outcome::TakenDown => "taken_down",
         }
     }
 }
@@ -195,10 +199,11 @@ pub enum DbOp {
     Webhook,
     Job,
     Reputation,
+    Abuse,
 }
 
 impl DbOp {
-    const ALL: [DbOp; 12] = [
+    const ALL: [DbOp; 13] = [
         DbOp::Lookup,
         DbOp::Lease,
         DbOp::Flush,
@@ -211,6 +216,7 @@ impl DbOp {
         DbOp::Webhook,
         DbOp::Job,
         DbOp::Reputation,
+        DbOp::Abuse,
     ];
     fn label(self) -> &'static str {
         match self {
@@ -226,6 +232,7 @@ impl DbOp {
             DbOp::Webhook => "webhook",
             DbOp::Job => "job",
             DbOp::Reputation => "reputation",
+            DbOp::Abuse => "abuse",
         }
     }
 }
@@ -413,6 +420,15 @@ pub struct Metrics {
     pub chain_redirect_hops: Counter,
     pub chain_unresolved: Counter,
     pub chain_cut: Counter,
+    /// Abuse reports (src/abuse.rs): challenges issued, reports filed,
+    /// reports refused (challenge or rate), links taken down (of them,
+    /// automatically) and takedowns lifted.
+    pub abuse_challenges: Counter,
+    pub abuse_reports: Counter,
+    pub abuse_refused: Counter,
+    pub takedowns: Counter,
+    pub takedowns_automatic: Counter,
+    pub takedowns_lifted: Counter,
     /// Gauge: aggregated click rows held by the flusher.
     pub backlog: AtomicU64,
 }
@@ -485,6 +501,12 @@ impl Default for Metrics {
             reputation_checks: Counter::default(),
             reputation_blocked: Counter::default(),
             lookalike_flagged: Counter::default(),
+            abuse_challenges: Counter::default(),
+            abuse_reports: Counter::default(),
+            abuse_refused: Counter::default(),
+            takedowns: Counter::default(),
+            takedowns_automatic: Counter::default(),
+            takedowns_lifted: Counter::default(),
             chain_link_hops: Counter::default(),
             chain_redirect_hops: Counter::default(),
             chain_unresolved: Counter::default(),
@@ -607,7 +629,7 @@ impl Metrics {
             .iter()
             .map(|k| (k.as_str(), self.quota_exceeded_count(*k))),
         );
-        let counters: [(&str, &str, u64); 64] = [
+        let counters: [(&str, &str, u64); 70] = [
             (
                 "relink_kv_writes_total",
                 "Link and domain records written to Workers KV.",
@@ -772,6 +794,36 @@ impl Metrics {
                 "relink_chain_cut_total",
                 "Redirect chain hops not followed because the chain was over 5 hops deep or 32 URLs wide.",
                 self.chain_cut.get(),
+            ),
+            (
+                "relink_abuse_challenges_total",
+                "Proof-of-work challenges issued for abuse reports.",
+                self.abuse_challenges.get(),
+            ),
+            (
+                "relink_abuse_reports_total",
+                "Abuse reports filed in the moderation queue.",
+                self.abuse_reports.get(),
+            ),
+            (
+                "relink_abuse_reports_refused_total",
+                "Abuse reports refused for an unsolved, expired or forged challenge, or the per-address limit.",
+                self.abuse_refused.get(),
+            ),
+            (
+                "relink_takedowns_total",
+                "Links taken down, by a moderator or automatically.",
+                self.takedowns.get(),
+            ),
+            (
+                "relink_takedowns_automatic_total",
+                "Links taken down automatically: reported, and on a blocklist feed.",
+                self.takedowns_automatic.get(),
+            ),
+            (
+                "relink_takedowns_lifted_total",
+                "Takedowns lifted by a moderator.",
+                self.takedowns_lifted.get(),
             ),
             (
                 "relink_conversions_total",

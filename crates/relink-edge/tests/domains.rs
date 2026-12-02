@@ -22,7 +22,7 @@ use chrono::{TimeZone, Utc};
 use proptest::prelude::*;
 use relink_core::abtest::Signer;
 use relink_core::destination::Policy;
-use relink_core::model::{Destination, Link};
+use relink_core::model::{AbuseCategory, Destination, Link, Takedown};
 use relink_core::rules::Settings;
 use relink_core::site::{DomainSettings, NOT_FOUND_TEXT};
 use relink_core::wire::{EdgeDomain, domain_kv_key, host_kv_key, kv_key};
@@ -31,6 +31,7 @@ use relink_edge::logic::{
 };
 use relink_server::config::Config;
 use relink_server::domains::VerifiedDomain;
+use relink_server::kvsync::edge_record;
 use relink_server::limiter::{LeaseStore, StoreUnavailable};
 use relink_server::metrics::Metrics;
 use relink_server::resolver::LinkSource;
@@ -73,6 +74,8 @@ enum State {
     Expired,
     Disabled,
     Limited,
+    /// Taken down after an abuse report: KV holds its tombstone.
+    TakenDown,
 }
 
 #[derive(Clone, Debug)]
@@ -125,6 +128,7 @@ fn state() -> impl Strategy<Value = State> {
         1 => Just(State::Expired),
         1 => Just(State::Disabled),
         1 => Just(State::Limited),
+        1 => Just(State::TakenDown),
     ]
 }
 
@@ -197,6 +201,9 @@ fn link(id: i64, code: String, state: State) -> Link {
         app: Default::default(),
         protection: Default::default(),
         conversion_window_days: None,
+        takedown: matches!(state, State::TakenDown).then_some(Takedown {
+            reason: AbuseCategory::Phishing,
+        }),
     }
 }
 
@@ -362,7 +369,10 @@ impl MemoryKv {
                 None => kv_key(&l.code),
                 Some(d) => domain_kv_key(&world.domains[*d].hostname, &l.code),
             };
-            kv.insert(key, serde_json::to_string(l).unwrap());
+            // What the KV sync publishes: the tombstone of a link that
+            // was taken down.
+            let record = edge_record(l).expect("generated links are not protected");
+            kv.insert(key, serde_json::to_string(&record).unwrap());
         }
         MemoryKv(kv)
     }
@@ -408,6 +418,7 @@ async fn answer(resp: Response) -> EdgeResponse {
         "content-type",
         "content-security-policy",
         "x-content-type-options",
+        "referrer-policy",
     ] {
         if let Some(v) = resp.headers().get(name) {
             headers.push((name.to_owned(), v.to_str().unwrap().to_owned()));
@@ -545,6 +556,8 @@ async fn the_edge_answers_domain_decisions_itself() {
             (Some(0), link(1, "pricing".into(), State::Live)),
             (Some(0), link(2, "old".into(), State::Expired)),
             (None, link(3, "Pricing".into(), State::Live)),
+            (Some(0), link(4, "lure".into(), State::TakenDown)),
+            (None, link(5, "lure".into(), State::TakenDown)),
         ],
     };
     let app = origin(&world);
@@ -555,6 +568,11 @@ async fn the_edge_answers_domain_decisions_itself() {
         ("go.example.com", "PRICING", 302),
         ("go.example.com", "Campaign/Pricing", 302),
         ("go.example.com", "old", 410),
+        // Tombstones: the warning page, at the edge, with no redirect.
+        ("go.example.com", "lure", 410),
+        ("go.example.com", "Campaign/LURE", 410),
+        ("relink.example", "lure", 410),
+        ("relink.example", "lure+", 410),
         ("go.example.com", "campaign/a/b", 404),
         ("go.example.com", "a%62c", 404),
         ("relink.example", "Pricing", 302),
