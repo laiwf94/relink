@@ -601,18 +601,23 @@ async fn a_reported_link_on_a_blocklist_is_taken_down_at_once() {
         })
         .await
     );
+    // The feed and its entry in one transaction, as a fetcher writes
+    // them: an instance polling between the two would load the generation
+    // without the entry and not load it again (#94).
+    let mut tx = h.store.pool().begin().await.unwrap();
     sqlx::query(
         "INSERT INTO reputation_feeds (name, url, refresh_s, generation, entries) \
                  VALUES ('testfeed', 'https://feeds.example.org/t', 3600, 1, 1)",
     )
-    .execute(h.store.pool())
+    .execute(&mut *tx)
     .await
     .unwrap();
     sqlx::query("INSERT INTO reputation_hashes (hash, feed) VALUES ($1, 'testfeed')")
         .bind(&expression_hash("login-update.net/")[..])
-        .execute(h.store.pool())
+        .execute(&mut *tx)
         .await
         .unwrap();
+    tx.commit().await.unwrap();
     let app = h.app().clone();
     assert!(
         eventually(Duration::from_secs(5), || {

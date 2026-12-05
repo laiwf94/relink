@@ -180,6 +180,30 @@ async fn feed_row(h: &Harness, name: &str) -> sqlx::postgres::PgRow {
     panic!("feed {name} was never stored");
 }
 
+/// Stores a feed named `manual` listing `expressions`, as a fetcher
+/// elsewhere would: the feed and its entries in one transaction. Written in
+/// two, an instance polling between them could load the new generation
+/// with no entries, and would not load it again (#94).
+async fn store_manual_feed(h: &Harness, expressions: &[&str]) {
+    let mut tx = h.store.pool().begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO reputation_feeds (name, url, refresh_s, generation, entries)
+         VALUES ('manual', 'https://feeds.invalid/x', 3600, 1, $1)",
+    )
+    .bind(expressions.len() as i64)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    for e in expressions {
+        sqlx::query("INSERT INTO reputation_hashes (hash, feed) VALUES ($1, 'manual')")
+            .bind(expression_hash(e).to_vec())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+}
+
 /// Waits until the instance's prefix set has `n` prefixes.
 async fn wait_prefixes(app: &Arc<relink_server::server::App>, n: usize) {
     assert!(
@@ -670,18 +694,7 @@ async fn a_lost_notification_is_caught_by_the_poll() {
     .await;
     // Written straight to the table, as a fetcher elsewhere would, without
     // a notification.
-    sqlx::query(
-        "INSERT INTO reputation_feeds (name, url, refresh_s, generation, entries)
-         VALUES ('manual', 'https://feeds.invalid/x', 3600, 1, 1)",
-    )
-    .execute(h.store.pool())
-    .await
-    .unwrap();
-    sqlx::query("INSERT INTO reputation_hashes (hash, feed) VALUES ($1, 'manual')")
-        .bind(expression_hash("quiet.example.net/").to_vec())
-        .execute(h.store.pool())
-        .await
-        .unwrap();
+    store_manual_feed(&h, &["quiet.example.net/"]).await;
     wait_prefixes(h.app(), 1).await;
     let (s, b) = create(&h, json!({"url": "https://quiet.example.net/"})).await;
     assert_blocked(s, &b, "destinations[0].url", "manual", "quiet.example.net/");
@@ -865,20 +878,7 @@ async fn redirect_chains_to_listed_urls_are_refused_at_every_hop() {
     };
     // Screening inner and mid asked the page where it leads (nowhere).
     assert_eq!(kit_asked(), 2);
-    sqlx::query(
-        "INSERT INTO reputation_feeds (name, url, refresh_s, generation, entries)
-         VALUES ('manual', 'https://feeds.invalid/x', 3600, 1, 1)",
-    )
-    .execute(h.store.pool())
-    .await
-    .unwrap();
-    for e in ["localhost/kit/", "paypa1.com/"] {
-        sqlx::query("INSERT INTO reputation_hashes (hash, feed) VALUES ($1, 'manual')")
-            .bind(expression_hash(e).to_vec())
-            .execute(h.store.pool())
-            .await
-            .unwrap();
-    }
+    store_manual_feed(&h, &["localhost/kit/", "paypa1.com/"]).await;
     wait_prefixes(h.app(), 2).await;
     let hops_refused = |status: u16, body: &Value, field: &str, hops: &str| {
         assert_eq!(status, 422, "{body}");
@@ -1001,18 +1001,7 @@ async fn chains_are_followed_only_as_far_as_configured() {
         )
         .await;
         assert_eq!(s, 201, "{b}");
-        sqlx::query(
-            "INSERT INTO reputation_feeds (name, url, refresh_s, generation, entries)
-             VALUES ('manual', 'https://feeds.invalid/x', 3600, 1, 1)",
-        )
-        .execute(h.store.pool())
-        .await
-        .unwrap();
-        sqlx::query("INSERT INTO reputation_hashes (hash, feed) VALUES ($1, 'manual')")
-            .bind(expression_hash("phish.example.net/").to_vec())
-            .execute(h.store.pool())
-            .await
-            .unwrap();
+        store_manual_feed(&h, &["phish.example.net/"]).await;
         wait_prefixes(h.app(), 1).await;
         let (s, b) = create(&h, json!({"url": "https://s.example.com/inner"})).await;
         assert_eq!(s == 422, refused, "{follow}: {b}");
