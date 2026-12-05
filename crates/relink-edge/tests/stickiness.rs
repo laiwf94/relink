@@ -46,6 +46,7 @@ fn split_link() -> Link {
         protection: Default::default(),
         conversion_window_days: None,
         takedown: None,
+        probation_until_ms: None,
     }
 }
 

@@ -23,6 +23,7 @@ use crate::reputation::{self, ChainFollow, ReputationConfig};
 use crate::tls::TlsConfig;
 use crate::trust::TrustedProxies;
 use crate::util::hex_decode;
+use crate::velocity::VelocityConfig;
 use relink_core::lookalike::BrandList;
 
 pub const DEFAULT_KV_API_BASE: &str = "https://api.cloudflare.com/client/v4";
@@ -163,6 +164,9 @@ pub struct Config {
     pub reputation: ReputationConfig,
     /// Abuse reports and moderation (src/abuse.rs).
     pub abuse: AbuseConfig,
+    /// Hourly link limits and probation for new workspaces
+    /// (src/velocity.rs).
+    pub velocity: VelocityConfig,
     pub api_rate: Rate,
     /// Database lookups per second for API keys not in the auth cache.
     pub auth_lookup_rate: f64,
@@ -286,6 +290,12 @@ impl Vars<'_> {
             return Err(format!("{name}: {v} is outside {min}..={max}"));
         }
         Ok(v)
+    }
+
+    /// An hourly link limit: a count up to ten million, or 0 for none.
+    fn limit(&self, name: &str, default: u32) -> Result<Option<u32>, String> {
+        self.parse(name, default, 0, 10_000_000)
+            .map(|n| (n > 0).then_some(n))
     }
 
     fn millis(&self, name: &str, default: u64, min: u64, max: u64) -> Result<Duration, String> {
@@ -704,6 +714,11 @@ impl Config {
                     }
                     None => None,
                 },
+            },
+            velocity: VelocityConfig {
+                links_per_hour: v.limit("RELINK_VELOCITY_LINKS_PER_HOUR", 0)?,
+                probation_links_per_hour: v.limit("RELINK_PROBATION_LINKS_PER_HOUR", 100)?,
+                probation_days: v.parse("RELINK_PROBATION_DAYS", 0, 0, 365)?,
             },
             api_rate: Rate {
                 per_second: v.parse("RELINK_API_RATE", 10.0, 0.01, 100_000.0)?,
@@ -1235,6 +1250,39 @@ mod tests {
             ("RELINK_ABUSE_POW_BITS", "29"),
             ("RELINK_ABUSE_REPORTS_PER_HOUR", "0"),
             ("RELINK_MODERATION_TOKEN", "short"),
+        ] {
+            let e = from(&[base, (name, bad)]).unwrap_err();
+            assert!(e.starts_with(name), "{name}={bad:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn velocity_settings_are_off_until_set_and_bounded() {
+        let base = ("RELINK_DATABASE_URL", "postgres://x/y");
+        let c = from(&[base]).unwrap();
+        assert_eq!(
+            c.velocity,
+            VelocityConfig {
+                links_per_hour: None,
+                probation_links_per_hour: Some(100),
+                probation_days: 0,
+            }
+        );
+        let c = from(&[
+            base,
+            ("RELINK_VELOCITY_LINKS_PER_HOUR", "5000"),
+            ("RELINK_PROBATION_LINKS_PER_HOUR", "0"),
+            ("RELINK_PROBATION_DAYS", " 14 "),
+        ])
+        .unwrap();
+        assert_eq!(c.velocity.links_per_hour, Some(5000));
+        assert_eq!(c.velocity.probation_links_per_hour, None);
+        assert_eq!(c.velocity.probation_days, 14);
+        for (name, bad) in [
+            ("RELINK_VELOCITY_LINKS_PER_HOUR", "10000001"),
+            ("RELINK_VELOCITY_LINKS_PER_HOUR", "-1"),
+            ("RELINK_PROBATION_LINKS_PER_HOUR", "many"),
+            ("RELINK_PROBATION_DAYS", "366"),
         ] {
             let e = from(&[base, (name, bad)]).unwrap_err();
             assert!(e.starts_with(name), "{name}={bad:?}: {e}");

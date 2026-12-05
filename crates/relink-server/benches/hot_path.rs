@@ -61,6 +61,7 @@ fn link(code: &str, destinations: usize) -> Link {
         protection: Default::default(),
         conversion_window_days: None,
         takedown: None,
+        probation_until_ms: None,
     }
 }
 
@@ -102,6 +103,7 @@ fn app(rt: &tokio::runtime::Runtime) -> Arc<App> {
             health_threshold: 2,
             kv_outbox: false,
             public_base_url: cfg.public_base_url.clone(),
+            velocity: cfg.velocity,
         },
     );
     let mut ruled = link("ruled", 1);

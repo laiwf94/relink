@@ -76,6 +76,10 @@ enum State {
     Limited,
     /// Taken down after an abuse report: KV holds its tombstone.
     TakenDown,
+    /// Made by a workspace on probation: the page that shows where it goes.
+    Probation,
+    /// Made during a probation that has since ended: a plain redirect.
+    ProbationOver,
 }
 
 #[derive(Clone, Debug)]
@@ -129,6 +133,8 @@ fn state() -> impl Strategy<Value = State> {
         1 => Just(State::Disabled),
         1 => Just(State::Limited),
         1 => Just(State::TakenDown),
+        1 => Just(State::Probation),
+        1 => Just(State::ProbationOver),
     ]
 }
 
@@ -204,6 +210,12 @@ fn link(id: i64, code: String, state: State) -> Link {
         takedown: matches!(state, State::TakenDown).then_some(Takedown {
             reason: AbuseCategory::Phishing,
         }),
+        probation_until_ms: match state {
+            // Long after any test runs, and long before.
+            State::Probation => Some(4_000_000_000_000),
+            State::ProbationOver => Some(1_000_000_000_000),
+            _ => None,
+        },
     }
 }
 
@@ -558,6 +570,8 @@ async fn the_edge_answers_domain_decisions_itself() {
             (None, link(3, "Pricing".into(), State::Live)),
             (Some(0), link(4, "lure".into(), State::TakenDown)),
             (None, link(5, "lure".into(), State::TakenDown)),
+            (Some(0), link(6, "fresh".into(), State::Probation)),
+            (None, link(7, "fresh".into(), State::ProbationOver)),
         ],
     };
     let app = origin(&world);
@@ -573,6 +587,10 @@ async fn the_edge_answers_domain_decisions_itself() {
         ("go.example.com", "Campaign/LURE", 410),
         ("relink.example", "lure", 410),
         ("relink.example", "lure+", 410),
+        // Probation: the page with the destination, at the edge; once
+        // the probation has ended, the redirect.
+        ("go.example.com", "Campaign/Fresh", 200),
+        ("relink.example", "fresh", 302),
         ("go.example.com", "campaign/a/b", 404),
         ("go.example.com", "a%62c", 404),
         ("relink.example", "Pricing", 302),
@@ -613,6 +631,13 @@ async fn the_edge_answers_domain_decisions_itself() {
         aasa["applinks"]["details"][0]["appIDs"][0],
         "ABCDE12345.com.example.app"
     );
+    let (_, e, _) = both(&app, &kv, Some("go.example.com"), "fresh").await;
+    assert!(e.header("location").is_none());
+    assert!(
+        e.body
+            .contains("<strong class=\"dest\">dest.example</strong>")
+    );
+    assert!(e.body.contains("href=\"https://dest.example/fresh/6\""));
     let (o, e, served) = both(&app, &kv, Some("go.example.com"), "nothere").await;
     assert_eq!(served, Served::Origin);
     assert_eq!((o.status, e.status), (404, 404));

@@ -224,6 +224,18 @@ destination, the edge is sent a tombstone in its place, and the
 workspace sees the takedown but cannot lift it. A reported link whose
 URL a blocklist feed now lists is taken down at once (see
 [docs/DESIGN.md](docs/DESIGN.md#reports-and-takedowns)).
+New accounts are where throwaway phishing comes from, so a public
+instance can hold them back. `RELINK_VELOCITY_LINKS_PER_HOUR` caps the
+links any workspace creates in an hour, and while a workspace is younger
+than `RELINK_PROBATION_DAYS` it gets the stricter
+`RELINK_PROBATION_LINKS_PER_HOUR` (100 by default); the count is shared by
+every instance and every way of creating links, imports included, and a
+refusal is `velocity_exceeded` (429) with `Retry-After`. Links created on
+probation answer each visit, at the origin and at the edge, with a page
+that names the site they go to and a Continue link instead of the
+redirect, until the probation ends or the operator runs `relink
+workspace-trust WORKSPACE`. Both are off until configured (see
+[docs/DESIGN.md](docs/DESIGN.md#velocity-and-probation)).
 
 ## Endpoints
 
@@ -294,6 +306,8 @@ $ relink plan-set free --links 1000 --monthly-clicks 50000 --domains 1
 plan=free links=1000 monthly_clicks=50000 domains=1
 $ relink plan-assign 3 free
 workspace=3 plan=free links=1000 monthly_clicks=50000 domains=1 previous=unlimited
+$ relink workspace-trust 3
+workspace=3 trusted_at=2026-12-05T09:12:44Z newly_trusted=true links_released=4
 $ curl -s localhost:8080/v1/usage -H "Authorization: Bearer $KEY"
 {"workspace_id":3,"plan":"free","period_start":"2026-11-01","period_end":"2026-12-01",
  "links":{"used":12,"limit":1000},"clicks":{"used":4210,"limit":50000},
@@ -398,7 +412,9 @@ The codes are `invalid_argument` 400, `unauthenticated` 401, `permission_denied`
 `challenge_failed` 403 (an abuse report's proof of work was refused),
 `payload_too_large` 413, `destination_blocked` 422 (a URL a blocklist feed
 lists, or a redirect chain leading to one),
-`unsupported_media_type` 415, `resource_exhausted` 429, `internal` 500 and
+`unsupported_media_type` 415, `velocity_exceeded` 429 (the workspace
+created as many links this hour as it may), `resource_exhausted` 429,
+`internal` 500 and
 `unavailable` 503. Another owner's link answers `not_found`.
 
 ## Testing

@@ -2703,6 +2703,70 @@ publishes the link again. `crates/relink-edge/tests/domains.rs` generates
 taken-down links among the others and checks that origin and edge answer
 them alike.
 
+## Velocity and probation
+
+Feeds, scores and reports catch a phishing link once it is known, looks
+wrong or has been seen. The cheapest attack on a public shortener needs
+none of that to work: open an account, mint links by the thousand within
+the hour, send them before the first report, and open the next account.
+Two settings take that away from new accounts without getting in a real
+team's way (`src/velocity.rs`, migration 0029). Both are off until an
+operator turns them on, so a private install behaves as before.
+
+**Hourly limits.** `RELINK_VELOCITY_LINKS_PER_HOUR` caps the links any
+workspace creates in an hour; `RELINK_PROBATION_LINKS_PER_HOUR` (100 by
+default) caps a workspace on probation, and is never looser than the
+ordinary limit. The hour is counted in `link_velocity`, one row per
+workspace and minute, by the same transaction that creates the link:
+`Tenant::insert_in`, which the API, templates and imports all go through,
+so an import of 10,000 rows is counted row by row and refused past the
+limit with the same `velocity_exceeded` each row would get on its own. A
+check locks the workspace row (`FOR NO KEY UPDATE`, as the plan's link
+limit does) and then sums the minutes later than an hour before the
+transaction began, so concurrent requests on several instances cannot
+overrun it: ten racing for two free links create exactly two. The link
+is counted after it is written, so a taken alias costs nothing. A refusal
+is 429 `velocity_exceeded` with `Retry-After`, the seconds until the
+oldest counted minute leaves the hour, which is when the first link can
+be created again. The first link of a minute also deletes the workspace's
+minutes that have left the hour, so the table holds about sixty rows for
+a workspace that creates links every minute, and none for one that has
+not created any under a limit. A workspace without a limit reads nothing and takes no lock.
+Refusals are counted in `relink_velocity_exceeded_total`, and those under
+probation also in `relink_velocity_exceeded_probation_total`.
+
+**Probation.** A workspace is on probation for `RELINK_PROBATION_DAYS`
+after it was created (0, the default, is none), unless the operator has
+trusted it. A link created meanwhile stores the instant probation ends in
+`links.probation_until`, read from the workspace in the creating
+transaction, so probation ends by itself with no job and no write, and a
+link created after a workspace was trusted, or once it is old enough,
+never has it. Until that instant, every redirect the link would answer,
+including a geo-blocked visitor's fallback, is answered instead with a
+page (`relink_core::gate::probation_page`, 200, `no-store`, the
+interstitials' CSP and `no-referrer`) that names the site the visit would
+land on, as a browser reads the host after any `user@`, shows the whole
+URL, and offers a Continue link to it. The visit is counted and the A/B
+cookie set as for the redirect, since the page is where the link sent the
+visitor; the redirect outcome is `probation`. Previews, protected links'
+forms, takedowns and the other stops answer as before. The instant is
+part of the link's wire format (`probation_until_ms`), so the Worker
+decides with the same `Link::on_probation` and answers with the same page
+without asking the origin; the edge/origin property test generates links
+on probation and links whose probation has ended. A Worker deployed
+before probation existed ignores the field and redirects. The link's
+owner sees `probation_until` on the link until it passes.
+
+**Trust.** `relink workspace-trust WORKSPACE` ends a probation early: it
+stamps `workspaces.trusted_at`, clears `probation_until` on every link of
+the workspace that has it, and sends each one's change notification and
+KV outbox entry in the same transaction, so every instance and the edge
+redirect from then on, and it records `workspace.trust` in the
+workspace's audit chain. Running it again changes nothing and records
+nothing. A trigger refuses any change to `probation_until` from a tenant
+transaction, and `trusted_at` is outside the columns a tenant may update,
+so no workspace can lift its own probation; it can only read it.
+
 ## Health checks and SSRF
 
 The worker claims due links with `FOR NO KEY UPDATE SKIP LOCKED`, so several
@@ -2822,6 +2886,7 @@ and counts the clicks it could not write.
 | Blocklist feeds | 32; bodies up to 64 MiB (`RELINK_REPUTATION_MAX_FEED_MB`, 1 to 4,096); 2,000,000 distinct entries each (`RELINK_REPUTATION_MAX_ENTRIES`, 1 to 10⁸); lines up to 4 KiB; fetched hourly (`RELINK_REPUTATION_REFRESH_S`) within 2 minutes (`RELINK_REPUTATION_TIMEOUT_MS`); 5 redirects; 30 expressions per URL checked; 4 bytes of memory per entry |
 | Redirect chains screened | 5 hops from each URL, 32 URLs per screening, remote servers asked for 3 s (`RELINK_CHAIN_TIMEOUT_MS`, 100 to 60,000); `Location` up to 4 KiB |
 | Abuse reports | proof of work of 18 bits (`RELINK_ABUSE_POW_BITS`, 0 to 28); challenges valid 10 minutes and spent once; 30 reports per address and hour in bursts of 10 (`RELINK_ABUSE_REPORTS_PER_HOUR`); URL 2,048 characters, comment 2,000, contact 254; 100,000 addresses tracked |
+| Velocity and probation | hourly link limits of 1 to 10,000,000 or none (`RELINK_VELOCITY_LINKS_PER_HOUR`, unlimited by default; `RELINK_PROBATION_LINKS_PER_HOUR`, 100); counted in one-minute steps; probation of 0 to 365 days (`RELINK_PROBATION_DAYS`, 0 by default) |
 | Moderation | moderator names 64 characters, notes 2,000; 1 to 100 cases a page; the newest 100 reports shown with a case |
 | Brand domains for lookalike scoring | 256 (`RELINK_LOOKALIKE_BRANDS`); names of 3 letters or more; hosts of 253 bytes or fewer are scored |
 | Domain apps | 8 iOS and 8 Android apps per domain, 8 fingerprints per Android app; bundle ID 155 characters |

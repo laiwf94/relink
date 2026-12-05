@@ -109,7 +109,7 @@
       "post": {
         "summary": "Create a link",
         "operationId": "createLink",
-        "description": "Refused with quota_exceeded (403) when the workspace holds as many links as its plan allows or has used its plan's clicks for the current UTC month; see GET /v1/usage. Refused with destination_blocked (422) when a blocklist feed the operator configured (RELINK_REPUTATION_FEEDS) lists any destination, the fallback_url, a rule's url or an app store URL, or any URL their redirect chains lead to within five hops (through links on this deployment and other sites' redirects, per RELINK_CHAIN_FOLLOW); the message names the field, how many hops on when it was a later hop, the feed and the listed expression. Changes (PATCH) and scheduled changes are screened the same way. With domain, the code is on that verified custom domain and only needs to be unique there.",
+        "description": "Refused with quota_exceeded (403) when the workspace holds as many links as its plan allows or has used its plan's clicks for the current UTC month; see GET /v1/usage. Refused with velocity_exceeded (429, with Retry-After) when the workspace has created as many links in the last hour as it may (RELINK_VELOCITY_LINKS_PER_HOUR, or RELINK_PROBATION_LINKS_PER_HOUR while it is on probation); imports are counted the same way, row by row. Refused with destination_blocked (422) when a blocklist feed the operator configured (RELINK_REPUTATION_FEEDS) lists any destination, the fallback_url, a rule's url or an app store URL, or any URL their redirect chains lead to within five hops (through links on this deployment and other sites' redirects, per RELINK_CHAIN_FOLLOW); the message names the field, how many hops on when it was a later hop, the feed and the listed expression. Changes (PATCH) and scheduled changes are screened the same way. With domain, the code is on that verified custom domain and only needs to be unique there.",
         "security": [{ "apiKey": ["links:write"] }, { "session": [] }],
         "parameters": [{ "$ref": "#/components/parameters/Csrf" }],
         "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CreateLink" } } } },
@@ -1332,7 +1332,7 @@
         }
       },
       "Error": {
-        "description": "An error. Codes: invalid_argument 400, unauthenticated 401, permission_denied 403, quota_exceeded 403 (the workspace is at a plan limit, or has the most pending invitations it may have), not_found 404, method_not_allowed 405, already_exists 409, payload_too_large 413, unsupported_media_type 415, challenge_failed 403 (an abuse report whose proof of work was refused), failed_precondition 409 (a moderation decision on a case in another status), destination_blocked 422 (a URL a blocklist feed lists, or a redirect chain leading to one), resource_exhausted 429 (with Retry-After), internal 500, unavailable 503 (with Retry-After).",
+        "description": "An error. Codes: invalid_argument 400, unauthenticated 401, permission_denied 403, quota_exceeded 403 (the workspace is at a plan limit, or has the most pending invitations it may have), not_found 404, method_not_allowed 405, already_exists 409, payload_too_large 413, unsupported_media_type 415, challenge_failed 403 (an abuse report whose proof of work was refused), failed_precondition 409 (a moderation decision on a case in another status), destination_blocked 422 (a URL a blocklist feed lists, or a redirect chain leading to one), velocity_exceeded 429 (with Retry-After: the workspace created as many links this hour as it may), resource_exhausted 429 (with Retry-After), internal 500, unavailable 503 (with Retry-After).",
         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
       }
     },
@@ -1482,7 +1482,7 @@
             "type": "object",
             "required": ["code", "message", "request_id"],
             "properties": {
-              "code": { "enum": ["invalid_argument", "unauthenticated", "permission_denied", "quota_exceeded", "not_found", "method_not_allowed", "already_exists", "payload_too_large", "unsupported_media_type", "destination_blocked", "resource_exhausted", "failed_precondition", "internal", "unavailable"] },
+              "code": { "enum": ["invalid_argument", "unauthenticated", "permission_denied", "quota_exceeded", "not_found", "method_not_allowed", "already_exists", "payload_too_large", "unsupported_media_type", "destination_blocked", "velocity_exceeded", "resource_exhausted", "failed_precondition", "internal", "unavailable"] },
               "message": { "type": "string" },
               "request_id": { "type": "string" }
             }
@@ -1668,7 +1668,7 @@
       },
       "Link": {
         "type": "object",
-        "required": ["code", "domain", "short_url", "destinations", "redirect_type", "expires_at", "max_clicks", "geo", "fallback_url", "enabled", "health_check", "health_checked_at", "rules", "app", "protection", "conversion_window_days", "tags", "folder", "takedown", "version", "created_at", "updated_at"],
+        "required": ["code", "domain", "short_url", "destinations", "redirect_type", "expires_at", "max_clicks", "geo", "fallback_url", "enabled", "health_check", "health_checked_at", "rules", "app", "protection", "conversion_window_days", "tags", "folder", "takedown", "probation_until", "version", "created_at", "updated_at"],
         "properties": {
           "code": { "type": "string" },
           "domain": { "type": ["string", "null"], "description": "The custom domain the link is on; null for the default domain." },
@@ -1700,6 +1700,7 @@
           "tags": { "type": "array", "items": { "type": "string" }, "description": "Tags, lower case and sorted; [] for none." },
           "folder": { "type": ["string", "null"], "description": "The folder the link is in; null for none." },
           "takedown": { "oneOf": [{ "$ref": "#/components/schemas/Takedown" }, { "type": "null" }], "description": "Why and when the operator took the link down after an abuse report; null while it is live. Visitors get a warning page instead of the redirect, and only the operator can lift it." },
+          "probation_until": { "type": ["string", "null"], "format": "date-time", "description": "Until when visitors are shown where the link goes and asked to continue instead of being redirected, because the link was created while its workspace was on probation (RELINK_PROBATION_DAYS); null once that has ended, when the operator trusts the workspace, or when it never applied." },
           "version": { "type": "integer", "minimum": 1, "description": "The link's current version; see GET /v1/links/{code}/versions." },
           "created_at": { "type": "string", "format": "date-time" },
           "updated_at": { "type": "string", "format": "date-time" }

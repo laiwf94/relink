@@ -438,6 +438,58 @@ pub fn takedown_page(reason: AbuseCategory) -> String {
     shell("Link disabled", &body)
 }
 
+/// HTTP status of the probation page: 200, a page in its own right, not
+/// an error and not a redirect.
+pub const PROBATION_STATUS: u16 = 200;
+
+/// The host a visitor would land on at `location`, as a browser would
+/// read it: after the scheme and any `user:password@`, up to the port or
+/// path. `https://bank.example@evil.example/` lands on `evil.example`, and
+/// that is the name the probation page shows. `None` for anything but an
+/// http or https URL, such as an app target's `intent:` URL.
+pub fn landing_host(location: &str) -> Option<&str> {
+    let (scheme, rest) = location.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or(rest);
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if host_port.starts_with('[') {
+        // An IPv6 literal keeps its brackets; the port follows them.
+        host_port.split_inclusive(']').next().unwrap_or(host_port)
+    } else {
+        host_port.split(':').next().unwrap_or(host_port)
+    };
+    (!host.is_empty()).then_some(host)
+}
+
+/// The page a redirect from a workspace on probation is answered with,
+/// at the origin and at the edge alike ([`Link::on_probation`]): where
+/// the link goes, the host it lands on set apart, and a link to continue.
+/// New workspaces are where throwaway phishing accounts come from; a
+/// visitor who sees the real destination before going there is the
+/// defence that works even before anyone has reported the link.
+pub fn probation_page(location: &str) -> String {
+    let mut body = String::with_capacity(1024);
+    body.push_str("<h1>Check where this link goes</h1><p>This short link was made by a new account, so this service shows you its destination before sending you there.</p>");
+    if let Some(host) = landing_host(location) {
+        body.push_str("<p>It goes to the site <strong class=\"dest\">");
+        body.push_str(&escape(host));
+        body.push_str("</strong>:</p>");
+    } else {
+        body.push_str("<p>It goes to:</p>");
+    }
+    body.push_str("<p class=\"dest\">");
+    body.push_str(&escape(location));
+    body.push_str(
+        "</p><p>Continue only if you expected to go there. Never enter a password or payment \
+         details on a site whose name you do not recognise.</p><p><a class=\"go\" href=\"",
+    );
+    body.push_str(&escape(location));
+    body.push_str("\" rel=\"noreferrer\">Continue</a></p>");
+    shell("Check where this link goes", &body)
+}
+
 /// What a preview shows about where a link goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Preview<'a> {
@@ -529,6 +581,54 @@ pub fn form_field(body: &[u8], name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn landing_hosts_are_read_as_a_browser_reads_them() {
+        for (url, host) in [
+            ("https://a.example.com/x?y#z", Some("a.example.com")),
+            ("https://a.example.com", Some("a.example.com")),
+            ("https://a.example.com:8443/", Some("a.example.com")),
+            (
+                "https://bank.example@evil.example/login",
+                Some("evil.example"),
+            ),
+            ("https://u:p@w@evil.example:1/", Some("evil.example")),
+            ("https://evil.example\\@bank.example/", Some("evil.example")),
+            ("http://[2001:db8::1]:8080/", Some("[2001:db8::1]")),
+            ("https://x.example?q=@b", Some("x.example")),
+            ("HTTPS://A.example/", Some("A.example")),
+            ("intent://scan/#Intent;scheme=zxing;end", None),
+            ("itms-apps://apps.example/app", None),
+            ("intent:#Intent;end", None),
+            ("://x.example/", None),
+            ("ht tp://x.example/", None),
+            ("https:///path", None),
+        ] {
+            assert_eq!(landing_host(url), host, "{url}");
+        }
+    }
+
+    #[test]
+    fn probation_pages_show_the_destination_and_its_host_escaped() {
+        let page = probation_page("https://bank.example@evil.example/a?b=1&c=\"<x>\"");
+        assert!(page.starts_with("<!doctype html>"));
+        assert!(page.contains("<title>Check where this link goes</title>"));
+        assert!(page.contains("noindex"));
+        assert!(page.contains("<strong class=\"dest\">evil.example</strong>"));
+        let escaped = "https://bank.example@evil.example/a?b=1&amp;c=&quot;&lt;x&gt;&quot;";
+        assert!(
+            page.contains(&format!("<p class=\"dest\">{escaped}</p>")),
+            "{page}"
+        );
+        assert!(page.contains(&format!(
+            "href=\"{escaped}\" rel=\"noreferrer\">Continue</a>"
+        )));
+        assert!(!page.contains("<x>") && !page.contains("<script") && !page.contains("<form"));
+        // No host to set apart: the URL alone.
+        let page = probation_page("intent:#Intent;end");
+        assert!(page.contains("<p>It goes to:</p><p class=\"dest\">intent:#Intent;end</p>"));
+        assert_eq!(PROBATION_STATUS, 200);
+    }
 
     #[test]
     fn takedown_pages_warn_for_each_reason_without_a_destination() {

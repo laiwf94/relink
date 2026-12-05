@@ -180,6 +180,7 @@ fn with_app(id: i64, rules: Vec<Rule>, limited: bool, app: Option<&str>) -> Link
         protection: Default::default(),
         conversion_window_days: None,
         takedown: None,
+        probation_until_ms: None,
     }
 }
 

@@ -36,7 +36,9 @@ use relink_core::classify::{UNKNOWN_COUNTRY, device_class, referrer_host};
 use relink_core::code::is_plausible_code;
 use relink_core::conversion;
 use relink_core::deeplink::{APP_FILE_CACHE, JSON, app_file_at};
-use relink_core::gate::{GATE_CSP, TAKEDOWN_STATUS, preview, takedown_page};
+use relink_core::gate::{
+    GATE_CSP, PROBATION_STATUS, TAKEDOWN_STATUS, preview, probation_page, takedown_page,
+};
 use relink_core::hex;
 use relink_core::host::{custom_host, host_part};
 use relink_core::model::Link;
@@ -368,7 +370,7 @@ async fn stopped<K: Kv, O: Origin>(
         Decision::Expired => PageKind::Gone,
         Decision::GeoBlocked {
             fallback: Some(url),
-        } => return edge(redirect(302, url, None, None), None),
+        } => return edge(redirect_from(link, req, 302, url, None, None), None),
         Decision::GeoBlocked { fallback: None } => {
             return edge(
                 EdgeResponse::text(451, "this link is not available in your region\n"),
@@ -385,7 +387,7 @@ async fn stopped<K: Kv, O: Origin>(
             // A link that tracks conversions gets a click id, as at the
             // origin, under the same key.
             let location = conversion::location(link, &r, settings.signer, req.now_ms, req.random);
-            let response = redirect(r.status, &location, cache, r.set_cookie);
+            let response = redirect_from(link, req, r.status, &location, cache, r.set_cookie);
             return edge(response, Some(click_for(link, req)));
         }
     };
@@ -570,6 +572,27 @@ async fn from_origin<O: Origin>(origin: &O, req: &EdgeRequest) -> Outcome {
         served: Served::Origin,
         click: None,
     }
+}
+
+/// A redirect from `link` to `location`, or, while the link's workspace is
+/// on probation, the page that shows where it goes, with the same A/B
+/// cookie: the origin answers the same visit the same way.
+fn redirect_from(
+    link: &Link,
+    req: &EdgeRequest,
+    status: u16,
+    location: &str,
+    cache: Option<&str>,
+    cookie: Option<String>,
+) -> EdgeResponse {
+    if !link.on_probation(req.now_ms) {
+        return redirect(status, location, cache, cookie);
+    }
+    let mut response = gate_response(PROBATION_STATUS, probation_page(location));
+    if let Some(c) = cookie {
+        response.headers.push(("set-cookie".into(), c));
+    }
+    response
 }
 
 fn redirect(
@@ -771,6 +794,7 @@ mod tests {
             protection: Default::default(),
             conversion_window_days: None,
             takedown: None,
+            probation_until_ms: None,
         }
     }
 
@@ -814,6 +838,68 @@ mod tests {
         );
         assert_eq!(click.referrer.as_deref(), Some("news.example.org"));
         assert_eq!(click.fingerprint.len(), 32);
+    }
+
+    #[test]
+    fn probation_shows_the_destination_at_the_edge_and_counts_the_click() {
+        let mut l = link("fresh");
+        let now = req("fresh").now_ms;
+        l.probation_until_ms = Some(now + 1);
+        let kv = MemoryKv::with(&l);
+        let origin = FakeOrigin::default();
+        let out = run(handle(&kv, &origin, &SETTINGS, DEFAULT, &req("fresh")));
+        assert_eq!(out.served, Served::Edge);
+        assert_eq!(out.response.status, PROBATION_STATUS);
+        assert_eq!(out.response.header("location"), None);
+        assert_eq!(out.response.header("cache-control"), Some("no-store"));
+        assert_eq!(
+            out.response.header("content-security-policy"),
+            Some(GATE_CSP)
+        );
+        assert_eq!(out.response.header("referrer-policy"), Some("no-referrer"));
+        let to = &l.destinations[0].url;
+        assert!(
+            out.response.body.contains(&format!("href=\"{to}\"")),
+            "{}",
+            out.response.body
+        );
+        assert!(
+            out.click.is_some(),
+            "the visit is counted like the redirect"
+        );
+        // A geo-blocked visitor's fallback is shown the same way.
+        l.geo = Some(GeoRule {
+            mode: GeoMode::Allow,
+            countries: vec![*b"FR"],
+        });
+        l.fallback_url = Some("https://fallback.example.net/".into());
+        let out = run(handle(
+            &MemoryKv::with(&l),
+            &origin,
+            &SETTINGS,
+            DEFAULT,
+            &req("fresh"),
+        ));
+        assert_eq!(out.response.status, PROBATION_STATUS);
+        assert!(
+            out.response
+                .body
+                .contains("<strong class=\"dest\">fallback.example.net</strong>")
+        );
+        assert!(out.click.is_none());
+        // From the instant probation ends, the redirect itself.
+        l.geo = None;
+        l.probation_until_ms = Some(now);
+        let out = run(handle(
+            &MemoryKv::with(&l),
+            &origin,
+            &SETTINGS,
+            DEFAULT,
+            &req("fresh"),
+        ));
+        assert_eq!(out.response.status, l.redirect_status);
+        assert_eq!(out.response.header("location"), Some(to.as_str()));
+        assert_eq!(origin.calls.get(), 0);
     }
 
     #[test]

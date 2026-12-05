@@ -37,7 +37,9 @@ use crate::store::link_key;
 use crate::util::{fast_random, now_ms};
 use relink_core::conversion;
 use relink_core::deeplink::{APP_FILE_CACHE, JSON, app_file};
-use relink_core::gate::{TAKEDOWN_STATUS, preview, takedown_page};
+use relink_core::gate::{
+    PROBATION_STATUS, TAKEDOWN_STATUS, preview, probation_page, takedown_page,
+};
 use relink_core::site::{
     DomainSettings, EXPIRED_TEXT, HTML, PAGE_CSP, PageKind, Target, page, target,
 };
@@ -326,13 +328,20 @@ pub fn visit_settings<'a>(
     (visit, settings)
 }
 
-/// The answer to a decision that is not a redirect.
+/// The answer to a decision that is not a redirect, for `link` at
+/// `now_ms`. A geo-blocked visitor's fallback is a redirect like any
+/// other, so a link on probation shows it first.
 pub fn stopped(
+    link: &Link,
+    now_ms: i64,
     decision: Decision<'_>,
     pages: Option<(Option<&[u8]>, &DomainSettings)>,
     path: &str,
 ) -> (Response, Outcome) {
     match decision {
+        Decision::GeoBlocked {
+            fallback: Some(url),
+        } if link.on_probation(now_ms) => (probation(url, None), Outcome::Probation),
         Decision::TakenDown(reason) => (
             protect::html(
                 StatusCode::from_u16(TAKEDOWN_STATUS).expect("a valid status"),
@@ -383,12 +392,12 @@ pub async fn handle(
         let own = path.strip_suffix('+').unwrap_or(path);
         return match preview(link, own, &visit, &settings) {
             Ok(page) => (protect::html(StatusCode::OK, page), Outcome::Preview),
-            Err(decision) => stopped(decision, pages, path),
+            Err(decision) => stopped(link, visit.now_ms, decision, pages, path),
         };
     }
     let redirect = match evaluate(link, &visit, &settings) {
         Decision::Redirect(r) => r,
-        other => return stopped(other, pages, path),
+        other => return stopped(link, visit.now_ms, other, pages, path),
     };
     // Disabled, expired and geo-blocked links answered as they would
     // without protection; a protected one asks before it redirects.
@@ -421,7 +430,24 @@ pub async fn handle(
     };
     // A link that tracks conversions sends each click on with its own id.
     let to = conversion::location(link, &redirect, &app.signer, visit.now_ms, visit.random);
+    if link.on_probation(visit.now_ms) {
+        // The visit is counted like the redirect it stands for: the
+        // visitor asked for the link, and the page is where it sent them.
+        return (probation(&to, cookie), Outcome::Probation);
+    }
     (location(redirect.status, &to, cache, cookie), outcome)
+}
+
+/// The probation page for a redirect to `url`, never cached, with the A/B
+/// cookie the redirect would have set, so the visitor who continues was
+/// shown the destination they will keep getting.
+fn probation(url: &str, cookie: Option<HeaderValue>) -> Response {
+    let status = StatusCode::from_u16(PROBATION_STATUS).expect("a valid status");
+    let mut resp = protect::html(status, probation_page(url));
+    if let Some(c) = cookie {
+        resp.headers_mut().insert(header::SET_COOKIE, c);
+    }
+    resp
 }
 
 /// An app association file (`relink_core::deeplink::app_file`).

@@ -397,6 +397,7 @@ pub fn open_db(cfg: &Config) -> Result<Db, String> {
             health_threshold: cfg.health.failure_threshold,
             kv_outbox: cfg.kv.is_some(),
             public_base_url: cfg.public_base_url.clone(),
+            velocity: cfg.velocity,
         },
     ))
 }

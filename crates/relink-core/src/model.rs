@@ -168,6 +168,14 @@ pub struct Link {
     /// link.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub takedown: Option<Takedown>,
+    /// Until when the link's workspace is on probation (the server's
+    /// `src/velocity.rs`), in milliseconds since the epoch: before then every
+    /// redirect is answered with a page that names where it goes and asks
+    /// the visitor to continue ([`crate::gate::probation_page`]) instead.
+    /// Fixed when the link is created, so it ends by itself; omitted when
+    /// the link was created outside probation or the operator lifted it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probation_until_ms: Option<i64>,
 }
 
 /// What an abuse report says is wrong with a link, and why a link was
@@ -264,7 +272,13 @@ impl Link {
             protection: Protection::default(),
             conversion_window_days: None,
             takedown: self.takedown,
+            probation_until_ms: None,
         }
+    }
+
+    /// Whether a redirect at `now_ms` gets the probation page instead.
+    pub fn on_probation(&self, now_ms: i64) -> bool {
+        self.probation_until_ms.is_some_and(|until| now_ms < until)
     }
 
     pub fn weights(&self) -> Vec<u32> {
@@ -295,6 +309,27 @@ impl Link {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probation_ends_at_its_instant_and_is_omitted_when_unset() {
+        let json = r#"{"id":1,"code":"new","destinations":[{"url":"https://x.example.com/","weight":1}],
+                "destinations_version":1,"redirect_status":302,"enabled":true,
+                "probation_until_ms":5000}"#;
+        let mut link: Link = serde_json::from_str(json).unwrap();
+        assert_eq!(link.probation_until_ms, Some(5000));
+        assert!(link.on_probation(0) && link.on_probation(4999));
+        assert!(!link.on_probation(5000) && !link.on_probation(i64::MAX));
+        assert!(
+            serde_json::to_string(&link)
+                .unwrap()
+                .contains("\"probation_until_ms\":5000")
+        );
+        // A tombstone carries no probation: it never redirects anyway.
+        assert_eq!(link.tombstone().probation_until_ms, None);
+        link.probation_until_ms = None;
+        assert!(!link.on_probation(0));
+        assert!(!serde_json::to_string(&link).unwrap().contains("probation"));
+    }
 
     #[test]
     fn abuse_categories_and_tombstones() {

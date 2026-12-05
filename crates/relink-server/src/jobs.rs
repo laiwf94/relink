@@ -1676,6 +1676,9 @@ impl JobWorker {
                         ));
                     }
                     Err(e) => {
+                        if let DbError::Velocity(v) = &e {
+                            self.app.metrics.velocity_exceeded(v);
+                        }
                         let e = ApiError::from(e);
                         errors.push(fail(e.code, e.message));
                         break;

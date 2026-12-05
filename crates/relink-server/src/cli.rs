@@ -8,6 +8,7 @@
 //! relink plan-set NAME [--links N|unlimited] [--monthly-clicks N|unlimited] [--domains N|unlimited]
 //! relink plan-assign WORKSPACE PLAN
 //! relink plan-list
+//! relink workspace-trust WORKSPACE
 //! ```
 
 use std::time::Duration;
@@ -253,10 +254,34 @@ impl PlanAssign {
     }
 }
 
+/// Parses the words after `workspace-trust`: one workspace ID.
+pub fn parse_workspace_trust(args: &[&str]) -> Result<i64, String> {
+    let (pos, _) = split(args, &[])?;
+    let [workspace] = pos.as_slice() else {
+        return Err("workspace-trust takes a WORKSPACE ID".into());
+    };
+    positive_id("WORKSPACE", workspace)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::auth::Scope;
+
+    #[test]
+    fn workspace_trust_takes_one_workspace() {
+        assert_eq!(parse_workspace_trust(&["42"]), Ok(42));
+        for bad in [
+            &[][..],
+            &["0"],
+            &["-3"],
+            &["x"],
+            &["1", "2"],
+            &["1", "--now", "x"],
+        ] {
+            assert!(parse_workspace_trust(bad).is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn create_key_defaults() {

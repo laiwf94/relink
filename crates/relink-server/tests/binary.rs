@@ -70,6 +70,9 @@ fn usage_and_configuration_errors() {
         &["plan-assign", "1"],
         &["plan-assign", "x", "free"],
         &["plan-list", "extra"],
+        &["workspace-trust"],
+        &["workspace-trust", "x"],
+        &["workspace-trust", "1", "2"],
     ] {
         let out = relink("postgres://x@127.0.0.1:1/x", bad);
         assert!(!out.status.success(), "{bad:?}");
@@ -313,6 +316,21 @@ async fn plan_commands() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("plan \\\"gold\\\" does not exist"));
     let out = relink(&db.url, &["plan-assign", "999999", "free"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("workspace 999999 does not exist"));
+
+    let trusted = stdout(&["workspace-trust", &ws.to_string()]);
+    assert!(
+        trusted.starts_with(&format!("workspace={ws} trusted_at=")),
+        "{trusted}"
+    );
+    assert!(
+        trusted.ends_with(" newly_trusted=true links_released=0\n"),
+        "{trusted}"
+    );
+    let again = stdout(&["workspace-trust", &ws.to_string()]);
+    assert!(again.contains("newly_trusted=false"), "{again}");
+    let out = relink(&db.url, &["workspace-trust", "999999"]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("workspace 999999 does not exist"));
 }

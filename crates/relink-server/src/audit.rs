@@ -169,6 +169,8 @@ pub enum Action {
     LinkTakedown,
     /// An operator lifted a link's takedown.
     LinkRestore,
+    /// An operator ended a workspace's probation (src/velocity.rs).
+    WorkspaceTrust,
 }
 
 impl Action {
@@ -206,6 +208,7 @@ impl Action {
             Action::TemplateDelete => "template.delete",
             Action::LinkTakedown => "link.takedown",
             Action::LinkRestore => "link.restore",
+            Action::WorkspaceTrust => "workspace.trust",
         }
     }
 }

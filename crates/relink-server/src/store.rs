@@ -38,7 +38,7 @@ macro_rules! columns {
          expires_at, max_clicks, geo_mode, geo_countries, fallback_url, enabled, health_check, \
          health_failures, health_checked_at, created_at, updated_at, rules, app, version, \
          password_hash, password_attempts, consent, conversion_window_days, tags, folder, \
-         takedown_reason, takedown_at"
+         takedown_reason, takedown_at, probation_until"
     };
 }
 pub(crate) use columns;
@@ -126,6 +126,9 @@ pub enum DbError {
     Other(String),
     /// Refused because the workspace is at one of its plan's limits.
     Quota(crate::quota::QuotaExceeded),
+    /// Refused because the workspace created as many links as it may
+    /// this hour (src/velocity.rs).
+    Velocity(crate::velocity::VelocityExceeded),
     /// The request names something it may not use, such as a domain the
     /// workspace has not verified. The message says what.
     Invalid(String),
@@ -145,6 +148,7 @@ impl fmt::Display for DbError {
             DbError::Unavailable(m) => write!(f, "database unavailable: {m}"),
             DbError::Other(m) => write!(f, "database error: {m}"),
             DbError::Quota(q) => q.fmt(f),
+            DbError::Velocity(v) => v.fmt(f),
             DbError::Invalid(m) | DbError::Precondition(m) | DbError::Missing(m) => f.write_str(m),
         }
     }
@@ -1074,6 +1078,8 @@ pub struct DbConfig {
     /// `RELINK_PUBLIC_BASE_URL`, for the short URLs in webhook events
     /// written by system work.
     pub public_base_url: String,
+    /// Velocity limits and probation, checked when links are created.
+    pub velocity: crate::velocity::VelocityConfig,
 }
 
 /// The database handle.
@@ -1086,6 +1092,7 @@ pub struct Db {
     health_threshold: i16,
     outbox: bool,
     base_url: Arc<str>,
+    velocity: crate::velocity::VelocityConfig,
 }
 
 impl Db {
@@ -1125,6 +1132,7 @@ impl Db {
             health_threshold: cfg.health_threshold,
             outbox: cfg.kv_outbox,
             base_url: Arc::from(cfg.public_base_url.as_str()),
+            velocity: cfg.velocity,
         }
     }
 
@@ -1135,6 +1143,11 @@ impl Db {
     /// `RELINK_PUBLIC_BASE_URL`, without a final slash.
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    /// Velocity limits and probation for new links.
+    pub fn velocity(&self) -> &crate::velocity::VelocityConfig {
+        &self.velocity
     }
 
     /// Open and idle connections across both pools, for metrics.
@@ -1245,6 +1258,9 @@ impl Db {
                         .ok_or_else(|| sqlx::Error::Decode("unknown takedown reason".into()))
                 })
                 .transpose()?,
+            probation_until_ms: row
+                .try_get::<Option<DateTime<Utc>>, _>("probation_until")?
+                .map(|t| t.timestamp_millis()),
         };
         Ok(StoredLink {
             link,

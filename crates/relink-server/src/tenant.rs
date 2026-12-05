@@ -44,6 +44,7 @@ use crate::store::{
     STATS_COUNTRY, STATS_DEVICE, STATS_REFERRER, STATS_TOP_N, Stats, StoredLink, api_columns,
     columns, geo_columns, protection_columns,
 };
+use crate::velocity;
 use crate::webhooks::{self, Event};
 
 /// `WHERE` clause finding a link by code (`$1`) on a domain named by its
@@ -359,6 +360,10 @@ impl<'a> Tenant<'a> {
         if let Err(q) = quota::admit_new_link(&mut *tx, Utc::now().date_naive()).await? {
             return Ok(Err(DbError::Quota(q)));
         }
+        let admission = match velocity::admit(&mut *tx, self.db.velocity()).await? {
+            Ok(a) => a,
+            Err(v) => return Ok(Err(DbError::Velocity(v))),
+        };
         let (domain_id, code): (Option<i64>, Cow<'_, str>) = match &new.domain {
             None => (None, Cow::Borrowed(code)),
             Some(host) => {
@@ -392,9 +397,9 @@ impl<'a> Tenant<'a> {
             "INSERT INTO links (code, owner, destinations, redirect_status, expires_at, \
              max_clicks, geo_mode, geo_countries, fallback_url, enabled, health_check, \
              domain_id, rules, app, password_hash, password_attempts, consent, \
-             conversion_window_days, tags, folder) \
+             conversion_window_days, tags, folder, probation_until) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, \
-             $15, $16, $17, $18, $19, $20) \
+             $15, $16, $17, $18, $19, $20, $21) \
              ON CONFLICT DO NOTHING RETURNING ",
             api_columns!()
         ))
@@ -418,6 +423,7 @@ impl<'a> Tenant<'a> {
         .bind(new.conversion_window_days.map(|d| d as i16))
         .bind(&new.tags)
         .bind(&new.folder)
+        .bind(admission.probation_until)
         .fetch_optional(&mut **tx)
         .await?;
         // The code is taken on that domain. Nothing has been written yet,
@@ -425,6 +431,7 @@ impl<'a> Tenant<'a> {
         let Some(row) = row else {
             return Ok(Err(DbError::Conflict));
         };
+        velocity::count(&mut *tx, &admission).await?;
         let mut link = self.db.row_to_link(&row)?;
         link.version =
             schedule::record_version(&mut *tx, link.id, &self.actor, Source::Create).await?;

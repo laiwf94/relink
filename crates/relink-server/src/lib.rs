@@ -65,6 +65,7 @@ pub mod tenant;
 pub mod tls;
 pub mod trust;
 pub mod util;
+pub mod velocity;
 pub mod webhooks;
 
 pub use relink_core::{abtest, classify, destination, hll, model, netguard, rules, rules_v2};

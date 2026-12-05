@@ -212,7 +212,7 @@ async fn answer(
     // GET: its form is not taken.
     match evaluate(link, &visit, &settings) {
         Decision::Redirect(_) => {}
-        other => return stopped(other, found.pages(), path),
+        other => return stopped(link, visit.now_ms, other, found.pages(), path),
     }
     // Back to the same path and query, which now redirects.
     let back = match query {

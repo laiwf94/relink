@@ -31,6 +31,10 @@
 //! relink plan-assign WORKSPACE PLAN
 //!                             move a workspace to a plan; audited
 //! relink plan-list            print every plan and its limits
+//! relink workspace-trust WORKSPACE
+//!                             end a workspace's probation now: its links
+//!                             redirect directly and it gets the ordinary
+//!                             hourly link limit; audited
 //! ```
 //!
 //! Configuration is read from the environment:
@@ -106,6 +110,9 @@
 //! | `RELINK_ABUSE_POW_BITS` | `18` | Leading zero bits the proof of work of an abuse report needs (0 to 28): about 2^bits SHA-256 hashes, a second or two in a browser |
 //! | `RELINK_ABUSE_REPORTS_PER_HOUR` | `30` | Abuse reports accepted per client address and hour, in bursts of up to 10 (1 to 1000000) |
 //! | `RELINK_MODERATION_TOKEN` | unset | Shared secret (32+ characters) of the moderation API (`/v1/moderation/...`): the queue of reported links, takedowns, dismissals and restores; unset disables those routes |
+//! | `RELINK_VELOCITY_LINKS_PER_HOUR` | `0` | Links a workspace may create in any hour, counted in one-minute steps across instances, the API and imports (0 for no limit, up to 10000000); over it creation is refused with `velocity_exceeded` (429) and `Retry-After` |
+//! | `RELINK_PROBATION_DAYS` | `0` | Days a new workspace is on probation (0 to 365; 0 for none): its links answer visits with a page that shows where they go and asks to continue, and it gets the probation limit below, until the days pass or `relink workspace-trust` |
+//! | `RELINK_PROBATION_LINKS_PER_HOUR` | `100` | The hourly link limit of a workspace on probation, never looser than `RELINK_VELOCITY_LINKS_PER_HOUR` (0 for none beyond that) |
 //! | `RELINK_API_RATE` / `RELINK_API_BURST` | `10` / `20` | Per-key token bucket for the API |
 //! | `RELINK_AUTH_LOOKUP_RATE` | `200` | Database lookups per second for API keys not in the auth cache; excess callers get 429 |
 //! | `RELINK_AUTH_LOOKUP_RATE_PER_IP` | `5` | The same per client address (burst twice that) |
@@ -154,7 +161,7 @@ const USAGE: &str = "usage: relink [serve | migrate | create-key OWNER [NAME] [-
                      | audit-verify [--workspace ID] [--anchors WORKSPACE:SEQ:HASH,...] \
                      | plan-set NAME [--links N|unlimited] [--monthly-clicks N|unlimited] \
                        [--domains N|unlimited] \
-                     | plan-assign WORKSPACE PLAN | plan-list]";
+                     | plan-assign WORKSPACE PLAN | plan-list | workspace-trust WORKSPACE]";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -172,6 +179,7 @@ async fn main() -> ExitCode {
         ["plan-set", rest @ ..] => plan_set(rest).await,
         ["plan-assign", rest @ ..] => plan_assign(rest).await,
         ["plan-list"] => plan_list().await,
+        ["workspace-trust", rest @ ..] => workspace_trust(rest).await,
         ["-h" | "--help" | "help"] => {
             println!("{USAGE}");
             Ok(())
@@ -366,6 +374,26 @@ async fn plan_assign(args: &[&str]) -> Result<(), String> {
         args.workspace_id,
         describe_plan(&new),
         old.name
+    );
+    Ok(())
+}
+
+async fn workspace_trust(args: &[&str]) -> Result<(), String> {
+    let id =
+        relink_server::cli::parse_workspace_trust(args).map_err(|e| format!("{e}\n{USAGE}"))?;
+    let (_, db) = prepare().await?;
+    let trusted = db
+        .trust_workspace(id, &Actor::cli())
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("workspace {id} does not exist"))?;
+    println!(
+        "workspace={id} trusted_at={} newly_trusted={} links_released={}",
+        trusted
+            .trusted_at
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        trusted.newly,
+        trusted.links
     );
     Ok(())
 }

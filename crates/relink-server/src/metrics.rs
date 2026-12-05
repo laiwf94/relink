@@ -107,10 +107,13 @@ pub enum Outcome {
     GateLocked,
     /// The warning page of a link taken down after an abuse report.
     TakenDown,
+    /// A redirect from a workspace on probation, answered with the page
+    /// that shows where it goes.
+    Probation,
 }
 
 impl Outcome {
-    const ALL: [Outcome; 16] = [
+    const ALL: [Outcome; 17] = [
         Outcome::Redirect,
         Outcome::Fallback,
         Outcome::NotFound,
@@ -127,6 +130,7 @@ impl Outcome {
         Outcome::GateRejected,
         Outcome::GateLocked,
         Outcome::TakenDown,
+        Outcome::Probation,
     ];
     fn label(self) -> &'static str {
         match self {
@@ -146,6 +150,7 @@ impl Outcome {
             Outcome::GateRejected => "gate_rejected",
             Outcome::GateLocked => "gate_locked",
             Outcome::TakenDown => "taken_down",
+            Outcome::Probation => "probation",
         }
     }
 }
@@ -416,6 +421,10 @@ pub struct Metrics {
     pub reputation_checks: Counter,
     pub reputation_blocked: Counter,
     pub lookalike_flagged: Counter,
+    /// Links refused by a workspace's hourly limit (src/velocity.rs), and
+    /// of them those under the stricter limit of probation.
+    pub velocity_exceeded: Counter,
+    pub velocity_exceeded_probation: Counter,
     pub chain_link_hops: Counter,
     pub chain_redirect_hops: Counter,
     pub chain_unresolved: Counter,
@@ -501,6 +510,8 @@ impl Default for Metrics {
             reputation_checks: Counter::default(),
             reputation_blocked: Counter::default(),
             lookalike_flagged: Counter::default(),
+            velocity_exceeded: Counter::default(),
+            velocity_exceeded_probation: Counter::default(),
             abuse_challenges: Counter::default(),
             abuse_reports: Counter::default(),
             abuse_refused: Counter::default(),
@@ -522,6 +533,13 @@ impl Metrics {
     /// Counts a request refused because the workspace is at a plan limit.
     pub fn quota_exceeded(&self, kind: QuotaKind) {
         self.quotas[kind as usize].inc();
+    }
+    /// Counts a link refused by the hourly limit.
+    pub fn velocity_exceeded(&self, v: &crate::velocity::VelocityExceeded) {
+        self.velocity_exceeded.inc();
+        if v.probation {
+            self.velocity_exceeded_probation.inc();
+        }
     }
     pub fn quota_exceeded_count(&self, kind: QuotaKind) -> u64 {
         self.quotas[kind as usize].get()
@@ -629,7 +647,7 @@ impl Metrics {
             .iter()
             .map(|k| (k.as_str(), self.quota_exceeded_count(*k))),
         );
-        let counters: [(&str, &str, u64); 70] = [
+        let counters: [(&str, &str, u64); 72] = [
             (
                 "relink_kv_writes_total",
                 "Link and domain records written to Workers KV.",
@@ -774,6 +792,16 @@ impl Metrics {
                 "relink_lookalike_flagged_total",
                 "Link URLs written whose host looks like a protected brand's.",
                 self.lookalike_flagged.get(),
+            ),
+            (
+                "relink_velocity_exceeded_total",
+                "Links refused because their workspace created as many as it may in an hour.",
+                self.velocity_exceeded.get(),
+            ),
+            (
+                "relink_velocity_exceeded_probation_total",
+                "Of those, links refused under the stricter limit of a workspace on probation.",
+                self.velocity_exceeded_probation.get(),
             ),
             (
                 "relink_chain_link_hops_total",

@@ -108,6 +108,17 @@ impl ApiError {
     pub fn quota_exceeded(message: impl Into<String>) -> ApiError {
         ApiError::new(StatusCode::FORBIDDEN, "quota_exceeded", message)
     }
+    /// A link refused by the workspace's hourly limit (src/velocity.rs).
+    pub fn velocity_exceeded(v: &crate::velocity::VelocityExceeded) -> ApiError {
+        ApiError {
+            retry_after: Some(v.retry_after),
+            ..ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "velocity_exceeded",
+                v.to_string(),
+            )
+        }
+    }
     pub fn not_found() -> ApiError {
         ApiError::new(StatusCode::NOT_FOUND, "not_found", "no such resource")
     }
@@ -206,6 +217,7 @@ impl From<DbError> for ApiError {
                 ApiError::internal()
             }
             DbError::Quota(q) => ApiError::quota_exceeded(q.to_string()),
+            DbError::Velocity(v) => ApiError::velocity_exceeded(&v),
             DbError::Invalid(m) => ApiError::invalid(m),
             DbError::Precondition(m) => ApiError::failed_precondition(m),
             DbError::Missing(m) => ApiError::not_found_msg(m),
@@ -648,6 +660,11 @@ pub struct LinkView {
     /// `null` while it is live. Visitors get a warning page instead of the
     /// redirect, and only the operator can lift it.
     pub takedown: Option<crate::abuse::TakedownView>,
+    /// Until when visitors are shown where the link goes and asked to
+    /// continue, because it was created while its workspace was new
+    /// (src/velocity.rs); `null` once that has ended or when it never
+    /// applied.
+    pub probation_until: Option<DateTime<Utc>>,
     /// The link's current version (`GET /v1/links/{code}/versions`).
     pub version: i32,
     pub created_at: DateTime<Utc>,
@@ -697,6 +714,10 @@ impl LinkView {
             tags: link.tags.clone(),
             folder: link.folder.clone(),
             takedown: crate::abuse::TakedownView::of(link),
+            probation_until: link
+                .probation_until_ms
+                .filter(|_| link.on_probation(crate::util::now_ms()))
+                .and_then(DateTime::from_timestamp_millis),
             version: link.version,
             created_at: link.created_at,
             updated_at: link.updated_at,
@@ -1146,10 +1167,10 @@ pub async fn create_link(
         .tenant(&app.db)
         .insert_link(&new, app.cfg.code_length)
         .await
-        .inspect_err(|e| {
-            if let DbError::Quota(q) = e {
-                app.metrics.quota_exceeded(q.kind);
-            }
+        .inspect_err(|e| match e {
+            DbError::Quota(q) => app.metrics.quota_exceeded(q.kind),
+            DbError::Velocity(v) => app.metrics.velocity_exceeded(v),
+            _ => {}
         })?;
     // The code may be cached as "not found" here; other instances hear
     // about it through the change notification sent with the insert.
