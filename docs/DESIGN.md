@@ -2767,6 +2767,86 @@ nothing. A trigger refuses any change to `probation_until` from a tenant
 transaction, and `trusted_at` is outside the columns a tenant may update,
 so no workspace can lift its own probation; it can only read it.
 
+## Click anomalies
+
+Blocklists, reports and velocity limits look at links. Click fraud looks
+like traffic: a script or a paid click farm sends one link a burst of
+visits to inflate a campaign's numbers or to drain an advertiser's budget,
+or one client fetches a link again and again. The flusher scores every
+link's clicks as they arrive (`RateTracker` in `src/clicks.rs`) and the
+analytics API reports what it flagged; nothing is blocked or dropped, and
+the counts stay as they were.
+
+**The baseline.** Each link the instance sees keeps its clicks per minute:
+the open minute's count, and the mean and variance of the closed minutes,
+idle ones included, weighted exponentially with a time constant of an hour
+(the first sixty minutes weigh equally, so the first minutes are averaged
+exactly rather than biased toward zero). Idle stretches are folded in
+closed form: `n` empty minutes take the mean `m` to `m·qⁿ` and the variance
+`v` to `qⁿ(v + m²(1 − qⁿ))`, with `q = 1 − 1/60`, so a link that is quiet
+for a day costs one step when it is clicked again. Bot clicks (the device
+class `bot`) are left out: they are already counted apart.
+
+**The score.** When a minute closes, on the link's next click or at the
+next flush once the minute is over, its `k` clicks are compared with the
+baseline as a quasi-Poisson count: expected `λ` = the mean (at least 1),
+dispersion `d` = variance over mean (between 1 and 25), and the score is
+`(k ln(k/λ) − k + λ) / (d ln 10)`, which is `−log₁₀` of the Chernoff bound
+on the chance of at least `k` clicks if the baseline held. A score of 6
+means fewer than one minute in a million would be that busy; scores are
+capped at 99. A minute is flagged for its **rate** when it has at least
+`RELINK_CLICK_ANOMALY_MIN_CLICKS` clicks (20) and a score of at least
+`RELINK_CLICK_ANOMALY_SCORE` (6), once the link has 15 minutes of history:
+an instance that just started knows nothing, and a link that is steady at
+500 clicks a minute must not be flagged by every deploy. A minute is
+flagged for **repeats** at once, history or not, when one visitor
+fingerprint (the in-memory hash of address and User-Agent, never stored)
+made at least `RELINK_CLICK_ANOMALY_MIN_CLICKS` of its clicks. Four
+Misra–Gries counters per link find any visitor with more than a fifth of
+the minute's clicks and count them low by at most a fifth, so a repeat flag
+is never raised by mistake. A flagged minute teaches the baseline at most
+four deviations above it, so one burst cannot hide the next for an hour,
+while a lasting rise still becomes the new normal.
+
+In the unit tests, over 200 seeds of three days of Poisson traffic swinging
+between 2 and 40 clicks a minute, no minute was flagged; bursts of 200
+clicks against a baseline of 5, ten minutes apart, were both flagged every
+time; and a link that rose for good from 5 to 60 clicks a minute stopped
+being flagged within 12 minutes.
+
+**Storage.** Flagged minutes are merged per link and UTC hour and written
+with the click batch, in the same transaction and under the same replay
+key, to `click_anomalies` (migration 0030): the highest score, the clicks
+of the flagged minutes and what their baselines expected, the minutes
+flagged for rate and for repeats, and the most clicks one visitor made in a
+minute. Rows from several instances, or from later batches, merge
+(`GREATEST` for the score and the peak, sums for the rest), and they expire
+with the hourly rollups (`RELINK_CLICK_HOURLY_RETENTION_DAYS`). Tenants
+read their own rows under row-level security and write none.
+
+**Reading them.** `GET /v1/analytics` reports, for the query's links and
+period, `flagged_hours` (how many link-hours were flagged) and `anomalies`,
+the 100 with the highest scores (link, hour, score, clicks, expected,
+`rate_minutes`, `repeat_minutes`, `peak_visitor_clicks`), and marks each
+point of the series, and of each link's group, with the highest
+`anomaly_score` of an hour within it. The link filter narrows them; the
+country, device and referrer filters do not, since scores are per link.
+The rows read count against `RELINK_ANALYTICS_MAX_ROWS` like any other.
+`relink_click_anomalies_rate_total` and `relink_click_anomalies_repeat_total`
+count flagged minutes as they happen.
+
+**Cost and limits.** A link's state is 56 bytes, 64 with its key, and at
+most `RELINK_CLICK_ANOMALY_LINKS` links are held (50,000 by default, about
+3 MB; 0 turns scoring off); a link whose baseline has decayed below 0.01
+clicks a minute is forgotten, and clicks of links beyond the limit are
+counted in `relink_click_anomaly_untracked_total`. `relink_click_anomaly_links`
+is the number held. On the benchmark machine (a 2.3 GHz Xeon), absorbing
+two million clicks over 10,000 links took 666 ns a click without scoring
+and 719 ns with it, all of it on the flusher task, never on the redirect
+path. Each instance scores the clicks it receives: behind a balancer that
+spreads a link's visitors over several instances, each sees a share of
+every burst and flags it with a correspondingly lower score.
+
 ## Health checks and SSRF
 
 The worker claims due links with `FOR NO KEY UPDATE SKIP LOCKED`, so several

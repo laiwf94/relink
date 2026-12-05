@@ -313,6 +313,8 @@ pub struct Gauges {
     pub live_streams: usize,
     /// Blocklist hash prefixes held in memory (src/reputation.rs).
     pub reputation_prefixes: usize,
+    /// Links whose click rate is scored (src/clicks.rs).
+    pub anomaly_links: usize,
 }
 
 /// Every metric the service exports.
@@ -438,8 +440,16 @@ pub struct Metrics {
     pub takedowns: Counter,
     pub takedowns_automatic: Counter,
     pub takedowns_lifted: Counter,
+    /// Minutes flagged by click-fraud scoring (src/clicks.rs) for their
+    /// rate and for one visitor's repeats, and clicks not scored because
+    /// the tracker held as many links as it may.
+    pub anomalies_rate: Counter,
+    pub anomalies_repeat: Counter,
+    pub anomaly_untracked: Counter,
     /// Gauge: aggregated click rows held by the flusher.
     pub backlog: AtomicU64,
+    /// Gauge: links whose click rate is scored.
+    pub anomaly_links: AtomicU64,
 }
 
 impl Default for Metrics {
@@ -524,7 +534,11 @@ impl Default for Metrics {
             chain_cut: Counter::default(),
             live_relay_dropped: Counter::default(),
             live_refused: Counter::default(),
+            anomalies_rate: Counter::default(),
+            anomalies_repeat: Counter::default(),
+            anomaly_untracked: Counter::default(),
             backlog: AtomicU64::new(0),
+            anomaly_links: AtomicU64::new(0),
         }
     }
 }
@@ -647,7 +661,7 @@ impl Metrics {
             .iter()
             .map(|k| (k.as_str(), self.quota_exceeded_count(*k))),
         );
-        let counters: [(&str, &str, u64); 72] = [
+        let counters: [(&str, &str, u64); 75] = [
             (
                 "relink_kv_writes_total",
                 "Link and domain records written to Workers KV.",
@@ -884,6 +898,21 @@ impl Metrics {
                 self.events_dropped.get(),
             ),
             (
+                "relink_click_anomalies_rate_total",
+                "Link-minutes flagged by click-fraud scoring for a click rate far above the link's baseline.",
+                self.anomalies_rate.get(),
+            ),
+            (
+                "relink_click_anomalies_repeat_total",
+                "Link-minutes flagged by click-fraud scoring because one visitor clicked again and again.",
+                self.anomalies_repeat.get(),
+            ),
+            (
+                "relink_click_anomaly_untracked_total",
+                "Clicks not scored for anomalies because the tracker held RELINK_CLICK_ANOMALY_LINKS links.",
+                self.anomaly_untracked.get(),
+            ),
+            (
                 "relink_click_batches_replayed_total",
                 "Click batches retried after a lost acknowledgement and found already committed.",
                 self.batches_replayed.get(),
@@ -1015,7 +1044,7 @@ impl Metrics {
                 "# HELP {name} {help}\n# TYPE {name} counter\n{name} {value}"
             );
         }
-        let gauges: [(&str, &str, u64); 10] = [
+        let gauges: [(&str, &str, u64); 11] = [
             (
                 "relink_click_queue_depth",
                 "Clicks waiting in the in-memory queue.",
@@ -1066,6 +1095,11 @@ impl Metrics {
                 "Blocklist hash prefixes held in memory, 4 bytes each.",
                 g.reputation_prefixes as u64,
             ),
+            (
+                "relink_click_anomaly_links",
+                "Links whose click rate is scored for anomalies, 64 bytes each.",
+                g.anomaly_links as u64,
+            ),
         ];
         for (name, help, value) in gauges {
             let _ = writeln!(
@@ -1106,6 +1140,7 @@ mod tests {
             tls_certificates: 2,
             live_streams: 4,
             reputation_prefixes: 5,
+            anomaly_links: 6,
         }
     }
 
@@ -1143,6 +1178,7 @@ mod tests {
             "relink_health_probes_total{result=\"blocked\"} 1",
             "relink_click_queue_depth 3",
             "relink_cache_entries 7",
+            "relink_click_anomaly_links 6",
             "relink_redirect_requests_total 1",
             "# TYPE relink_redirect_duration_seconds histogram",
         ] {

@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use common::{TestDb, admin_url, config, new_link_for};
 use relink_server::classify::Device;
-use relink_server::clicks::{ClickEvent, FLUSH_CHUNK, FlushConfig, Flusher};
+use relink_server::clicks::{AnomalyConfig, ClickEvent, FLUSH_CHUNK, FlushConfig, Flusher};
 use relink_server::metrics::Metrics;
 use relink_server::server::{migrate_with_retry, open_db};
 use relink_server::store::Db;
@@ -36,6 +36,7 @@ fn flush_cfg() -> FlushConfig {
         max_backlog: 1_000_000,
         max_events: 1_000_000,
         max_backoff: Duration::from_secs(1),
+        anomaly: AnomalyConfig::default(),
     }
 }
 

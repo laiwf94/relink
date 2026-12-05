@@ -194,6 +194,7 @@ impl App {
             tls_certificates: self.tls.as_ref().map_or(0, |t| t.store.len()),
             live_streams: self.live.streams(),
             reputation_prefixes: self.reputation.prefixes().len(),
+            anomaly_links: self.metrics.anomaly_links.load(Ordering::Relaxed) as usize,
         }
     }
 

@@ -20,6 +20,11 @@
 //! `include_bots=true`; sketches never hold bots, so `visitors` are people
 //! either way.
 //!
+//! Link-hours flagged by click-fraud scoring (`click_anomalies`, written
+//! by the flusher, src/clicks.rs) are reported for the query's links and
+//! period: their count, the highest-scoring ones, and on each point of the
+//! series the highest score of an hour within it.
+//!
 //! Every query has a cost limit: the rollup rows and sketches it reads,
 //! together, may not exceed `RELINK_ANALYTICS_MAX_ROWS`. The scan is a
 //! `LIMIT`ed, materialised CTE, so the database never reads more than one
@@ -539,6 +544,33 @@ pub struct Point {
     pub clicks: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub visitors: Option<u64>,
+    /// The highest click-anomaly score of an hour within the point, for the
+    /// links of the query (or of the group); absent when none was flagged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anomaly_score: Option<f32>,
+}
+
+/// Most flagged hours listed in a report.
+pub const MAX_ANOMALIES: usize = 100;
+
+/// One link and UTC hour flagged by click-fraud scoring (src/clicks.rs).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Anomaly {
+    /// The link, as `code` or `host/code`.
+    pub link: String,
+    pub hour: DateTime<Utc>,
+    /// The highest score of the hour's flagged minutes: `-log10` of a bound
+    /// on the chance of that many clicks under the link's baseline.
+    pub score: f32,
+    /// Clicks in the flagged minutes, and what the baseline expected.
+    pub clicks: i64,
+    pub expected: f32,
+    /// Minutes flagged for their click rate, and because one visitor
+    /// clicked at least `RELINK_CLICK_ANOMALY_MIN_CLICKS` times.
+    pub rate_minutes: i32,
+    pub repeat_minutes: i32,
+    /// The most clicks one visitor made in one flagged minute.
+    pub peak_visitor_clicks: i32,
 }
 
 /// One of the top groups.
@@ -581,6 +613,12 @@ pub struct Report {
     /// The top groups by clicks, most first (ties in byte order of the
     /// key); empty without `group_by`.
     pub groups: Vec<Group>,
+    /// Link-hours of the period flagged by click-fraud scoring, for the
+    /// query's links: how many, and the [`MAX_ANOMALIES`] with the highest
+    /// scores (ties by hour, then link). Not narrowed by the country,
+    /// device or referrer filters; kept as long as the hourly rollups.
+    pub flagged_hours: u64,
+    pub anomalies: Vec<Anomaly>,
 }
 
 /// Why a query was not answered.
@@ -899,6 +937,46 @@ fn estimate(h: &Hll) -> u64 {
     h.count()
 }
 
+/// The start of the point of `buckets` (sorted, as [`buckets`] returns
+/// them) that holds `t`.
+fn point_of(buckets: &[DateTime<Utc>], t: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let i = buckets.partition_point(|b| *b <= t);
+    i.checked_sub(1).map(|i| buckets[i])
+}
+
+/// A stored `click_anomalies` row.
+struct AnomalyRead {
+    link: i64,
+    hour: DateTime<Utc>,
+    score: f32,
+    clicks: i64,
+    expected: f32,
+    rate_minutes: i32,
+    repeat_minutes: i32,
+    peak_visitor_clicks: i32,
+}
+
+/// The flagged hours of the period for the query's links, best first;
+/// reading more than `limit` rows is refused. Row-level security limits
+/// the rows to the workspace.
+fn anomalies_sql(q: &Query, link_ids: &Option<Vec<i64>>, limit: i64) -> QueryBuilder<Postgres> {
+    let mut qb = QueryBuilder::new(
+        "SELECT a.link_id, a.hour, a.score, a.clicks, a.expected, a.rate_minutes, \
+         a.repeat_minutes, a.peak_visitor_clicks FROM click_anomalies a WHERE a.hour >= ",
+    );
+    qb.push_bind(q.from);
+    qb.push(" AND a.hour < ");
+    qb.push_bind(q.to);
+    if let Some(ids) = link_ids {
+        qb.push(" AND a.link_id = ANY(");
+        qb.push_bind(ids.clone());
+        qb.push(")");
+    }
+    qb.push(" ORDER BY a.score DESC, a.hour, a.link_id LIMIT ");
+    qb.push_bind(limit);
+    qb
+}
+
 /// A top group's clicks: in the period, in the compared period, and per
 /// point (`None` for `granularity=all`).
 #[derive(Default)]
@@ -1031,12 +1109,57 @@ pub async fn run(
             None
         };
 
-        let names = if q.group_by.contains(&Dimension::Link) {
-            link_names(&mut tx, ranked.iter().filter_map(|(k, _)| k.link).collect()).await?
-        } else {
+        let remaining = max_rows - scanned;
+        let limit = i64::try_from(remaining).unwrap_or(i64::MAX - 1) + 1;
+        let rows = anomalies_sql(q, &link_ids, limit)
+            .build()
+            .fetch_all(&mut *tx)
+            .await?;
+        if rows.len() as u64 > remaining {
+            return Err(QueryError::TooExpensive { max_rows });
+        }
+        scanned += rows.len() as u64;
+        let flagged = rows
+            .iter()
+            .map(|r| {
+                Ok(AnomalyRead {
+                    link: r.try_get("link_id")?,
+                    hour: r.try_get("hour")?,
+                    score: r.try_get("score")?,
+                    clicks: r.try_get("clicks")?,
+                    expected: r.try_get("expected")?,
+                    rate_minutes: r.try_get("rate_minutes")?,
+                    repeat_minutes: r.try_get("repeat_minutes")?,
+                    peak_visitor_clicks: r.try_get("peak_visitor_clicks")?,
+                })
+            })
+            .collect::<Result<Vec<AnomalyRead>, sqlx::Error>>()?;
+
+        let mut named: Vec<i64> = flagged.iter().take(MAX_ANOMALIES).map(|a| a.link).collect();
+        if q.group_by.contains(&Dimension::Link) {
+            named.extend(ranked.iter().filter_map(|(k, _)| k.link));
+        }
+        named.sort_unstable();
+        named.dedup();
+        let names = if named.is_empty() {
             HashMap::new()
+        } else {
+            link_names(&mut tx, named).await?
         };
         tx.commit().await?;
+
+        // The highest score per point, overall and per link.
+        let buckets = q.buckets();
+        let mut point_scores: HashMap<DateTime<Utc>, f32> = HashMap::new();
+        let mut link_scores: HashMap<(i64, DateTime<Utc>), f32> = HashMap::new();
+        for a in &flagged {
+            if let Some(p) = point_of(&buckets, a.hour) {
+                let s = point_scores.entry(p).or_insert(0.0);
+                *s = s.max(a.score);
+                let s = link_scores.entry((a.link, p)).or_insert(0.0);
+                *s = s.max(a.score);
+            }
+        }
 
         let total_visitors = visitors.as_ref().map(|v| estimate(&v.total));
         let series = q
@@ -1046,6 +1169,7 @@ pub async fn run(
                 let key = (q.granularity != Granularity::All).then_some(b);
                 Point {
                     t: b,
+                    anomaly_score: point_scores.get(&b).copied(),
                     clicks: per_point.get(&key).copied().unwrap_or(0),
                     visitors: visitors.as_ref().map(|v| {
                         if q.granularity == Granularity::All {
@@ -1099,6 +1223,10 @@ pub async fn run(
                                     t,
                                     clicks,
                                     visitors: None,
+                                    anomaly_score: k.link.and_then(|id| {
+                                        point_of(&buckets, t)
+                                            .and_then(|p| link_scores.get(&(id, p)).copied())
+                                    }),
                                 })
                             })
                             .collect()
@@ -1120,6 +1248,21 @@ pub async fn run(
             },
             series,
             groups,
+            flagged_hours: flagged.len() as u64,
+            anomalies: flagged
+                .into_iter()
+                .take(MAX_ANOMALIES)
+                .map(|a| Anomaly {
+                    link: names.get(&a.link).cloned().unwrap_or_default(),
+                    hour: a.hour,
+                    score: a.score,
+                    clicks: a.clicks,
+                    expected: a.expected,
+                    rate_minutes: a.rate_minutes,
+                    repeat_minutes: a.repeat_minutes,
+                    peak_visitor_clicks: a.peak_visitor_clicks,
+                })
+                .collect(),
         })
     };
     match db.timed(async { Ok::<_, sqlx::Error>(work.await) }).await {

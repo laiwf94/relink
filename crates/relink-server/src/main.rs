@@ -65,6 +65,9 @@
 //! | `RELINK_CLICK_BATCH` | `5000` | Clicks that trigger an early flush |
 //! | `RELINK_CLICK_BACKLOG` | `200000` | Aggregated rows kept in memory while the database is down |
 //! | `RELINK_CLICK_EVENT_BACKLOG` | `200000` | Raw click events kept in memory while the database is down; past it a click still reaches every rollup and only its raw event is dropped (0 turns raw events off) |
+//! | `RELINK_CLICK_ANOMALY_SCORE` | `6` | Click-fraud score (−log₁₀ of a tail bound, 1 to 99) at which a minute's click rate is flagged |
+//! | `RELINK_CLICK_ANOMALY_MIN_CLICKS` | `20` | Fewest clicks in a minute flagged for their rate, and fewest clicks of one visitor in a minute flagged as repeats |
+//! | `RELINK_CLICK_ANOMALY_LINKS` | `50000` | Most links whose click rate is scored at once, 64 bytes each (0 turns scoring off) |
 //! | `RELINK_LEASE_MAX` | `100` | Largest click lease for max-click links |
 //! | `RELINK_HEALTH_ENABLED` | `true` | Run the destination health worker |
 //! | `RELINK_HEALTH_INTERVAL_S` | `300` | Seconds between checks of one link |

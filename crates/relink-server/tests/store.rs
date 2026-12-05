@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use relink_server::classify::Device;
-use relink_server::clicks::{ClickEvent, FlushConfig, Flusher};
+use relink_server::clicks::{AnomalyConfig, ClickEvent, FlushConfig, Flusher};
 use relink_server::metrics::Metrics;
 use relink_server::util::{now_ms, utc_day};
 
@@ -420,6 +420,7 @@ fn flush_cfg() -> FlushConfig {
         max_backlog: 1_000_000,
         max_events: 1_000_000,
         max_backoff: Duration::from_secs(1),
+        anomaly: AnomalyConfig::default(),
     }
 }
 

@@ -633,6 +633,119 @@ pub struct FlushBatch {
     pub hour_sketches: Vec<(i64, i32, Hll)>,
     /// Visitor sketches to merge into `visitor_sketch_daily`, by (link, day).
     pub day_sketches: Vec<(i64, i32, Hll)>,
+    /// Minutes flagged by click-fraud scoring, merged by (link, hour), for
+    /// `click_anomalies`.
+    pub anomalies: Vec<AnomalyRow>,
+}
+
+/// The minutes of one link and hour flagged by click-fraud scoring
+/// (`crate::clicks::RateTracker`), as merged into `click_anomalies`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnomalyRow {
+    pub link_id: i64,
+    /// UTC hours since the Unix epoch.
+    pub hour: i32,
+    /// The highest score of the flagged minutes.
+    pub score: f32,
+    /// Clicks in the flagged minutes, and what their baselines expected.
+    pub clicks: i64,
+    pub expected: f32,
+    /// Minutes flagged for their rate, and for one visitor's repeats.
+    pub rate_minutes: i32,
+    pub repeat_minutes: i32,
+    /// The most clicks one visitor made in one flagged minute.
+    pub peak_visitor_clicks: i32,
+}
+
+impl AnomalyRow {
+    pub fn empty(link_id: i64, hour: i32) -> AnomalyRow {
+        AnomalyRow {
+            link_id,
+            hour,
+            score: 0.0,
+            clicks: 0,
+            expected: 0.0,
+            rate_minutes: 0,
+            repeat_minutes: 0,
+            peak_visitor_clicks: 0,
+        }
+    }
+
+    /// Adds one flagged minute.
+    pub fn add(&mut self, f: &crate::clicks::Flag) {
+        self.score = self.score.max(f.score as f32);
+        self.clicks += i64::from(f.clicks);
+        self.expected += f.expected as f32;
+        self.rate_minutes += i32::from(f.rate);
+        self.repeat_minutes += i32::from(f.repeat);
+        self.peak_visitor_clicks = self
+            .peak_visitor_clicks
+            .max(i32::try_from(f.top_visitor).unwrap_or(i32::MAX));
+    }
+}
+
+/// [`AnomalyRow`]s as columns for UNNEST.
+struct AnomalyColumns {
+    ids: Vec<i64>,
+    hours: Vec<DateTime<Utc>>,
+    scores: Vec<f32>,
+    clicks: Vec<i64>,
+    expected: Vec<f32>,
+    rate_minutes: Vec<i32>,
+    repeat_minutes: Vec<i32>,
+    peaks: Vec<i32>,
+}
+
+impl AnomalyColumns {
+    fn new(rows: &[AnomalyRow]) -> AnomalyColumns {
+        AnomalyColumns {
+            ids: rows.iter().map(|r| r.link_id).collect(),
+            hours: rows.iter().map(|r| hour_to_time(r.hour)).collect(),
+            scores: rows.iter().map(|r| r.score).collect(),
+            clicks: rows.iter().map(|r| r.clicks).collect(),
+            expected: rows.iter().map(|r| r.expected).collect(),
+            rate_minutes: rows.iter().map(|r| r.rate_minutes).collect(),
+            repeat_minutes: rows.iter().map(|r| r.repeat_minutes).collect(),
+            peaks: rows.iter().map(|r| r.peak_visitor_clicks).collect(),
+        }
+    }
+
+    /// Merges the rows into the stored ones of the same link and hour,
+    /// written by this instance's earlier batches or by other instances.
+    /// Rows in key order, so concurrent flushers lock them in the same
+    /// order.
+    async fn write(&self, tx: &mut Transaction<'_, Postgres>) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO click_anomalies (link_id, workspace_id, hour, score, clicks, expected,
+                                          rate_minutes, repeat_minutes, peak_visitor_clicks)
+             SELECT u.link_id, l.workspace_id, u.hour, u.score, u.clicks, u.expected,
+                    u.rate_minutes, u.repeat_minutes, u.peak
+               FROM UNNEST($1::bigint[], $2::timestamptz[], $3::real[], $4::bigint[], $5::real[],
+                           $6::integer[], $7::integer[], $8::integer[])
+                    AS u(link_id, hour, score, clicks, expected, rate_minutes, repeat_minutes, peak)
+               JOIN links l ON l.id = u.link_id
+              ORDER BY 1, 3
+             ON CONFLICT (link_id, hour) DO UPDATE SET
+                score = GREATEST(click_anomalies.score, EXCLUDED.score),
+                clicks = click_anomalies.clicks + EXCLUDED.clicks,
+                expected = click_anomalies.expected + EXCLUDED.expected,
+                rate_minutes = click_anomalies.rate_minutes + EXCLUDED.rate_minutes,
+                repeat_minutes = click_anomalies.repeat_minutes + EXCLUDED.repeat_minutes,
+                peak_visitor_clicks = GREATEST(click_anomalies.peak_visitor_clicks,
+                                               EXCLUDED.peak_visitor_clicks)",
+        )
+        .bind(&self.ids)
+        .bind(&self.hours)
+        .bind(&self.scores)
+        .bind(&self.clicks)
+        .bind(&self.expected)
+        .bind(&self.rate_minutes)
+        .bind(&self.repeat_minutes)
+        .bind(&self.peaks)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
 }
 
 impl FlushBatch {
@@ -648,7 +761,7 @@ impl FlushBatch {
 
     /// Rows this batch holds, as counted against the flusher's backlog.
     pub fn size(&self) -> usize {
-        self.hourly.len().max(self.daily.len()) + self.visitors.len()
+        self.hourly.len().max(self.daily.len()) + self.visitors.len() + self.anomalies.len()
     }
 }
 
@@ -1657,6 +1770,7 @@ impl Db {
         let v_days: Vec<NaiveDate> = batch.visitors.iter().map(|v| day_to_date(v.1)).collect();
         let v_hashes: Vec<Vec<u8>> = batch.visitors.iter().map(|v| v.2.to_vec()).collect();
         let events = EventColumns::new(&batch.events);
+        let anomalies = AnomalyColumns::new(&batch.anomalies);
 
         let run = || async {
             let mut tx = self.begin().await?;
@@ -1696,6 +1810,9 @@ impl Db {
             }
             merge_sketches(&mut tx, SketchTable::Hourly, &batch.hour_sketches).await?;
             merge_sketches(&mut tx, SketchTable::Daily, &batch.day_sketches).await?;
+            if !anomalies.ids.is_empty() {
+                anomalies.write(&mut tx).await?;
+            }
             tx.commit().await?;
             Ok(Applied::Written)
         };
@@ -1708,10 +1825,10 @@ impl Db {
         }
     }
 
-    /// Housekeeping for the rollups: deletes hourly rows and sketches older
-    /// than `hourly_retention_days` before `now_ms`, and replay keys older
-    /// than [`BATCH_KEY_RETENTION`], at most `limit` rows per table per call
-    /// so one run never holds locks for long. Returns the rows deleted.
+    /// Housekeeping for the rollups: deletes hourly rows, sketches and
+    /// click anomalies older than `hourly_retention_days` before `now_ms`,
+    /// and replay keys older than [`BATCH_KEY_RETENTION`], at most `limit`
+    /// rows per table per call so one run never holds locks for long. Returns the rows deleted.
     pub async fn maintain_rollups(
         &self,
         now_ms: i64,
@@ -1731,6 +1848,11 @@ impl Db {
                 (
                     "DELETE FROM visitor_sketch_hourly WHERE ctid = ANY (ARRAY(
                          SELECT ctid FROM visitor_sketch_hourly WHERE hour < $1 LIMIT $2))",
+                    hour_cutoff,
+                ),
+                (
+                    "DELETE FROM click_anomalies WHERE ctid = ANY (ARRAY(
+                         SELECT ctid FROM click_anomalies WHERE hour < $1 LIMIT $2))",
                     hour_cutoff,
                 ),
                 (

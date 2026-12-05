@@ -731,3 +731,173 @@ async fn bots_are_left_out_unless_included() {
     assert_eq!(flags, [bot.clone(), bot.clone(), bot, human.clone(), human]);
     h.shutdown().await;
 }
+
+/// Writes one flagged link-hour, as the flusher merges it.
+async fn insert_anomaly(
+    h: &Harness,
+    link: (i64, i64),
+    hour: DateTime<Utc>,
+    score: f32,
+    rate_minutes: i32,
+    repeat_minutes: i32,
+) {
+    sqlx::query(
+        "INSERT INTO click_anomalies (link_id, workspace_id, hour, score, clicks, expected,
+                                      rate_minutes, repeat_minutes, peak_visitor_clicks)
+         VALUES ($1, $2, $3, $4, 300, 4.5, $5, $6, 25)",
+    )
+    .bind(link.0)
+    .bind(link.1)
+    .bind(hour)
+    .bind(score)
+    .bind(rate_minutes)
+    .bind(repeat_minutes)
+    .execute(h.store.pool())
+    .await
+    .unwrap();
+}
+
+/// Link-hours flagged by click-fraud scoring are reported with the
+/// period's analytics: the highest scores first with their link's name,
+/// counted against the cost limit, marked on the points of the series and
+/// of each link's group, narrowed by the link filter but not by the other
+/// filters, and only the workspace's own.
+#[tokio::test]
+async fn flagged_hours_are_reported_on_their_links_and_points() {
+    let mut h = harness!();
+    for alias in ["fraud-a", "fraud-b"] {
+        h.create(json!({"url": "https://example.com/", "alias": alias}))
+            .await;
+    }
+    let (status, body) = h
+        .api(
+            Method::POST,
+            "/v1/links",
+            &h.bob,
+            Some(json!({"url": "https://example.com/", "alias": "fraud-c"})),
+        )
+        .await;
+    assert_eq!(status, 201, "{body}");
+    let links = link_ids(&h, &["fraud-a", "fraud-b", "fraud-c"]).await;
+    let t0 = midnight(first_day());
+    let at = |d: i64, hr: i64| t0 + ChronoDuration::days(d) + ChronoDuration::hours(hr);
+    let row = |link, hour, country, clicks| Row {
+        link,
+        hour,
+        country,
+        device: "desktop",
+        referrer: "(direct)",
+        clicks,
+    };
+    insert_rows(
+        &h,
+        &links,
+        &[
+            row(0, at(0, 10), "DE", 300),
+            row(1, at(1, 3), "US", 50),
+            row(2, at(0, 10), "DE", 9),
+        ],
+    )
+    .await;
+    insert_anomaly(&h, links[0], at(0, 10), 12.5, 2, 0).await;
+    insert_anomaly(&h, links[0], at(0, 11), 7.0, 1, 1).await;
+    insert_anomaly(&h, links[1], at(1, 3), 30.0, 0, 1).await;
+    insert_anomaly(&h, links[2], at(0, 10), 50.0, 3, 0).await;
+
+    let period = format!("from={}&to={}", day(0), day(2));
+    let r = ok(&h, &format!("{period}&group_by=link")).await;
+    assert_eq!(r["flagged_hours"], 3, "{r}");
+    let listed: Vec<(String, String, f64)> = r["anomalies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| {
+            (
+                a["link"].as_str().unwrap().to_owned(),
+                a["hour"].as_str().unwrap().to_owned(),
+                a["score"].as_f64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("fraud-b".to_owned(), ts(at(1, 3)), 30.0),
+            ("fraud-a".to_owned(), ts(at(0, 10)), 12.5),
+            ("fraud-a".to_owned(), ts(at(0, 11)), 7.0),
+        ]
+    );
+    let first = &r["anomalies"][0];
+    assert_eq!(
+        (
+            &first["clicks"],
+            &first["expected"],
+            &first["rate_minutes"],
+            &first["repeat_minutes"],
+            &first["peak_visitor_clicks"]
+        ),
+        (&json!(300), &json!(4.5), &json!(0), &json!(1), &json!(25))
+    );
+    let scores: Vec<Value> = r["series"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.get("anomaly_score").cloned().unwrap_or(Value::Null))
+        .collect();
+    assert_eq!(scores, [json!(12.5), json!(30.0), Value::Null], "{r}");
+    for g in r["groups"].as_array().unwrap() {
+        let points = g["series"].as_array().unwrap();
+        assert_eq!(points.len(), 1, "{g}");
+        let expected = if g["key"]["link"] == "fraud-a" {
+            12.5
+        } else {
+            30.0
+        };
+        assert_eq!(points[0]["anomaly_score"], expected, "{g}");
+    }
+
+    // By hour, each flagged hour marks its own point.
+    let r = ok(
+        &h,
+        &format!("from={}&to={}&granularity=hour", ts(at(0, 0)), ts(at(1, 0))),
+    )
+    .await;
+    let marked: Vec<(String, f64)> = r["series"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| {
+            p["anomaly_score"]
+                .as_f64()
+                .map(|s| (p["t"].as_str().unwrap().to_owned(), s))
+        })
+        .collect();
+    assert_eq!(marked, [(ts(at(0, 10)), 12.5), (ts(at(0, 11)), 7.0)]);
+
+    // The link filter narrows the list; the other filters do not. Flagged
+    // hours count against the cost limit: two click rows and three hours.
+    let r = ok(&h, &format!("{period}&link=fraud-b")).await;
+    assert_eq!(r["flagged_hours"], 1);
+    assert_eq!(r["anomalies"][0]["link"], "fraud-b");
+    let r = ok(&h, &format!("{period}&group_by=country&country=DE")).await;
+    assert_eq!(r["flagged_hours"], 3);
+    assert_eq!(
+        r["rows_scanned"], 4,
+        "one DE click row and three hours: {r}"
+    );
+    let r = ok(&h, &format!("{period}&group_by=country")).await;
+    assert_eq!(r["rows_scanned"], 5, "{r}");
+
+    // A period without flagged hours has none; Bob sees only his own.
+    let r = ok(&h, &format!("from={}&to={}", day(2), day(2))).await;
+    assert_eq!(
+        (&r["flagged_hours"], &r["anomalies"]),
+        (&json!(0), &json!([]))
+    );
+    let (status, r) = get(&h, &h.bob, &period).await;
+    assert_eq!(status, 200, "{r}");
+    assert_eq!(r["flagged_hours"], 1);
+    assert_eq!(r["anomalies"][0]["link"], "fraud-c");
+    assert_eq!(r["anomalies"][0]["score"], 50.0);
+    h.shutdown().await;
+}

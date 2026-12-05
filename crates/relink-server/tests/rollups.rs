@@ -13,12 +13,14 @@ use std::time::Duration;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use relink_server::classify::Device;
-use relink_server::clicks::{ClickEvent, ClickSink, FlushConfig, Flusher, sketch_hash};
+use relink_server::clicks::{
+    AnomalyConfig, ClickEvent, ClickSink, Flag, FlushConfig, Flusher, sketch_hash,
+};
 use relink_server::hll::Hll;
 use relink_server::metrics::Metrics;
 use relink_server::server::{migrate_with_retry, open_db};
 use relink_server::store::{
-    Applied, ClickRow, Db, DbError, FlushBatch, HourRow, StoredEvent, day_to_date,
+    AnomalyRow, Applied, ClickRow, Db, DbError, FlushBatch, HourRow, StoredEvent, day_to_date,
 };
 use relink_server::util::{BoxFuture, now_ms};
 use sqlx::Row;
@@ -48,6 +50,7 @@ fn cfg() -> FlushConfig {
         max_backlog: 1_000_000,
         max_events: 1_000_000,
         max_backoff: Duration::from_millis(100),
+        anomaly: AnomalyConfig::default(),
     }
 }
 
@@ -79,6 +82,44 @@ async fn scalar(store: &Db, sql: &'static str, link: i64) -> i64 {
         .fetch_one(store.pool())
         .await
         .unwrap()
+}
+
+/// One flagged minute of `clicks` clicks in `hour`, as the flusher merges
+/// it.
+fn anomaly(link_id: i64, hour: i32, clicks: u32) -> AnomalyRow {
+    let mut row = AnomalyRow::empty(link_id, hour);
+    row.add(&Flag {
+        link_id,
+        minute: i64::from(hour) * 60 + 7,
+        clicks,
+        expected: 1.5,
+        score: 8.25,
+        rate: true,
+        repeat: false,
+        top_visitor: 2,
+    });
+    row
+}
+
+/// A link's stored anomalies as (hour, clicks, rate minutes), by hour.
+async fn anomaly_rows(store: &Db, link: i64) -> Vec<(i32, i64, i32)> {
+    sqlx::query(
+        "SELECT (extract(epoch FROM hour) / 3600)::int AS h, clicks, rate_minutes
+           FROM click_anomalies WHERE link_id = $1 ORDER BY hour",
+    )
+    .bind(link)
+    .fetch_all(store.pool())
+    .await
+    .unwrap()
+    .iter()
+    .map(|r| {
+        (
+            r.get::<i32, _>("h"),
+            r.get::<i64, _>("clicks"),
+            r.get::<i32, _>("rate_minutes"),
+        )
+    })
+    .collect()
 }
 
 async fn hourly_clicks(store: &Db, link: i64) -> i64 {
@@ -388,6 +429,7 @@ async fn write_batch_is_idempotent_and_skips_deleted_links() {
             (link.id, day, sketch.clone()),
             (gone.id, day, sketch.clone()),
         ],
+        anomalies: vec![anomaly(link.id, h, 3), anomaly(gone.id, h, 4)],
     };
     assert_eq!(batch.clicks(), 7);
     assert_eq!(store.write_batch(&batch).await.unwrap(), Applied::Written);
@@ -397,6 +439,7 @@ async fn write_batch_is_idempotent_and_skips_deleted_links() {
     assert_eq!(event_count(&store, link.id).await, 1);
     assert_eq!(hour_sketch(&store, link.id, h).await.unwrap().count(), 10);
     assert_eq!(day_sketches(&store, link.id).await.count(), 10);
+    assert_eq!(anomaly_rows(&store, link.id).await, vec![(h, 3, 1)]);
     for table in [
         "click_hourly",
         "click_daily",
@@ -404,6 +447,7 @@ async fn write_batch_is_idempotent_and_skips_deleted_links() {
         "visitor_daily",
         "visitor_sketch_hourly",
         "visitor_sketch_daily",
+        "click_anomalies",
     ] {
         let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT count(*) FROM {table} WHERE link_id = $1"
@@ -719,4 +763,120 @@ async fn the_schema_refuses_malformed_rollups() {
         .execute(store.pool())
         .await
         .unwrap();
+}
+
+/// Click-fraud scoring end to end against Postgres: a visitor clicking
+/// again and again is flagged when the flusher closes the minute, two
+/// instances flagging the same link and hour merge into one row, bots and
+/// ordinary visitors are never flagged, a replayed batch adds nothing,
+/// retention removes old hours, and tenants read only their own rows and
+/// write none.
+#[tokio::test]
+async fn click_anomalies_merge_across_instances_and_expire() {
+    let Some((_db, store)) = fresh().await else {
+        return;
+    };
+    let a = insert_link(&store, &new_link_for("alice", "anomaly-a"), 7)
+        .await
+        .unwrap();
+    let b = insert_link(&store, &new_link_for("bob", "anomaly-b"), 7)
+        .await
+        .unwrap();
+    let flush_cfg = FlushConfig {
+        anomaly: AnomalyConfig {
+            min_clicks: 4,
+            ..AnomalyConfig::default()
+        },
+        ..cfg()
+    };
+    // Two minutes ago, so the flush closes it.
+    let minute = now_ms() / 60_000 - 2;
+    let hour = minute.div_euclid(60) as i32;
+    let at = |second: i64| minute * 60_000 + second * 1_000;
+    let tap = |link_id: i64, visitor: u8, second: i64, device: Device| ClickEvent {
+        link_id,
+        at_ms: at(second),
+        country: *b"DE",
+        device,
+        referrer: None,
+        fingerprint: [visitor; 16],
+    };
+
+    // Instance one: visitor 9 clicks link a four times among two others.
+    let one = Arc::new(Metrics::default());
+    let mut f = Flusher::new(Arc::new(store.clone()), one.clone(), flush_cfg);
+    for (i, v) in [9, 1, 9, 2, 9, 9].into_iter().enumerate() {
+        f.absorb(tap(a.id, v, i as i64, Device::Mobile));
+    }
+    // A crawler fetching link b twenty times, and twenty people once each.
+    for s in 0..20 {
+        f.absorb(tap(b.id, 7, s, Device::Bot));
+        f.absorb(tap(b.id, 100 + s as u8, s, Device::Desktop));
+    }
+    assert_eq!(f.scored_links(), 2);
+    assert!(f.flush().await);
+    assert_eq!(one.anomalies_repeat.get(), 1);
+    assert_eq!(one.anomalies_rate.get(), 0, "a new link is still learning");
+    assert_eq!(anomaly_rows(&store, a.id).await, vec![(hour, 6, 0)]);
+    assert!(anomaly_rows(&store, b.id).await.is_empty());
+
+    // Instance two sees the same visitor five more times in that minute.
+    let mut g = Flusher::new(
+        Arc::new(store.clone()),
+        Arc::new(Metrics::default()),
+        flush_cfg,
+    );
+    for s in 0..5 {
+        g.absorb(tap(a.id, 9, 30 + s, Device::Mobile));
+    }
+    assert!(g.flush().await);
+    let (clicks, repeats, peak): (i64, i32, i32) = sqlx::query_as(
+        "SELECT clicks, repeat_minutes, peak_visitor_clicks FROM click_anomalies WHERE link_id = $1",
+    )
+    .bind(a.id)
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!((clicks, repeats, peak), (11, 2, 5));
+
+    // A batch replayed after a lost acknowledgement adds nothing; an old
+    // hour expires with the hourly rollups.
+    let old = hour - 40 * 24;
+    let batch = FlushBatch {
+        id: [77; 16],
+        anomalies: vec![anomaly(a.id, old, 30)],
+        ..FlushBatch::default()
+    };
+    assert_eq!(store.write_batch(&batch).await.unwrap(), Applied::Written);
+    assert_eq!(store.write_batch(&batch).await.unwrap(), Applied::Replayed);
+    assert_eq!(
+        anomaly_rows(&store, a.id).await,
+        vec![(old, 30, 1), (hour, 11, 0)]
+    );
+    assert_eq!(store.maintain_rollups(now_ms(), 15, 100).await.unwrap(), 1);
+    assert_eq!(anomaly_rows(&store, a.id).await, vec![(hour, 11, 0)]);
+
+    // Bob's workspace reads none of Alice's anomalies, and no tenant writes
+    // any.
+    for (ws, expected) in [(a.workspace_id, 1), (b.workspace_id, 0)] {
+        let mut tx = store.begin_tenant(ws).await.unwrap();
+        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM click_anomalies")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        tx.rollback().await.unwrap();
+        assert_eq!(n, expected);
+    }
+    for sql in [
+        "UPDATE click_anomalies SET score = 0",
+        "DELETE FROM click_anomalies",
+    ] {
+        let mut tx = store.begin_tenant(a.workspace_id).await.unwrap();
+        let err = sqlx::query(sql).execute(&mut *tx).await.unwrap_err();
+        let code = err
+            .as_database_error()
+            .and_then(|e| e.code())
+            .map(|c| c.into_owned());
+        assert_eq!(code.as_deref(), Some("42501"), "{sql}: {err}");
+    }
 }

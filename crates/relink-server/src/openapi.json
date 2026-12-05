@@ -2138,14 +2138,14 @@
       },
       "Analytics": {
         "type": "object",
-        "required": ["from", "to", "granularity", "group_by", "compare", "rows_scanned", "include_bots", "bot_list_version", "total", "series", "groups"],
+        "required": ["from", "to", "granularity", "group_by", "compare", "rows_scanned", "include_bots", "bot_list_version", "total", "series", "groups", "flagged_hours", "anomalies"],
         "properties": {
           "from": { "type": "string", "format": "date-time" },
           "to": { "type": "string", "format": "date-time", "description": "Excluded." },
           "granularity": { "enum": ["hour", "day", "week", "month", "all"] },
           "group_by": { "type": "array", "items": { "enum": ["link", "country", "device", "referrer"] } },
           "compare": { "oneOf": [{ "type": "object", "required": ["from", "to"], "properties": { "from": { "type": "string", "format": "date-time" }, "to": { "type": "string", "format": "date-time" } } }, { "type": "null" }], "description": "The compared period." },
-          "rows_scanned": { "type": "integer", "description": "Rollup rows and sketches read, counted against the cost limit." },
+          "rows_scanned": { "type": "integer", "description": "Rollup rows, sketches and flagged hours read, counted against the cost limit." },
           "include_bots": { "type": "boolean", "description": "Whether clicks of device class bot are counted." },
           "bot_list_version": { "type": "integer", "description": "Version of the list of automated User-Agents that classifies clicks as bots." },
           "total": {
@@ -2172,7 +2172,28 @@
                 "series": { "type": "array", "items": { "$ref": "#/components/schemas/AnalyticsPoint" }, "description": "Points with clicks only; absent for granularity all." }
               }
             }
+          },
+          "flagged_hours": { "type": "integer", "description": "Link-hours of the period flagged by click-fraud scoring, for the query's links. Not narrowed by the country, device or referrer filters; kept as long as the hourly rollups." },
+          "anomalies": {
+            "type": "array",
+            "maxItems": 100,
+            "description": "The flagged link-hours with the highest scores, highest first (ties by hour, then link).",
+            "items": { "$ref": "#/components/schemas/ClickAnomaly" }
           }
+        }
+      },
+      "ClickAnomaly": {
+        "type": "object",
+        "required": ["link", "hour", "score", "clicks", "expected", "rate_minutes", "repeat_minutes", "peak_visitor_clicks"],
+        "properties": {
+          "link": { "type": "string", "description": "code or hostname/code." },
+          "hour": { "type": "string", "format": "date-time", "description": "The UTC hour." },
+          "score": { "type": "number", "minimum": 0, "maximum": 99, "description": "The highest score of the hour's flagged minutes: -log10 of a bound on the chance of that many clicks under the link's baseline (6 is one minute in a million)." },
+          "clicks": { "type": "integer", "description": "Clicks in the flagged minutes." },
+          "expected": { "type": "number", "description": "Clicks the link's baseline expected in those minutes." },
+          "rate_minutes": { "type": "integer", "description": "Minutes flagged for a click rate far above the baseline." },
+          "repeat_minutes": { "type": "integer", "description": "Minutes flagged because one visitor clicked at least RELINK_CLICK_ANOMALY_MIN_CLICKS times." },
+          "peak_visitor_clicks": { "type": "integer", "description": "The most clicks one visitor made in one flagged minute (a lower bound)." }
         }
       },
       "AnalyticsCounts": {
@@ -2183,7 +2204,7 @@
       "AnalyticsPoint": {
         "type": "object",
         "required": ["t", "clicks"],
-        "properties": { "t": { "type": "string", "format": "date-time" }, "clicks": { "type": "integer" }, "visitors": { "type": "integer" } }
+        "properties": { "t": { "type": "string", "format": "date-time" }, "clicks": { "type": "integer" }, "visitors": { "type": "integer" }, "anomaly_score": { "type": "number", "description": "The highest click-anomaly score of an hour within the point, for the query's (or the group's) links; absent when none was flagged." } }
       },
       "PostConversion": {
         "type": "object",

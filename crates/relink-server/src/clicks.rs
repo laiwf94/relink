@@ -25,6 +25,13 @@
 //! (`relink_core::classify::bot_kind`) are counted under the device class
 //! `bot`, flagged in their raw event, and never counted as visitors.
 //!
+//! Every click that is not a bot's also feeds [`RateTracker`], which scores
+//! each link's clicks per minute against the link's own baseline and flags
+//! bursts and visitors that click again and again (click fraud). Flagged
+//! minutes are merged per link and hour and written with the batch to
+//! `click_anomalies`, where the analytics API reports them
+//! (docs/DESIGN.md, "Click anomalies").
+//!
 //! Client addresses never reach the database. A redirect computes a 16-byte
 //! SHA-256 fingerprint of (address, User-Agent) that only lives in memory; the
 //! flusher turns it into HMAC(daily salt, link, fingerprint). Salts are random,
@@ -41,12 +48,13 @@ use tokio::sync::{mpsc, watch};
 
 use crate::classify::Device;
 use crate::metrics::{DbOp, DropReason, Metrics};
-use crate::store::{Applied, ClickRow, Db, DbError, FlushBatch, HourRow, StoredEvent};
+use crate::store::{AnomalyRow, Applied, ClickRow, Db, DbError, FlushBatch, HourRow, StoredEvent};
 use crate::util::{BoxFuture, now_ms, utc_day};
 use relink_core::hll::Hll;
 
-/// Milliseconds in an hour.
+/// Milliseconds in an hour and in a minute.
 const HOUR_MS: i64 = 3_600_000;
+const MINUTE_MS: i64 = 60_000;
 
 /// One click, as queued by the redirect path.
 #[derive(Clone, Debug)]
@@ -181,6 +189,8 @@ pub struct FlushConfig {
     pub max_events: usize,
     /// Longest wait between retries after failed flushes.
     pub max_backoff: Duration,
+    /// Click-fraud scoring.
+    pub anomaly: AnomalyConfig,
 }
 
 #[derive(Default)]
@@ -189,17 +199,326 @@ struct Pending {
     /// (link, hour, fingerprint).
     visitors: HashSet<(i64, i32, [u8; 16])>,
     events: Vec<ClickEvent>,
+    /// Flagged minutes merged by (link, hour).
+    anomalies: HashMap<(i64, i32), AnomalyRow>,
     /// Clicks counted in `counts`.
     clicks: u64,
 }
 
 impl Pending {
     fn size(&self) -> usize {
-        self.counts.len() + self.visitors.len()
+        self.counts.len() + self.visitors.len() + self.anomalies.len()
     }
 
     fn is_empty(&self) -> bool {
-        self.counts.is_empty() && self.visitors.is_empty() && self.events.is_empty()
+        self.counts.is_empty()
+            && self.visitors.is_empty()
+            && self.events.is_empty()
+            && self.anomalies.is_empty()
+    }
+}
+
+/// Settings of click-fraud scoring ([`RateTracker`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AnomalyConfig {
+    /// The score (see [`surprise`]) at which a minute's rate is flagged.
+    pub threshold: f64,
+    /// Fewest clicks in one minute that can be flagged for their rate, and
+    /// fewest clicks of one visitor in one minute flagged as repeats.
+    pub min_clicks: u32,
+    /// Most links scored at once; 0 turns scoring off.
+    pub max_links: usize,
+}
+
+impl Default for AnomalyConfig {
+    fn default() -> AnomalyConfig {
+        AnomalyConfig {
+            threshold: DEFAULT_ANOMALY_SCORE,
+            min_clicks: DEFAULT_ANOMALY_MIN_CLICKS,
+            max_links: DEFAULT_ANOMALY_LINKS,
+        }
+    }
+}
+
+/// Defaults of `RELINK_CLICK_ANOMALY_SCORE`, `_MIN_CLICKS` and `_LINKS`.
+pub const DEFAULT_ANOMALY_SCORE: f64 = 6.0;
+pub const DEFAULT_ANOMALY_MIN_CLICKS: u32 = 20;
+pub const DEFAULT_ANOMALY_LINKS: usize = 50_000;
+
+/// Weight of the newest minute in a link's baseline once it has an hour of
+/// history: a time constant of an hour.
+const ALPHA: f64 = 1.0 / 60.0;
+/// Minutes of history a link needs before its rate can be flagged. A new
+/// process knows nothing of a link, and a link steady at 500 clicks a
+/// minute must not be flagged by every restart.
+pub const WARMUP_MINUTES: u32 = 15;
+/// The expected clicks of a minute are never taken below this.
+const MIN_EXPECTED: f64 = 1.0;
+/// Bound of the dispersion (variance over mean) a baseline may claim.
+const MAX_DISPERSION: f64 = 25.0;
+/// Scores are capped here: beyond, the bound says nothing more.
+pub const MAX_SCORE: f64 = 99.0;
+/// A link whose baseline has decayed below this many clicks a minute, with
+/// no click in its open minute, is forgotten.
+const FORGET_BELOW: f64 = 0.01;
+/// Heavy-hitter counters per link (Misra–Gries).
+const HEAVY: usize = 4;
+
+/// How surprising `clicks` in one minute are against a baseline of
+/// `expected` clicks with dispersion `dispersion` (variance over mean, at
+/// least 1): `-log10` of the Chernoff bound on the upper tail of a Poisson
+/// count scaled by the dispersion (a quasi-Poisson model),
+///
+/// `(k ln(k/λ) − k + λ) / (d ln 10)`,
+///
+/// so a score of 6 means "fewer than one minute in a million would see as
+/// many clicks if the baseline held". 0 when `clicks <= expected`, capped
+/// at [`MAX_SCORE`].
+pub fn surprise(clicks: f64, expected: f64, dispersion: f64) -> f64 {
+    if clicks <= expected || expected <= 0.0 {
+        return 0.0;
+    }
+    let nats = clicks * (clicks / expected).ln() - clicks + expected;
+    (nats / dispersion.max(1.0) / std::f64::consts::LN_10).min(MAX_SCORE)
+}
+
+/// One minute of a link flagged by [`RateTracker`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Flag {
+    pub link_id: i64,
+    /// Minutes since the Unix epoch.
+    pub minute: i64,
+    pub clicks: u32,
+    /// Clicks the baseline expected in the minute.
+    pub expected: f64,
+    /// [`surprise`] of the minute.
+    pub score: f64,
+    /// Flagged for its rate.
+    pub rate: bool,
+    /// Flagged because one visitor made at least `min_clicks` of them.
+    pub repeat: bool,
+    /// Clicks of the minute's busiest visitor (a lower bound).
+    pub top_visitor: u32,
+}
+
+/// What one link's clicks have looked like, in 64 bytes.
+#[derive(Clone, Debug)]
+struct LinkRate {
+    /// The open minute, whose clicks are still being counted.
+    minute: i64,
+    clicks: u32,
+    /// Closed minutes seen, saturating.
+    minutes: u32,
+    /// Exponentially weighted mean and variance of clicks per closed
+    /// minute, idle minutes included.
+    mean: f32,
+    var: f32,
+    /// Misra–Gries counters of the open minute's visitors, by the first
+    /// four bytes of their fingerprint: any visitor with more than a fifth
+    /// of the minute's clicks is held, and every count is a lower bound.
+    heavy: [(u32, u32); HEAVY],
+}
+
+impl LinkRate {
+    fn new(minute: i64) -> LinkRate {
+        LinkRate {
+            minute,
+            clicks: 0,
+            minutes: 0,
+            mean: 0.0,
+            var: 0.0,
+            heavy: [(0, 0); HEAVY],
+        }
+    }
+
+    fn count(&mut self, fingerprint: &[u8; 16]) {
+        self.clicks = self.clicks.saturating_add(1);
+        let key = u32::from_be_bytes(fingerprint[..4].try_into().expect("4 bytes"));
+        if let Some(slot) = self.heavy.iter_mut().find(|s| s.1 > 0 && s.0 == key) {
+            slot.1 += 1;
+        } else if let Some(slot) = self.heavy.iter_mut().find(|s| s.1 == 0) {
+            *slot = (key, 1);
+        } else {
+            for slot in &mut self.heavy {
+                slot.1 -= 1;
+            }
+        }
+    }
+
+    /// Adds one closed minute of `x` clicks to the baseline: an exact mean
+    /// and variance over the first `1/ALPHA` minutes, then exponentially
+    /// weighted.
+    fn learn(&mut self, x: f64) {
+        let a = (1.0 / (f64::from(self.minutes) + 1.0)).max(ALPHA);
+        let (mean, var) = (f64::from(self.mean), f64::from(self.var));
+        let diff = x - mean;
+        self.mean = (mean + a * diff) as f32;
+        self.var = ((1.0 - a) * (var + a * diff * diff)) as f32;
+        self.minutes = self.minutes.saturating_add(1);
+    }
+
+    /// Adds `n` idle minutes: one at a time while the weight still
+    /// changes, then in closed form, since `n` zeros take the mean `m` to
+    /// `m q^n` and the variance `v` to `q^n (v + m² (1 − q^n))` with
+    /// `q = 1 − ALPHA`.
+    fn idle(&mut self, mut n: i64) {
+        while n > 0 && f64::from(self.minutes) + 1.0 < 1.0 / ALPHA {
+            self.learn(0.0);
+            n -= 1;
+        }
+        if n <= 0 {
+            return;
+        }
+        let q = (1.0 - ALPHA).powf(n.min(1 << 20) as f64);
+        let (m, v) = (f64::from(self.mean), f64::from(self.var));
+        self.mean = (m * q) as f32;
+        self.var = (q * (v + m * m * (1.0 - q))) as f32;
+        self.minutes = self
+            .minutes
+            .saturating_add(u32::try_from(n).unwrap_or(u32::MAX));
+    }
+
+    /// Closes the open minute: scores it, learns it and opens the next.
+    fn close(&mut self, link_id: i64, cfg: &AnomalyConfig) -> Option<Flag> {
+        let k = f64::from(self.clicks);
+        let (mean, var) = (f64::from(self.mean), f64::from(self.var));
+        let expected = mean.max(MIN_EXPECTED);
+        let dispersion = if mean > 0.0 {
+            (var / mean).clamp(1.0, MAX_DISPERSION)
+        } else {
+            1.0
+        };
+        let score = surprise(k, expected, dispersion);
+        let warm = self.minutes >= WARMUP_MINUTES;
+        let rate = warm && self.clicks >= cfg.min_clicks && score >= cfg.threshold;
+        let top_visitor = self.heavy.iter().map(|s| s.1).max().unwrap_or(0);
+        let repeat = top_visitor >= cfg.min_clicks;
+        // A flagged minute teaches the baseline only what it could have
+        // expected, so one burst does not hide the next for an hour; a
+        // lasting rise still lifts it, by up to four deviations a minute.
+        let x = if warm && (rate || repeat) {
+            k.min(mean + 4.0 * var.max(mean).max(1.0).sqrt())
+        } else {
+            k
+        };
+        let flag = (rate || repeat).then_some(Flag {
+            link_id,
+            minute: self.minute,
+            clicks: self.clicks,
+            expected,
+            score,
+            rate,
+            repeat,
+            top_visitor,
+        });
+        self.learn(x);
+        self.minute += 1;
+        self.clicks = 0;
+        self.heavy = [(0, 0); HEAVY];
+        flag
+    }
+
+    /// The baseline `minutes_ahead` idle minutes from now.
+    fn decayed_mean(&self, minutes_ahead: i64) -> f64 {
+        f64::from(self.mean) * (1.0 - ALPHA).powf(minutes_ahead.clamp(0, 1 << 20) as f64)
+    }
+}
+
+/// Per-link click-rate anomaly scores (click-fraud detection), fed by the
+/// flusher with every click that is not a bot's.
+///
+/// Each link keeps a baseline of its clicks per minute: the exponentially
+/// weighted mean and variance over about the last hour, idle minutes
+/// included. When a minute closes it is scored with [`surprise`] against
+/// that baseline and flagged when, after [`WARMUP_MINUTES`] of history, it
+/// has at least `min_clicks` clicks and a score of at least `threshold`
+/// (`rate`). Independently, a minute in which one visitor fingerprint made
+/// at least `min_clicks` clicks is flagged at once (`repeat`). A flagged
+/// minute adds at most four deviations above the baseline to it, so a
+/// burst cannot hide the next one.
+///
+/// State is 64 bytes per link and bounded by `max_links`; links whose
+/// baseline has decayed to nothing are forgotten. Each instance scores the
+/// clicks it sees: with several instances behind a balancer, each sees its
+/// share of every link, and a burst is flagged by those that see it.
+pub struct RateTracker {
+    cfg: AnomalyConfig,
+    links: HashMap<i64, LinkRate>,
+    /// The minute up to which every link was last closed.
+    swept: i64,
+    /// Clicks of links not scored because `max_links` were already held.
+    pub untracked: u64,
+}
+
+impl RateTracker {
+    pub fn new(cfg: AnomalyConfig) -> RateTracker {
+        RateTracker {
+            cfg,
+            links: HashMap::new(),
+            swept: i64::MIN,
+            untracked: 0,
+        }
+    }
+
+    /// Links held.
+    pub fn len(&self) -> usize {
+        self.links.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.links.is_empty()
+    }
+
+    /// Counts one click at `minute`. A click is never put in a minute later
+    /// than `now` (an edge batch dated ahead) or earlier than its link's
+    /// open minute (a late click counts in the minute it arrived in).
+    /// Returns the flag of the minute this click closed, if any.
+    pub fn observe(
+        &mut self,
+        link_id: i64,
+        minute: i64,
+        fingerprint: &[u8; 16],
+        now: i64,
+    ) -> Option<Flag> {
+        if self.cfg.max_links == 0 {
+            return None;
+        }
+        let minute = minute.min(now);
+        let full = self.links.len() >= self.cfg.max_links;
+        let state = match self.links.entry(link_id) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(_) if full => {
+                self.untracked += 1;
+                return None;
+            }
+            std::collections::hash_map::Entry::Vacant(e) => e.insert(LinkRate::new(minute)),
+        };
+        let mut flag = None;
+        if minute > state.minute {
+            flag = state.close(link_id, &self.cfg);
+            state.idle(minute - state.minute);
+            state.minute = minute;
+        }
+        state.count(fingerprint);
+        flag
+    }
+
+    /// Closes every minute before `now` and forgets links that have gone
+    /// quiet. Does nothing more than once per minute.
+    pub fn sweep(&mut self, now: i64) -> Vec<Flag> {
+        if now <= self.swept {
+            return Vec::new();
+        }
+        self.swept = now;
+        let cfg = self.cfg;
+        let mut flags = Vec::new();
+        self.links.retain(|&link_id, s| {
+            if s.minute < now && s.clicks > 0 {
+                flags.extend(s.close(link_id, &cfg));
+            }
+            s.clicks > 0 || s.decayed_mean(now - s.minute) >= FORGET_BELOW
+        });
+        flags
     }
 }
 
@@ -217,6 +536,7 @@ pub struct Flusher {
     next_attempt: Instant,
     /// Consecutive non-transient failures of the current batch.
     rejections: u32,
+    rates: RateTracker,
 }
 
 impl Flusher {
@@ -231,6 +551,7 @@ impl Flusher {
             backoff: Duration::ZERO,
             next_attempt: Instant::now(),
             rejections: 0,
+            rates: RateTracker::new(cfg.anomaly),
         }
     }
 
@@ -254,6 +575,46 @@ impl Flusher {
         self.metrics
             .backlog
             .store(self.backlog() as u64, std::sync::atomic::Ordering::Relaxed);
+        self.metrics.anomaly_links.store(
+            self.rates.len() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// Links whose click rate is being scored.
+    pub fn scored_links(&self) -> usize {
+        self.rates.len()
+    }
+
+    /// Adds a flagged minute to the pending rows of its link and hour.
+    fn flagged(&mut self, f: Flag) {
+        if f.rate {
+            self.metrics.anomalies_rate.inc();
+        }
+        if f.repeat {
+            self.metrics.anomalies_repeat.inc();
+        }
+        let hour = f.minute.div_euclid(60) as i32;
+        let key = (f.link_id, hour);
+        if !self.pending.anomalies.contains_key(&key) && self.backlog() + 1 > self.cfg.max_backlog {
+            tracing::warn!(
+                link_id = f.link_id,
+                "click backlog full; anomaly not recorded"
+            );
+            return;
+        }
+        self.pending
+            .anomalies
+            .entry(key)
+            .or_insert_with(|| AnomalyRow::empty(f.link_id, hour))
+            .add(&f);
+    }
+
+    /// Closes the click-rate minutes that have ended.
+    fn sweep_rates(&mut self) {
+        for f in self.rates.sweep(now_ms().div_euclid(MINUTE_MS)) {
+            self.flagged(f);
+        }
     }
 
     /// Adds one click to the pending aggregates, or counts it as dropped if
@@ -277,6 +638,19 @@ impl Flusher {
             self.pending
                 .visitors
                 .insert((ev.link_id, ev.hour(), ev.fingerprint));
+            let untracked = self.rates.untracked;
+            let flag = self.rates.observe(
+                ev.link_id,
+                ev.at_ms.div_euclid(MINUTE_MS),
+                &ev.fingerprint,
+                now_ms().div_euclid(MINUTE_MS),
+            );
+            if self.rates.untracked != untracked {
+                self.metrics.anomaly_untracked.inc();
+            }
+            if let Some(f) = flag {
+                self.flagged(f);
+            }
         }
         self.pending.clicks += 1;
         if self.event_backlog() < self.cfg.max_events {
@@ -292,6 +666,7 @@ impl Flusher {
     /// written are forgotten; a failed one is kept whole for the next
     /// attempt. Returns true when nothing is left.
     pub async fn flush(&mut self) -> bool {
+        self.sweep_rates();
         if let Some(batch) = self.retry.take()
             && !self.send(batch).await
         {
@@ -399,6 +774,18 @@ impl Flusher {
             day_sketches.entry((link, day)).or_default().insert_hash(h);
         }
 
+        let keys: Vec<(i64, i32)> = self
+            .pending
+            .anomalies
+            .keys()
+            .take(FLUSH_CHUNK)
+            .copied()
+            .collect();
+        let anomalies: Vec<AnomalyRow> = keys
+            .iter()
+            .filter_map(|k| self.pending.anomalies.remove(k))
+            .collect();
+
         let n = self.pending.events.len().min(FLUSH_CHUNK);
         let events: Vec<StoredEvent> = self
             .pending
@@ -432,6 +819,7 @@ impl Flusher {
                 .into_iter()
                 .map(|((l, d), s)| (l, d, s))
                 .collect(),
+            anomalies,
         }
     }
 
@@ -575,6 +963,7 @@ mod tests {
         events: Mutex<Vec<StoredEvent>>,
         hour_sketches: Mutex<HashMap<(i64, i32), Hll>>,
         day_sketches: Mutex<HashMap<(i64, i32), Hll>>,
+        anomalies: Mutex<Vec<AnomalyRow>>,
     }
 
     impl FakeSink {
@@ -637,6 +1026,10 @@ mod tests {
                         .or_default()
                         .merge(sk);
                 }
+                self.anomalies
+                    .lock()
+                    .unwrap()
+                    .extend(batch.anomalies.iter().cloned());
                 if self.lose_ack.swap(false, Ordering::SeqCst) {
                     return Err(DbError::Unavailable("connection reset".into()));
                 }
@@ -669,7 +1062,350 @@ mod tests {
             max_backlog: 1000,
             max_events: 1000,
             max_backoff: Duration::from_millis(40),
+            anomaly: AnomalyConfig::default(),
         }
+    }
+
+    /// A deterministic generator for simulated traffic.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+        fn unit(&mut self) -> f64 {
+            (self.next() >> 11) as f64 / (1u64 << 53) as f64
+        }
+        /// A Poisson draw (Knuth), for means up to a few hundred.
+        fn poisson(&mut self, mean: f64) -> u32 {
+            let limit = (-mean).exp();
+            let mut p = 1.0;
+            let mut k = 0;
+            loop {
+                p *= self.unit();
+                if p <= limit {
+                    return k;
+                }
+                k += 1;
+            }
+        }
+    }
+
+    /// A visitor fingerprint whose first four bytes are `n`.
+    fn visitor(n: u32) -> [u8; 16] {
+        let mut fp = [0xa5; 16];
+        fp[..4].copy_from_slice(&n.to_be_bytes());
+        fp
+    }
+
+    /// Feeds `clicks` clicks from distinct visitors into `minute` (closing
+    /// the minutes before it) and returns the flags raised.
+    fn minute_of(
+        t: &mut RateTracker,
+        link: i64,
+        minute: i64,
+        clicks: u32,
+        next: &mut u32,
+    ) -> Vec<Flag> {
+        let mut flags = t.sweep(minute);
+        for _ in 0..clicks {
+            *next += 1;
+            flags.extend(t.observe(link, minute, &visitor(*next), minute));
+        }
+        flags
+    }
+
+    fn strict() -> AnomalyConfig {
+        AnomalyConfig::default()
+    }
+
+    #[test]
+    fn surprise_is_the_poisson_chernoff_bound() {
+        assert_eq!(surprise(5.0, 5.0, 1.0), 0.0);
+        assert_eq!(surprise(3.0, 5.0, 1.0), 0.0);
+        assert_eq!(surprise(3.0, 0.0, 1.0), 0.0);
+        // 22 clicks against 5: 22 ln 4.4 - 17 nats.
+        let s = surprise(22.0, 5.0, 1.0);
+        assert!((s - (22.0 * 4.4f64.ln() - 17.0) / 10f64.ln()).abs() < 1e-12);
+        assert!((6.0..7.0).contains(&s), "{s}");
+        // The bound is above the exact tail: P(X >= 22 | 5) is 1.1e-7.
+        assert!(s < -(1.1e-7f64).log10());
+        assert!(surprise(23.0, 5.0, 1.0) > s, "more clicks, more surprise");
+        assert!(surprise(22.0, 6.0, 1.0) < s, "a higher baseline, less");
+        assert!((surprise(22.0, 5.0, 2.0) - s / 2.0).abs() < 1e-12);
+        assert_eq!(surprise(22.0, 5.0, 0.1), s, "dispersion is at least 1");
+        assert_eq!(surprise(1e9, 1.0, 1.0), MAX_SCORE);
+    }
+
+    #[test]
+    fn link_state_is_small() {
+        assert_eq!(std::mem::size_of::<(i64, LinkRate)>(), 64);
+    }
+
+    /// Three days of ordinary Poisson traffic, quiet nights included, and a
+    /// link that is clicked in bursts of a steady size, are never flagged.
+    #[test]
+    fn ordinary_traffic_is_never_flagged() {
+        let mut t = RateTracker::new(strict());
+        let mut rng = Rng(7);
+        let mut next = 0;
+        let mut flags = Vec::new();
+        for minute in 0..3 * 1440i64 {
+            // 2 a minute at night, 40 at midday.
+            let phase = (minute % 1440) as f64 / 1440.0 * std::f64::consts::TAU;
+            let mean = 21.0 - 19.0 * phase.cos();
+            flags.extend(minute_of(&mut t, 1, minute, rng.poisson(mean), &mut next));
+            // Link 2: 30 clicks every tenth minute, nothing between.
+            let n = if minute % 10 == 0 { 30 } else { 0 };
+            flags.extend(minute_of(&mut t, 2, minute, n, &mut next));
+        }
+        assert!(flags.is_empty(), "{flags:?}");
+        assert_eq!(t.len(), 2);
+    }
+
+    /// A burst far above a link's baseline is flagged with a score above
+    /// the threshold; the minutes after it are not; and the burst does not
+    /// teach the baseline enough to hide a second one ten minutes later.
+    #[test]
+    fn bursts_are_flagged_and_do_not_hide_the_next() {
+        let mut t = RateTracker::new(strict());
+        let mut rng = Rng(11);
+        let mut next = 0;
+        let mut flags = Vec::new();
+        for minute in 0..300i64 {
+            let n = match minute {
+                120 | 130 => 200,
+                _ => rng.poisson(5.0),
+            };
+            flags.extend(minute_of(&mut t, 1, minute, n, &mut next));
+        }
+        let minutes: Vec<i64> = flags.iter().map(|f| f.minute).collect();
+        assert_eq!(minutes, [120, 130], "{flags:?}");
+        for f in &flags {
+            assert!(f.rate && !f.repeat, "{f:?}");
+            assert_eq!(f.clicks, 200);
+            assert!((3.0..8.0).contains(&f.expected), "{f:?}");
+            assert!(f.score >= 6.0, "{f:?}");
+            assert!(f.top_visitor <= 1, "{f:?}");
+        }
+        // The second burst scores lower than the first but is still flagged.
+        assert!(flags[1].score <= flags[0].score);
+    }
+
+    /// A link that knows nothing yet is not flagged for its rate, however
+    /// busy: a restarted instance must not flag every busy link. Once warm,
+    /// steady traffic at that level is ordinary.
+    #[test]
+    fn rates_are_not_flagged_while_learning() {
+        let mut t = RateTracker::new(strict());
+        let mut next = 0;
+        let mut flags = Vec::new();
+        for minute in 0..120i64 {
+            flags.extend(minute_of(&mut t, 1, minute, 500, &mut next));
+        }
+        assert!(flags.is_empty(), "{flags:?}");
+        // A link quiet through its warm-up is flagged on its first burst.
+        let mut t = RateTracker::new(strict());
+        let mut flags = Vec::new();
+        for minute in 0..60i64 {
+            let n = if minute < WARMUP_MINUTES as i64 + 1 {
+                1
+            } else {
+                0
+            };
+            let n = if minute == 40 { 100 } else { n };
+            flags.extend(minute_of(&mut t, 1, minute, n, &mut next));
+        }
+        assert_eq!(flags.len(), 1, "{flags:?}");
+        assert_eq!(flags[0].minute, 40);
+        assert_eq!(flags[0].expected, MIN_EXPECTED);
+    }
+
+    /// A lasting rise is flagged at first and becomes the new baseline.
+    #[test]
+    fn a_lasting_rise_becomes_the_baseline() {
+        let mut t = RateTracker::new(strict());
+        let mut rng = Rng(3);
+        let mut next = 0;
+        let mut flagged = Vec::new();
+        for minute in 0..12 * 60i64 {
+            let mean = if minute < 120 { 5.0 } else { 60.0 };
+            let n = rng.poisson(mean);
+            flagged.extend(
+                minute_of(&mut t, 1, minute, n, &mut next)
+                    .iter()
+                    .map(|f| f.minute),
+            );
+        }
+        assert!(flagged.first() == Some(&120), "{flagged:?}");
+        // Within an hour of the rise it is ordinary again (over 200 seeds
+        // the last flag came 12 minutes after it).
+        let last = *flagged.last().unwrap();
+        assert!(last < 180, "still flagged at minute {last}");
+    }
+
+    /// One visitor clicking again and again is flagged at once, warm-up or
+    /// not; many visitors clicking once each are not.
+    #[test]
+    fn repeat_visitors_are_flagged() {
+        let mut t = RateTracker::new(strict());
+        let mut flags = Vec::new();
+        for i in 0..45u32 {
+            // Visitor 1 makes two clicks in three, among 15 others.
+            let fp = if i % 3 < 2 {
+                visitor(1)
+            } else {
+                visitor(100 + i)
+            };
+            flags.extend(t.observe(5, 10, &fp, 10));
+        }
+        flags.extend(t.sweep(11));
+        assert_eq!(flags.len(), 1, "{flags:?}");
+        let f = flags[0];
+        assert!(f.repeat && !f.rate, "{f:?}");
+        assert_eq!((f.link_id, f.minute, f.clicks), (5, 10, 45));
+        // Misra–Gries counts the heavy visitor low by at most n/5.
+        assert!((30 - 9..=30).contains(&f.top_visitor), "{f:?}");
+        assert!(f.top_visitor >= strict().min_clicks);
+        // Nineteen repeats are not enough.
+        for _ in 0..19 {
+            flags.extend(t.observe(5, 11, &visitor(1), 11));
+        }
+        assert!(t.sweep(12).is_empty());
+    }
+
+    /// A minute closes when its link's next minute starts or when a sweep
+    /// passes it; sweeps run once a minute; late clicks count in the open
+    /// minute and clicks dated ahead in the current one; quiet links are
+    /// forgotten.
+    #[test]
+    fn minutes_close_and_quiet_links_are_forgotten() {
+        let cfg = AnomalyConfig {
+            min_clicks: 3,
+            ..strict()
+        };
+        let mut t = RateTracker::new(cfg);
+        for _ in 0..3 {
+            assert_eq!(t.observe(1, 100, &visitor(1), 100), None);
+        }
+        // The next minute's click closes minute 100.
+        let f = t.observe(1, 101, &visitor(2), 101).expect("flagged");
+        assert_eq!((f.minute, f.clicks, f.top_visitor), (100, 3, 3));
+        // A late click (minute 50) counts in the open minute, 101; one dated
+        // an hour ahead counts in the current minute, 101 too.
+        t.observe(1, 50, &visitor(2), 101);
+        t.observe(1, 161, &visitor(2), 101);
+        let f = t.sweep(102);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!((f[0].minute, f[0].clicks), (101, 3));
+        assert!(t.sweep(102).is_empty(), "once a minute");
+        assert_eq!(t.len(), 1);
+        // Hours later the link's baseline has decayed away.
+        assert!(t.sweep(102 + 8 * 60).is_empty());
+        assert!(t.is_empty());
+    }
+
+    /// Idle minutes in closed form agree with learning zeros one by one.
+    #[test]
+    fn idle_minutes_in_closed_form_match_one_by_one() {
+        let mut a = LinkRate::new(0);
+        for x in [3.0, 8.0, 0.0, 12.0, 5.0] {
+            a.learn(x);
+        }
+        let mut b = a.clone();
+        a.idle(500);
+        for _ in 0..500 {
+            b.learn(0.0);
+        }
+        assert_eq!(a.minutes, b.minutes);
+        let close = |x: f32, y: f32| (x - y).abs() <= 1e-4 * x.abs().max(1e-6);
+        assert!(close(a.mean, b.mean), "{} {}", a.mean, b.mean);
+        assert!(close(a.var, b.var), "{} {}", a.var, b.var);
+        // The first minutes weigh equally: their mean and variance exactly.
+        let mut c = LinkRate::new(0);
+        for x in [2.0, 4.0, 6.0] {
+            c.learn(x);
+        }
+        assert_eq!((c.mean, c.var), (4.0, 8.0 / 3.0));
+    }
+
+    /// At most `max_links` links are scored; 0 turns scoring off.
+    #[test]
+    fn tracked_links_are_bounded() {
+        let mut t = RateTracker::new(AnomalyConfig {
+            max_links: 2,
+            ..strict()
+        });
+        for link in 1..=4 {
+            t.observe(link, 0, &visitor(1), 0);
+        }
+        t.observe(1, 0, &visitor(1), 0);
+        assert_eq!((t.len(), t.untracked), (2, 2));
+        let mut off = RateTracker::new(AnomalyConfig {
+            max_links: 0,
+            ..strict()
+        });
+        for _ in 0..100 {
+            assert_eq!(off.observe(1, 0, &visitor(1), 0), None);
+        }
+        assert!(off.sweep(1).is_empty());
+        assert_eq!((off.len(), off.untracked), (0, 0));
+    }
+
+    /// The flusher scores what it absorbs: a repeat visitor's minute is
+    /// flagged when a flush passes it, merged per link and hour into the
+    /// batch, and counted; bots are never scored.
+    #[tokio::test]
+    async fn flagged_minutes_reach_the_batch() {
+        let sink = Arc::new(FakeSink::default());
+        let metrics = Arc::new(Metrics::default());
+        let mut f = Flusher::new(
+            sink.clone(),
+            metrics.clone(),
+            FlushConfig {
+                anomaly: AnomalyConfig {
+                    min_clicks: 3,
+                    max_links: 10,
+                    ..strict()
+                },
+                ..cfg()
+            },
+        );
+        let minute = now_ms() / MINUTE_MS - 3;
+        let click = |link_id, m: i64, v: u8, device| ClickEvent {
+            link_id,
+            at_ms: m * MINUTE_MS + 500,
+            device,
+            fingerprint: [v; 16],
+            ..at(link_id, 0, v)
+        };
+        for m in [minute, minute + 1] {
+            for _ in 0..4 {
+                f.absorb(click(1, m, 9, Device::Mobile));
+                f.absorb(click(2, m, 9, Device::Bot));
+            }
+        }
+        assert_eq!(f.scored_links(), 1, "bots are not scored");
+        assert!(f.flush().await);
+        assert_eq!(metrics.anomalies_repeat.get(), 2);
+        assert_eq!(metrics.anomaly_links.load(Ordering::Relaxed), 1);
+        let rows = sink.anomalies.lock().unwrap().clone();
+        let hours: HashSet<i32> = [minute, minute + 1]
+            .iter()
+            .map(|m| m.div_euclid(60) as i32)
+            .collect();
+        assert_eq!(rows.len(), hours.len(), "{rows:?}");
+        assert_eq!(rows.iter().map(|r| r.repeat_minutes).sum::<i32>(), 2);
+        assert_eq!(rows.iter().map(|r| r.clicks).sum::<i64>(), 8);
+        assert!(
+            rows.iter()
+                .all(|r| r.link_id == 1 && r.peak_visitor_clicks == 4)
+        );
+        assert_eq!(f.backlog(), 0);
     }
 
     #[test]

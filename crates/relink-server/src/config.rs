@@ -12,7 +12,7 @@ use crate::abuse::{AbuseConfig, DEFAULT_POW_BITS, MAX_POW_BITS};
 use crate::acme::AcmeConfig;
 use crate::analytics;
 use crate::cache;
-use crate::clicks::FlushConfig;
+use crate::clicks::{self, AnomalyConfig, FlushConfig};
 use crate::code::{MAX_CODE_LEN, MIN_CODE_LEN};
 use crate::destination::Policy;
 use crate::live::LiveConfig;
@@ -608,6 +608,26 @@ impl Config {
                 max_backlog: v.parse("RELINK_CLICK_BACKLOG", 200_000, 2, 50_000_000)?,
                 max_events: v.parse("RELINK_CLICK_EVENT_BACKLOG", 200_000, 0, 50_000_000)?,
                 max_backoff: Duration::from_secs(30),
+                anomaly: AnomalyConfig {
+                    threshold: v.parse(
+                        "RELINK_CLICK_ANOMALY_SCORE",
+                        clicks::DEFAULT_ANOMALY_SCORE,
+                        1.0,
+                        clicks::MAX_SCORE,
+                    )?,
+                    min_clicks: v.parse(
+                        "RELINK_CLICK_ANOMALY_MIN_CLICKS",
+                        clicks::DEFAULT_ANOMALY_MIN_CLICKS,
+                        2,
+                        1_000_000,
+                    )?,
+                    max_links: v.parse(
+                        "RELINK_CLICK_ANOMALY_LINKS",
+                        clicks::DEFAULT_ANOMALY_LINKS,
+                        0,
+                        10_000_000,
+                    )?,
+                },
             },
             max_lease: v.parse("RELINK_LEASE_MAX", 100, 1, 1_000_000)?,
             health: HealthConfig {
@@ -1082,6 +1102,43 @@ mod tests {
             ],
         ] {
             assert!(from(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn click_anomaly_scoring_is_bounded() {
+        let base = ("RELINK_DATABASE_URL", "postgres://x/y");
+        let c = from(&[base]).unwrap();
+        assert_eq!(c.flush.anomaly, AnomalyConfig::default());
+        assert_eq!(c.flush.anomaly.threshold, 6.0);
+        assert_eq!(c.flush.anomaly.min_clicks, 20);
+        assert_eq!(c.flush.anomaly.max_links, 50_000);
+        let c = from(&[
+            base,
+            ("RELINK_CLICK_ANOMALY_SCORE", " 9.5 "),
+            ("RELINK_CLICK_ANOMALY_MIN_CLICKS", "2"),
+            ("RELINK_CLICK_ANOMALY_LINKS", "0"),
+        ])
+        .unwrap();
+        assert_eq!(
+            c.flush.anomaly,
+            AnomalyConfig {
+                threshold: 9.5,
+                min_clicks: 2,
+                max_links: 0,
+            }
+        );
+        for (name, bad) in [
+            ("RELINK_CLICK_ANOMALY_SCORE", "0.5"),
+            ("RELINK_CLICK_ANOMALY_SCORE", "100"),
+            ("RELINK_CLICK_ANOMALY_SCORE", "high"),
+            ("RELINK_CLICK_ANOMALY_MIN_CLICKS", "1"),
+            ("RELINK_CLICK_ANOMALY_MIN_CLICKS", "1000001"),
+            ("RELINK_CLICK_ANOMALY_LINKS", "10000001"),
+            ("RELINK_CLICK_ANOMALY_LINKS", "-1"),
+        ] {
+            let e = from(&[base, (name, bad)]).unwrap_err();
+            assert!(e.starts_with(name), "{name}={bad:?}: {e}");
         }
     }
 
