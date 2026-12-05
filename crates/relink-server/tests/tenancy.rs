@@ -600,11 +600,30 @@ fn sqlstate(e: &sqlx::Error) -> String {
     }
 }
 
+/// Polls `fut` up to `polls` times, yielding to the runtime between polls,
+/// and drops it unless it finished. Returns whether it was cancelled.
+async fn cancel_after_polls<F: std::future::Future>(fut: F, polls: u32) -> bool {
+    let mut fut = std::pin::pin!(fut);
+    for _ in 0..polls {
+        let ready =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(fut.as_mut().poll(cx).is_ready()))
+                .await;
+        if ready {
+            return false;
+        }
+        tokio::task::yield_now().await;
+    }
+    true
+}
+
 /// A tenant transaction abandoned while its `BEGIN` is in flight (a
 /// client that went away, a deadline) must not leave its connection in
 /// the pool inside that transaction, acting as the tenant role (#93).
 /// One connection, so every query after a cancelled begin gets the
-/// connection that begin had; cancelled at many points of its round trip.
+/// connection that begin had; cancelled at many points of its round trip:
+/// after a number of polls, which does not depend on the timer, and after
+/// a deadline of up to 2 ms. Timers fire on whole milliseconds, so against
+/// a fast local Postgres every begin can beat its deadline (#97).
 #[tokio::test]
 async fn a_cancelled_begin_leaves_no_transaction_behind() {
     let Some(admin) = admin_url() else { return };
@@ -615,13 +634,20 @@ async fn a_cancelled_begin_leaves_no_transaction_behind() {
         .unwrap();
     let ws = store.personal_workspace("alice").await.unwrap();
     let mut cancelled = 0;
-    for i in 0..200u64 {
-        let wait = Duration::from_micros(i * 10);
-        if tokio::time::timeout(wait, store.begin_tenant(ws))
-            .await
-            .is_err()
-        {
+    let mut cancelled_by_polls = 0;
+    for i in 0..400u64 {
+        let wait = Duration::from_micros(i / 2 * 10);
+        let by_polls = i % 2 == 1;
+        let gone = if by_polls {
+            cancel_after_polls(store.begin_tenant(ws), 1 + (i / 2 % 40) as u32).await
+        } else {
+            tokio::time::timeout(wait, store.begin_tenant(ws))
+                .await
+                .is_err()
+        };
+        if gone {
             cancelled += 1;
+            cancelled_by_polls += u32::from(by_polls);
         }
         let (user, workspace): (String, String) = sqlx::query_as(
             "SELECT current_user::text, \
@@ -633,8 +659,10 @@ async fn a_cancelled_begin_leaves_no_transaction_behind() {
         assert_eq!(
             (user.as_str(), workspace.as_str()),
             ("postgres", ""),
-            "after a begin given {wait:?}"
+            "after begin {i}, given {wait:?} or {} polls",
+            1 + i / 2 % 40
         );
     }
+    assert!(cancelled_by_polls > 0, "no begin was cancelled by polls");
     assert!(cancelled > 0, "no begin was cancelled");
 }
