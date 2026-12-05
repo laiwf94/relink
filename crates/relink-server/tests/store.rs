@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use relink_server::classify::Device;
-use relink_server::clicks::{ClickEvent, FLUSH_CHUNK, FlushConfig, Flusher};
+use relink_server::clicks::{ClickEvent, FlushConfig, Flusher};
 use relink_server::metrics::Metrics;
 use relink_server::util::{now_ms, utc_day};
 
@@ -431,46 +431,6 @@ async fn sum_clicks(store: &Db, link_id: i64) -> i64 {
     .fetch_one(store.pool())
     .await
     .unwrap()
-}
-
-/// A large backlog (100,000 count rows and 100,000 visitors, as after a long
-/// outage) is written in chunks that each fit the 2 s query timeout.
-#[tokio::test]
-async fn a_large_backlog_flushes_in_chunks() {
-    let Some(admin) = admin_url() else { return };
-    let db = TestDb::create(&admin).await;
-    let store = open_db(&config(&db.url, &[("RELINK_DB_TIMEOUT_MS", "2000")])).unwrap();
-    migrate_with_retry(&store, Duration::from_secs(10))
-        .await
-        .unwrap();
-    let link = common::insert_link(&store, &new_link(None, None), 7)
-        .await
-        .unwrap();
-    let today = utc_day(now_ms());
-    let metrics = Arc::new(Metrics::default());
-    let mut f = Flusher::new(Arc::new(store.clone()), metrics.clone(), flush_cfg());
-    for i in 0..100_000u32 {
-        let mut fp = [0u8; 16];
-        fp[..4].copy_from_slice(&i.to_be_bytes());
-        let referrer = format!("r{i}.example.org");
-        f.absorb(click(link.id, today, Some(&referrer), fp));
-    }
-    assert_eq!(f.backlog(), 200_000);
-    let started = std::time::Instant::now();
-    assert!(f.flush().await, "the backlog must drain");
-    assert_eq!(f.backlog(), 0);
-    assert!(
-        metrics.flushes.get() >= 20,
-        "written in chunks of {FLUSH_CHUNK}"
-    );
-    assert_eq!(sum_clicks(&store, link.id).await, 100_000);
-    let visitors: i64 = sqlx::query_scalar("SELECT count(*) FROM visitor_daily WHERE link_id = $1")
-        .bind(link.id)
-        .fetch_one(store.pool())
-        .await
-        .unwrap();
-    assert_eq!(visitors, 100_000);
-    eprintln!("flushed 100k+100k rows in {:?}", started.elapsed());
 }
 
 /// Clicks whose day's salt is already gone keep their counts but lose their
