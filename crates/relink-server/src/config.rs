@@ -1090,10 +1090,7 @@ mod tests {
         let base = ("RELINK_DATABASE_URL", "postgres://x/y");
         for raw in ["NaN", "nan", "-NaN", "inf", "-inf"] {
             let e = from(&[base, ("RELINK_HEALTH_PER_HOST_RPS", raw)]).unwrap_err();
-            assert!(
-                e.starts_with("RELINK_HEALTH_PER_HOST_RPS:"),
-                "{raw:?}: {e}"
-            );
+            assert!(e.starts_with("RELINK_HEALTH_PER_HOST_RPS:"), "{raw:?}: {e}");
         }
     }
 
