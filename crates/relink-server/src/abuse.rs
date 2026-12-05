@@ -449,7 +449,7 @@ pub async fn file_report(
     report: &NewReport<'_>,
 ) -> Result<Filed, DbError> {
     db.timed(async {
-        let mut tx = db.pool().begin().await?;
+        let mut tx = db.begin().await?;
         let down: Option<i64> = if link.takedown.is_some() {
             sqlx::query_scalar(
                 "SELECT id FROM moderation_cases WHERE link_id = $1 AND status = 'taken_down' \
@@ -599,7 +599,7 @@ pub async fn decide(
     note: Option<&str>,
 ) -> Result<(), DbError> {
     db.timed(async {
-        let mut tx = db.pool().begin().await?;
+        let mut tx = db.begin().await?;
         let row = sqlx::query(
             "SELECT c.status, l.id, l.domain_id, l.code, l.workspace_id, l.takedown_reason \
                FROM moderation_cases c JOIN links l ON l.id = c.link_id \

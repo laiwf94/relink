@@ -222,7 +222,7 @@ impl Db {
         actor: &Actor,
     ) -> Result<Option<Trusted>, DbError> {
         self.timed(async {
-            let mut tx = self.pool().begin().await?;
+            let mut tx = self.begin().await?;
             let Some(row) = sqlx::query(
                 "SELECT trusted_at, now() AS now FROM workspaces WHERE id = $1
                     FOR NO KEY UPDATE",

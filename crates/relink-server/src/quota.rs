@@ -436,7 +436,7 @@ impl Db {
         actor: &Actor,
     ) -> Result<(Plan, Plan), PlanError> {
         self.timed(async {
-            let mut tx = self.pool().begin().await?;
+            let mut tx = self.begin().await?;
             let Some(old) = sqlx::query(
                 "SELECT p.name, p.max_links, p.monthly_clicks, p.max_domains
                        FROM workspaces w JOIN plans p ON p.name = w.plan

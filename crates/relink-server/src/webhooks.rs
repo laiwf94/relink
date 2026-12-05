@@ -906,7 +906,7 @@ impl Db {
             _ => None,
         };
         self.timed(async {
-            let mut tx = self.pool().begin().await?;
+            let mut tx = self.begin().await?;
             let row: Option<(i32, String)> = sqlx::query_as(
                 "UPDATE webhook_deliveries SET attempts = attempts + 1, last_status = $2, \
                     last_error = $3, \
@@ -957,7 +957,7 @@ impl Db {
     /// transaction. Returns how many links expired.
     pub async fn announce_expiries(&self, limit: i64) -> Result<usize, DbError> {
         self.timed(async {
-            let mut tx = self.pool().begin().await?;
+            let mut tx = self.begin().await?;
             let ids: Vec<i64> = sqlx::query_scalar(
                 "WITH due AS ( \
                     SELECT id FROM links \

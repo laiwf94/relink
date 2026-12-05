@@ -152,7 +152,7 @@ pub async fn maintain(db: &Db, today: i32, retention: u32) -> Result<Outcome, Db
     let current = Month::of_day(today);
     let earliest = Month::of_day(today - 1);
     db.timed(async {
-        let mut tx = db.pool().begin().await?;
+        let mut tx = db.begin().await?;
         // How long creating or dropping a partition waits for its lock.
         sqlx::query("SET LOCAL lock_timeout = '1s'")
             .execute(&mut *tx)

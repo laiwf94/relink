@@ -245,7 +245,7 @@ impl Db {
         // invitation by email is accepted only with a verified address.
         let email_verified = c.email.is_some() && c.email_verified;
         self.timed(async {
-            let mut tx = self.pool().begin().await?;
+            let mut tx = self.begin().await?;
             // The profile as it was, for the audit log, from the row the
             // update locked.
             let existing = sqlx::query(
@@ -426,7 +426,7 @@ impl Db {
     /// false if there was none.
     pub async fn delete_session(&self, hash: &[u8; 32]) -> Result<bool, DbError> {
         self.timed(async {
-            let mut tx = self.pool().begin().await?;
+            let mut tx = self.begin().await?;
             let Some(row) = sqlx::query(
                 "DELETE FROM sessions s USING users u \
                   WHERE s.token_hash = $1 AND u.id = s.user_id \

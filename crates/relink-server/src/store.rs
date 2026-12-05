@@ -1140,6 +1140,12 @@ impl Db {
         &self.pool
     }
 
+    /// Begins a transaction on the main pool. Use this, not
+    /// `pool().begin()`: see [`begin_on`].
+    pub async fn begin(&self) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
+        begin_on(&self.pool, None).await
+    }
+
     /// `RELINK_PUBLIC_BASE_URL`, without a final slash.
     pub fn base_url(&self) -> &str {
         &self.base_url
@@ -1653,7 +1659,7 @@ impl Db {
         let events = EventColumns::new(&batch.events);
 
         let run = || async {
-            let mut tx = self.pool.begin().await?;
+            let mut tx = self.begin().await?;
             let fresh =
                 sqlx::query("INSERT INTO click_batches (id) VALUES ($1) ON CONFLICT DO NOTHING")
                     .bind(&batch.id[..])
@@ -1809,7 +1815,7 @@ impl Db {
             })
             .collect();
         self.timed(async {
-            let mut tx = self.pool.begin().await?;
+            let mut tx = self.begin().await?;
             let updated = sqlx::query(
                 "UPDATE links SET health_failures = $3 WHERE id = $1 AND destinations_version = $2",
             )
@@ -1852,7 +1858,7 @@ impl Db {
         // Hashes and salts are kept for today and yesterday (late flushes).
         let cutoff = day_to_date(today - 1);
         self.timed(async {
-            let mut tx = self.pool.begin().await?;
+            let mut tx = self.begin().await?;
             sqlx::query(
                 "WITH moved AS (
                     DELETE FROM visitor_daily WHERE day < $1 RETURNING link_id, day)
@@ -1901,7 +1907,7 @@ impl Db {
     /// workspace is acting.
     pub async fn create_api_key(&self, key: &NewApiKey<'_>) -> Result<KeyInfo, KeyError> {
         let work = async {
-            let mut tx = self.pool.begin().await?;
+            let mut tx = self.begin().await?;
             let workspace_id = match key.workspace_id {
                 Some(id) => id,
                 None => personal_workspace(&mut tx, key.owner).await?,
@@ -1977,7 +1983,7 @@ impl Db {
         overlap: Duration,
     ) -> Result<Rotation, KeyError> {
         let work = async {
-            let mut tx = self.pool.begin().await?;
+            let mut tx = self.begin().await?;
             let row = sqlx::query(
                 "SELECT k.owner, k.name, k.workspace_id, k.scopes, k.rotated_to, m.role,
                         k.expires_at, k.expires_at - k.created_at AS lifetime
@@ -2079,7 +2085,7 @@ impl Db {
     /// owner member) if it does not exist yet.
     pub async fn personal_workspace(&self, owner: &str) -> Result<i64, DbError> {
         self.timed(async {
-            let mut tx = self.pool.begin().await?;
+            let mut tx = self.begin().await?;
             let id = personal_workspace(&mut tx, owner).await?;
             tx.commit().await?;
             Ok(id)
@@ -2112,7 +2118,7 @@ impl Db {
         let begin = format!(
             "BEGIN; SET LOCAL ROLE {TENANT_ROLE}; SET LOCAL {WORKSPACE_SETTING} = '{workspace_id}'"
         );
-        self.pool.begin_with(sqlx::AssertSqlSafe(begin)).await
+        begin_on(&self.pool, Some(begin)).await
     }
 
     /// Like [`Db::begin_tenant_untimed`], but read-only and at `REPEATABLE
@@ -2128,7 +2134,7 @@ impl Db {
             "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY; SET LOCAL ROLE {TENANT_ROLE}; \
              SET LOCAL jit = off; SET LOCAL {WORKSPACE_SETTING} = '{workspace_id}'"
         );
-        self.pool.begin_with(sqlx::AssertSqlSafe(begin)).await
+        begin_on(&self.pool, Some(begin)).await
     }
 
     /// The tenant-scoped queries for one workspace.
@@ -2173,7 +2179,7 @@ impl Db {
     /// Revokes a key. Returns false if no active key has that ID.
     pub async fn revoke_api_key(&self, id: i64) -> Result<bool, DbError> {
         self.timed(async {
-            let mut tx = self.pool.begin().await?;
+            let mut tx = self.begin().await?;
             let Some(row) = sqlx::query(
                 "UPDATE api_keys SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL \
                  RETURNING owner, name, workspace_id, scopes, expires_at, revoked_at",
@@ -2211,6 +2217,34 @@ impl Db {
         })
         .await
     }
+}
+
+/// Begins a transaction on `pool`, with `statement` instead of a plain
+/// `BEGIN` when given, in a task of its own, so that it is never
+/// abandoned half done (#93). sqlx counts a transaction only once its
+/// `BEGIN` has been answered; a caller dropped while waiting for that
+/// answer (a client that went away, a timeout) would return the
+/// connection to the pool inside a transaction sqlx does not know about,
+/// and, for a tenant transaction, still acting as the tenant role. In a
+/// task the begin always finishes, and a transaction nobody is waiting for
+/// any more is dropped, which rolls it back before the connection is used
+/// again.
+pub(crate) async fn begin_on(
+    pool: &PgPool,
+    statement: Option<String>,
+) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
+    let pool = pool.clone();
+    let task = tokio::spawn(async move {
+        match statement {
+            None => pool.begin().await,
+            Some(s) => pool.begin_with(sqlx::AssertSqlSafe(s)).await,
+        }
+    });
+    // A join error is only a panic inside sqlx, or a runtime shutting down.
+    task.await.unwrap_or_else(|e| {
+        tracing::error!(error = %e, "transaction begin task failed");
+        Err(sqlx::Error::WorkerCrashed)
+    })
 }
 
 /// Scopes an open transaction to `workspace_id` (see [`Db::begin_tenant`]).

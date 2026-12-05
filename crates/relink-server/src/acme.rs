@@ -969,7 +969,7 @@ impl Db {
         hostname: &str,
     ) -> Result<(), DbError> {
         self.timed(async {
-            let mut tx = self.pool().begin().await?;
+            let mut tx = self.begin().await?;
             sqlx::query(
                 "INSERT INTO acme_challenges (token, hostname, key_authorization, expires_at)
                  VALUES ($1, $2, $3, now() + make_interval(secs => $4))
@@ -997,7 +997,7 @@ impl Db {
     /// Withdraws a challenge, and tells every instance.
     pub async fn delete_challenge(&self, token: &str) -> Result<(), DbError> {
         self.timed(async {
-            let mut tx = self.pool().begin().await?;
+            let mut tx = self.begin().await?;
             sqlx::query("DELETE FROM acme_challenges WHERE token = $1")
                 .bind(token)
                 .execute(&mut *tx)
@@ -1105,7 +1105,7 @@ impl Db {
     ) -> Result<(), DbError> {
         let key_sealed = sealer.seal(&cert.key_pkcs8, &certificate_context(domain_id));
         self.timed(async {
-            let mut tx = self.pool().begin().await?;
+            let mut tx = self.begin().await?;
             sqlx::query(
                 "INSERT INTO domain_certificates
                         (domain_id, chain_pem, key_sealed, not_before, not_after, renew_at)

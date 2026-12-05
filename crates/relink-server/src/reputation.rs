@@ -1161,7 +1161,7 @@ impl ReputationWorker {
         let urls: Vec<&str> = feeds.iter().map(|f| f.url.as_str()).collect();
         let refresh = self.cfg.refresh.as_secs().clamp(1, 604_800) as i32;
         let db = &self.db;
-        let mut tx = db.timed(db.pool().begin()).await?;
+        let mut tx = db.timed(db.begin()).await?;
         let removed = db
             .timed(
                 sqlx::query("DELETE FROM reputation_feeds WHERE name <> ALL($1)")
@@ -1344,7 +1344,7 @@ impl ReputationWorker {
         }
 
         let sql_err = |e: sqlx::Error| DbError::from(e).to_string();
-        let mut tx = db.pool().begin().await.map_err(sql_err)?;
+        let mut tx = db.begin().await.map_err(sql_err)?;
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "SET LOCAL statement_timeout = {}",
             self.cfg.timeout.as_millis()

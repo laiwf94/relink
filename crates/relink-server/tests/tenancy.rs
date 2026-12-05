@@ -599,3 +599,42 @@ fn sqlstate(e: &sqlx::Error) -> String {
         other => format!("not a database error: {other}"),
     }
 }
+
+/// A tenant transaction abandoned while its `BEGIN` is in flight (a
+/// client that went away, a deadline) must not leave its connection in
+/// the pool inside that transaction, acting as the tenant role (#93).
+/// One connection, so every query after a cancelled begin gets the
+/// connection that begin had; cancelled at many points of its round trip.
+#[tokio::test]
+async fn a_cancelled_begin_leaves_no_transaction_behind() {
+    let Some(admin) = admin_url() else { return };
+    let db = TestDb::create(&admin).await;
+    let store = open_db(&config(&db.url, &[("RELINK_DB_MAX_CONNECTIONS", "1")])).unwrap();
+    migrate_with_retry(&store, Duration::from_secs(10))
+        .await
+        .unwrap();
+    let ws = store.personal_workspace("alice").await.unwrap();
+    let mut cancelled = 0;
+    for i in 0..200u64 {
+        let wait = Duration::from_micros(i * 10);
+        if tokio::time::timeout(wait, store.begin_tenant(ws))
+            .await
+            .is_err()
+        {
+            cancelled += 1;
+        }
+        let (user, workspace): (String, String) = sqlx::query_as(
+            "SELECT current_user::text, \
+                    COALESCE(current_setting('relink.workspace_id', true), '')",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            (user.as_str(), workspace.as_str()),
+            ("postgres", ""),
+            "after a begin given {wait:?}"
+        );
+    }
+    assert!(cancelled > 0, "no begin was cancelled");
+}

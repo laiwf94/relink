@@ -652,7 +652,7 @@ impl Db {
         user_id: i64,
     ) -> Result<Joined, InviteError> {
         self.timed(async {
-            let mut tx = self.pool().begin().await?;
+            let mut tx = self.begin().await?;
             let Some(row) = sqlx::query(concat!(
                 "SELECT ",
                 icols!(),
