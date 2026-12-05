@@ -696,7 +696,30 @@ async fn a_schedule_due_during_an_outage_is_applied_when_the_database_returns() 
         ("RELINK_SCHEDULE_POLL_MS", "50"),
         ("RELINK_DB_TIMEOUT_MS", "500")
     );
-    let link = h.create(json!({"url": "https://example.com/before"})).await;
+    // The short deadline is for the outage below. It also bounds opening
+    // the server's first connections, which on a busy machine can take
+    // longer (#96), so the link is created once the server can.
+    let mut link = Value::Null;
+    for _ in 0..50 {
+        let (status, body) = h
+            .api(
+                Method::POST,
+                "/v1/links",
+                &h.alice,
+                Some(json!({"url": "https://example.com/before"})),
+            )
+            .await;
+        assert!(matches!(status, 201 | 503), "{status}: {body}");
+        link = body;
+        if status == 201 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(
+        link["code"].is_string(),
+        "the link was never created: {link}"
+    );
     let code = link["code"].as_str().unwrap();
     let (status, s) = schedule(
         &h,
