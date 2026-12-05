@@ -286,7 +286,8 @@ impl Vars<'_> {
             .trim()
             .parse()
             .map_err(|_| format!("{name}: cannot parse {raw:?}"))?;
-        if v < min || v > max {
+        // A value comparable to neither bound (a float NaN) is outside too.
+        if !(min..=max).contains(&v) {
             return Err(format!("{name}: {v} is outside {min}..={max}"));
         }
         Ok(v)
@@ -1081,6 +1082,18 @@ mod tests {
             ],
         ] {
             assert!(from(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn not_a_number_is_out_of_range() {
+        let base = ("RELINK_DATABASE_URL", "postgres://x/y");
+        for raw in ["NaN", "nan", "-NaN", "inf", "-inf"] {
+            let e = from(&[base, ("RELINK_HEALTH_PER_HOST_RPS", raw)]).unwrap_err();
+            assert!(
+                e.starts_with("RELINK_HEALTH_PER_HOST_RPS:"),
+                "{raw:?}: {e}"
+            );
         }
     }
 
