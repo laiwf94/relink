@@ -410,6 +410,19 @@ async fn a_launch_link_routed_versioned_and_protected_at_origin_and_edge() {
         assert_eq!(by, Served::Edge, "/{file}");
         assert_eq!(edge.header("content-type"), Some("application/json"));
         for base in &bases {
+            // The other instance hears about the domain's change through
+            // its notification, which may arrive after the KV record (#95).
+            assert!(
+                eventually(Duration::from_secs(5), || async {
+                    at_origin(&http, base, file, &Visitor::default(), None)
+                        .await
+                        .0
+                        .status
+                        == 200
+                })
+                .await,
+                "{base} never served /{file}"
+            );
             let (origin, _) = at_origin(&http, base, file, &Visitor::default(), None).await;
             assert_eq!(origin, edge, "/{file}: the edge and the origin disagree");
         }
