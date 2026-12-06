@@ -19,12 +19,13 @@ use crate::live::LiveConfig;
 use crate::oidc::OidcConfig;
 use crate::partitions;
 use crate::ratelimit::Rate;
-use crate::reputation::{self, ChainFollow, ReputationConfig};
+use crate::reputation::{self, ChainFollow, RecheckConfig, ReputationConfig};
 use crate::tls::TlsConfig;
 use crate::trust::TrustedProxies;
 use crate::util::hex_decode;
 use crate::velocity::VelocityConfig;
 use relink_core::lookalike::BrandList;
+use relink_core::model::AbuseCategory;
 
 pub const DEFAULT_KV_API_BASE: &str = "https://api.cloudflare.com/client/v4";
 
@@ -724,6 +725,20 @@ impl Config {
                         .ok_or("RELINK_CHAIN_FOLLOW: must be off, links or all")?,
                 },
                 chain_timeout: v.millis("RELINK_CHAIN_TIMEOUT_MS", 3_000, 100, 60_000)?,
+                recheck: RecheckConfig {
+                    interval: match v.parse("RELINK_REPUTATION_RECHECK_S", 86_400u64, 0, 2_592_000)? {
+                        0 => None,
+                        s => Some(Duration::from_secs(s)),
+                    },
+                    batch: v.parse("RELINK_REPUTATION_RECHECK_BATCH", 200, 1, 10_000)?,
+                    concurrency: v.parse("RELINK_REPUTATION_RECHECK_CONCURRENCY", 4, 1, 64)?,
+                    reason: match v.raw("RELINK_REPUTATION_RECHECK_REASON") {
+                        None => AbuseCategory::Phishing,
+                        Some(raw) => AbuseCategory::parse(raw.trim()).ok_or(
+                            "RELINK_REPUTATION_RECHECK_REASON: must be phishing, malware, spam or other",
+                        )?,
+                    },
+                },
             },
             abuse: AbuseConfig {
                 pow_bits: v.parse("RELINK_ABUSE_POW_BITS", DEFAULT_POW_BITS, 0, MAX_POW_BITS)?,
@@ -1373,6 +1388,12 @@ mod tests {
                 brands: BrandList::default(),
                 chain: ChainFollow::All,
                 chain_timeout: Duration::from_secs(3),
+                recheck: RecheckConfig {
+                    interval: Some(Duration::from_secs(86_400)),
+                    batch: 200,
+                    concurrency: 4,
+                    reason: AbuseCategory::Phishing,
+                },
             }
         );
         let c = from(&[
@@ -1407,6 +1428,39 @@ mod tests {
         assert_eq!(c.reputation.max_entries, 10);
         assert_eq!(c.reputation.chain, ChainFollow::Links);
         assert_eq!(c.reputation.chain_timeout, Duration::from_millis(250));
+        let r = from(&[
+            base,
+            ("RELINK_REPUTATION_RECHECK_S", "3600"),
+            ("RELINK_REPUTATION_RECHECK_BATCH", "50"),
+            ("RELINK_REPUTATION_RECHECK_CONCURRENCY", "8"),
+            ("RELINK_REPUTATION_RECHECK_REASON", " malware "),
+        ])
+        .unwrap();
+        assert_eq!(
+            r.reputation.recheck,
+            RecheckConfig {
+                interval: Some(Duration::from_secs(3600)),
+                batch: 50,
+                concurrency: 8,
+                reason: AbuseCategory::Malware,
+            }
+        );
+        // 50 links, 8 at a time: 7 rounds of 3 s and 5 s, and a minute.
+        assert_eq!(
+            r.reputation.recheck.lease(Duration::from_secs(3)),
+            Duration::from_secs(7 * 8 + 60)
+        );
+        let off = from(&[base, ("RELINK_REPUTATION_RECHECK_S", "0")]).unwrap();
+        assert_eq!(off.reputation.recheck.interval, None);
+        for (name, bad) in [
+            ("RELINK_REPUTATION_RECHECK_S", "2592001"),
+            ("RELINK_REPUTATION_RECHECK_BATCH", "0"),
+            ("RELINK_REPUTATION_RECHECK_CONCURRENCY", "65"),
+            ("RELINK_REPUTATION_RECHECK_REASON", "fraud"),
+        ] {
+            let e = from(&[base, (name, bad)]).unwrap_err();
+            assert!(e.starts_with(&format!("{name}:")), "{name}={bad:?}: {e}");
+        }
         for (raw, want) in [
             ("off", ChainFollow::Off),
             (" links ", ChainFollow::Links),

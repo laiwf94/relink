@@ -27,6 +27,11 @@
 //! one whose redirect chain, followed five hops through this deployment's
 //! links and other sites' redirects ([`crate::resolver::Walk`]), reaches a
 //! URL that does.
+//!
+//! Stored links are screened again every day by a sweep the instances
+//! share ([`Recheck`], docs/DESIGN.md, "Rechecking links"): a link whose
+//! URLs or chains a feed has come to list since it was written is taken
+//! down as a report on it would take it down.
 
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -38,14 +43,17 @@ use relink_core::site::{self, Target};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
 use tokio::sync::{Notify, watch};
+use tokio::task::JoinSet;
 use url::{Host, Url};
 
-use crate::api::ApiError;
+use crate::abuse::take_down_listed;
+use crate::api::{ApiError, link_urls};
 use crate::metrics::{DbOp, Metrics};
+use crate::model::AbuseCategory;
 use crate::resolver::{Chain, ChainScope, Hop, HopFetcher, Local, Via, Walk};
 use crate::server::App;
-use crate::store::{CHANGES_CHANNEL, Db, DbError, link_key};
-use crate::util::stopped;
+use crate::store::{CHANGES_CHANNEL, Db, DbError, StoredLink, columns, link_key};
+use crate::util::{secure_random, stopped};
 
 /// The [`CHANGES_CHANNEL`] payload sent when a feed's entries change.
 pub const REPUTATION_CHANGED: &str = "reputation";
@@ -122,6 +130,8 @@ pub struct ReputationConfig {
     /// Time one screening may spend asking other sites where they redirect
     /// (`RELINK_CHAIN_TIMEOUT_MS`).
     pub chain_timeout: Duration,
+    /// The recheck of stored links (`RELINK_REPUTATION_RECHECK_*`).
+    pub recheck: RecheckConfig,
 }
 
 /// How far redirect chains are followed when links are screened.
@@ -867,19 +877,83 @@ async fn load_prefixes(db: &Db) -> Result<PrefixSet, DbError> {
 /// once, and the link's own URLs before any chain is followed. Every URL is
 /// also scored for lookalikes.
 pub(crate) async fn screen(app: &App, urls: &[(String, &str)]) -> Result<(), ApiError> {
+    match find_listed(app, urls, Purpose::Write).await {
+        Ok(None) => Ok(()),
+        Ok(Some(l)) => Err(blocked(&l.field, l.hop.as_ref(), &l.hit)),
+        Err(e) => {
+            app.metrics.db_error(DbOp::Reputation);
+            Err(e.into())
+        }
+    }
+}
+
+/// Why URLs are screened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Purpose {
+    /// A link is being written: a listed URL refuses the write, and hosts
+    /// are scored for lookalikes.
+    Write,
+    /// A stored link is rechecked ([`Recheck`]): a listed URL takes it
+    /// down. Hosts were scored when the link was written.
+    Recheck,
+}
+
+/// A URL a feed lists, among a link's URLs or the URLs their chains reach.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Listed {
+    /// The field whose URL, or whose chain, it is.
+    pub field: String,
+    /// The hop of the chain, when it is not the field's own URL.
+    pub hop: Option<Hop>,
+    pub hit: Hit,
+}
+
+impl Listed {
+    /// In words, for a moderation case's note.
+    fn describe(&self, url: &str) -> String {
+        match &self.hop {
+            None => format!(
+                "{} {url} is on the {} blocklist (as {})",
+                self.field, self.hit.feed, self.hit.expression
+            ),
+            Some(hop) => format!(
+                "{} {url} leads, {} hop{} on, to {}, on the {} blocklist (as {})",
+                self.field,
+                hop.depth,
+                if hop.depth == 1 { "" } else { "s" },
+                hop.url,
+                self.hit.feed,
+                self.hit.expression
+            ),
+        }
+    }
+}
+
+/// The first of `urls`, or of the URLs their redirect chains lead to, that
+/// a feed lists. The link's own URLs are checked before any chain is
+/// followed, and each depth of the chains before the next is asked for.
+async fn find_listed(
+    app: &App,
+    urls: &[(String, &str)],
+    purpose: Purpose,
+) -> Result<Option<Listed>, DbError> {
     let mut starts: Vec<&str> = Vec::with_capacity(urls.len());
     for (field, url) in urls {
         if starts.contains(url) {
             continue;
         }
         starts.push(url);
-        if let Some(hit) = check_hop(app, field, url, 0).await? {
-            return Err(blocked(field, None, &hit));
+        if let Some(hit) = check_hop(app, field, url, 0, purpose).await? {
+            return Ok(Some(Listed {
+                field: field.clone(),
+                hop: None,
+                hit,
+            }));
         }
     }
     let follow = app.cfg.reputation.chain;
     if follow == ChainFollow::Off || starts.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let locate = |u: &Url| locate(app, u);
     let scope = ChainScope {
@@ -895,11 +969,12 @@ pub(crate) async fn screen(app: &App, urls: &[(String, &str)]) -> Result<(), Api
     let mut walk = Walk::new(&starts);
     let result = loop {
         if !walk.step(&app.resolver, &scope).await {
-            break Ok(());
+            break Ok(None);
         }
         let chain = walk.chain();
-        if let Err(e) = check_level(app, urls, chain, walk.level()).await {
-            break Err(e);
+        match check_level(app, urls, chain, walk.level(), purpose).await {
+            Ok(None) => {}
+            found => break found,
         }
     };
     let chain = walk.chain();
@@ -914,7 +989,8 @@ async fn check_level(
     urls: &[(String, &str)],
     chain: &Chain,
     level: std::ops::Range<usize>,
-) -> Result<(), ApiError> {
+    purpose: Purpose,
+) -> Result<Option<Listed>, DbError> {
     for i in level {
         let hop = &chain.hops[i];
         match hop.via {
@@ -926,21 +1002,32 @@ async fn check_level(
             .iter()
             .find(|(_, u)| u == start)
             .map_or("url", |(f, _)| f.as_str());
-        if let Some(hit) = check_hop(app, field, &hop.url, hop.depth).await? {
-            return Err(blocked(field, Some(hop), &hit));
+        if let Some(hit) = check_hop(app, field, &hop.url, hop.depth, purpose).await? {
+            return Ok(Some(Listed {
+                field: field.to_owned(),
+                hop: Some(hop.clone()),
+                hit,
+            }));
         }
     }
-    Ok(())
+    Ok(None)
 }
 
-/// Scores one URL of a chain for lookalikes and looks it up in the feeds.
-async fn check_hop(app: &App, field: &str, url: &str, hop: u8) -> Result<Option<Hit>, ApiError> {
+/// Looks one URL of a chain up in the feeds and, when a link is written,
+/// scores it for lookalikes.
+async fn check_hop(
+    app: &App,
+    field: &str,
+    url: &str,
+    hop: u8,
+    purpose: Purpose,
+) -> Result<Option<Hit>, DbError> {
     app.metrics.reputation_checks.inc();
-    flag_lookalike(app, field, url, hop);
-    let hit = app.reputation.check(&app.db, url).await.inspect_err(|_| {
-        app.metrics.db_error(DbOp::Reputation);
-    })?;
-    if let Some(hit) = &hit {
+    if purpose == Purpose::Write {
+        flag_lookalike(app, field, url, hop);
+    }
+    let hit = app.reputation.check(&app.db, url).await?;
+    if let (Some(hit), Purpose::Write) = (&hit, purpose) {
         app.metrics.reputation_blocked.inc();
         tracing::info!(field, hop, feed = %hit.feed, expression = %hit.expression,
             "destination refused: on a blocklist");
@@ -1487,6 +1574,410 @@ impl ReputationWorker {
             }
         })
     }
+}
+
+// ---------------------------------------------------------------------------
+// Rechecking stored links
+
+/// The recheck sweep's settings (`RELINK_REPUTATION_RECHECK_*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecheckConfig {
+    /// From the start of one sweep to the start of the next; `None` when
+    /// this instance takes no part (`RELINK_REPUTATION_RECHECK_S=0`).
+    pub interval: Option<Duration>,
+    /// Links handed out to an instance at a time.
+    pub batch: u32,
+    /// Links of a batch screened at once.
+    pub concurrency: u32,
+    /// Why a link is taken down when its case has no reports to say.
+    pub reason: AbuseCategory,
+}
+
+impl Default for RecheckConfig {
+    fn default() -> RecheckConfig {
+        RecheckConfig {
+            interval: Some(Duration::from_secs(86_400)),
+            batch: 200,
+            concurrency: 4,
+            reason: AbuseCategory::Phishing,
+        }
+    }
+}
+
+impl RecheckConfig {
+    /// How long an instance holds a batch: long enough for every link of it
+    /// to walk its chains until `chain_timeout` and a few queries more, at
+    /// `concurrency` links at once, and a minute to spare.
+    pub fn lease(&self, chain_timeout: Duration) -> Duration {
+        let rounds = self.batch.div_ceil(self.concurrency.max(1));
+        (chain_timeout + Duration::from_secs(5)) * rounds + Duration::from_secs(60)
+    }
+}
+
+/// What a claim on the sweep found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Claim {
+    /// Links `first..=last` to recheck, held under `token`.
+    Batch { first: i64, last: i64, token: i64 },
+    /// The sweep in progress ended: every batch of it is done.
+    Finished { links: i64, taken_down: i64 },
+    /// Nothing to do here: no sweep is due, or every batch left is held by
+    /// another instance.
+    Idle,
+}
+
+/// What one [`Recheck::round`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    /// Rechecked a batch of `links`, taking `taken_down` of them down.
+    Batch { links: u64, taken_down: u64 },
+    /// Ended the sweep.
+    Finished,
+    /// Found nothing to do, or failed; the worker waits for its poll.
+    Idle,
+}
+
+/// Re-screens every stored link against the feeds once per interval,
+/// shared by every instance that takes part: a link whose URLs, or the
+/// URLs its redirect chains reach, a feed now lists is taken down as a
+/// report on it would take it down ([`crate::abuse::take_down_listed`]).
+pub struct Recheck {
+    app: Arc<App>,
+    cfg: RecheckConfig,
+    lease: Duration,
+}
+
+impl Recheck {
+    /// `None` when this instance takes no part.
+    pub fn new(app: Arc<App>) -> Option<Recheck> {
+        let cfg = app.cfg.reputation.recheck;
+        cfg.interval?;
+        let lease = cfg.lease(app.cfg.reputation.chain_timeout);
+        Some(Recheck { app, cfg, lease })
+    }
+
+    /// Rounds until `stop`: at once after a batch, otherwise after the
+    /// reputation poll.
+    pub async fn run(self, mut stop: watch::Receiver<bool>) {
+        loop {
+            let progress = tokio::select! {
+                p = self.round() => p,
+                _ = stopped(&mut stop) => return,
+            };
+            if matches!(progress, Progress::Batch { .. }) {
+                continue;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(self.app.cfg.reputation.poll) => {}
+                _ = stopped(&mut stop) => return,
+            }
+        }
+    }
+
+    /// Claims a batch and rechecks it, or ends or begins a sweep. Nothing
+    /// is claimed while no feed lists anything: no link could fail.
+    pub async fn round(&self) -> Progress {
+        let app = &self.app;
+        if app.reputation.prefixes().is_empty() {
+            return Progress::Idle;
+        }
+        let claim = match self.claim().await {
+            Ok(c) => c,
+            Err(e) => {
+                app.metrics.db_error(DbOp::Reputation);
+                tracing::warn!(error = %e, "could not claim links to recheck");
+                return Progress::Idle;
+            }
+        };
+        let (first, last, token) = match claim {
+            Claim::Idle => return Progress::Idle,
+            Claim::Finished { links, taken_down } => {
+                app.metrics.reputation_recheck_sweeps.inc();
+                tracing::info!(
+                    links,
+                    taken_down,
+                    "blocklist recheck of every link finished"
+                );
+                return Progress::Finished;
+            }
+            Claim::Batch { first, last, token } => (first, last, token),
+        };
+        // Within the lease, with time left to record the batch done; one
+        // that overruns it is taken up again once the lease runs out.
+        let budget = self.lease.saturating_sub(Duration::from_secs(30));
+        let outcome = match tokio::time::timeout(budget, self.batch(first, last)).await {
+            Ok(r) => r,
+            Err(_) => {
+                tracing::warn!(
+                    first,
+                    last,
+                    "a blocklist recheck batch did not finish within its lease"
+                );
+                return Progress::Idle;
+            }
+        };
+        match outcome {
+            Ok((links, taken_down)) => {
+                if let Err(e) = self.complete(first, token, links, taken_down).await {
+                    app.metrics.db_error(DbOp::Reputation);
+                    tracing::warn!(error = %e, first, last,
+                        "could not record a blocklist recheck batch done; it will be rechecked");
+                }
+                Progress::Batch { links, taken_down }
+            }
+            Err(e) => {
+                app.metrics.db_error(DbOp::Reputation);
+                tracing::warn!(error = %e, first, last,
+                    "a blocklist recheck batch failed; it will be retried");
+                if let Err(e) = self.release(first, token).await {
+                    tracing::warn!(error = %e, first, "could not release a blocklist recheck batch");
+                }
+                Progress::Idle
+            }
+        }
+    }
+
+    /// Under the lock of the sweep's row: a batch whose holder's lease ran
+    /// out, else the next links of the sweep in progress, beginning a sweep
+    /// if one is due, else the end of the sweep when no batch is left.
+    pub async fn claim(&self) -> Result<Claim, DbError> {
+        let db = &self.app.db;
+        let interval = self.cfg.interval.unwrap_or_default().as_secs_f64();
+        let lease = self.lease.as_secs_f64();
+        let batch = i64::from(self.cfg.batch);
+        let mut bytes = [0u8; 8];
+        secure_random(&mut bytes);
+        let token = i64::from_le_bytes(bytes);
+        db.timed(async {
+            let mut tx = db.begin().await?;
+            let row = sqlx::query(
+                "SELECT active, next_id, \
+                        coalesce(started_at <= now() - make_interval(secs => $1), true) AS due \
+                   FROM reputation_sweep FOR UPDATE",
+            )
+            .bind(interval)
+            .fetch_one(&mut *tx)
+            .await?;
+            let active: bool = row.try_get("active")?;
+            let mut next_id: i64 = row.try_get("next_id")?;
+            if active {
+                let lapsed = sqlx::query(
+                    "UPDATE reputation_sweep_batches \
+                        SET lease_until = now() + make_interval(secs => $1), token = $2 \
+                      WHERE first_id = (SELECT first_id FROM reputation_sweep_batches \
+                                         WHERE lease_until <= now() ORDER BY first_id LIMIT 1) \
+                  RETURNING first_id, last_id",
+                )
+                .bind(lease)
+                .bind(token)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if let Some(r) = lapsed {
+                    let claim = Claim::Batch {
+                        first: r.try_get("first_id")?,
+                        last: r.try_get("last_id")?,
+                        token,
+                    };
+                    tx.commit().await?;
+                    return Ok(claim);
+                }
+            } else if row.try_get("due")? {
+                sqlx::query(
+                    "UPDATE reputation_sweep SET active = true, started_at = now(), next_id = 0, \
+                            links = 0, taken_down = 0",
+                )
+                .execute(&mut *tx)
+                .await?;
+                next_id = 0;
+            } else {
+                return Ok(Claim::Idle);
+            }
+            let last: Option<i64> = sqlx::query_scalar(
+                "SELECT max(id) FROM (SELECT id FROM links WHERE id > $1 ORDER BY id LIMIT $2) s",
+            )
+            .bind(next_id)
+            .bind(batch)
+            .fetch_one(&mut *tx)
+            .await?;
+            let claim = if let Some(last) = last {
+                sqlx::query(
+                    "INSERT INTO reputation_sweep_batches (first_id, last_id, lease_until, token) \
+                     VALUES ($1, $2, now() + make_interval(secs => $3), $4)",
+                )
+                .bind(next_id + 1)
+                .bind(last)
+                .bind(lease)
+                .bind(token)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query("UPDATE reputation_sweep SET next_id = $1")
+                    .bind(last)
+                    .execute(&mut *tx)
+                    .await?;
+                Claim::Batch {
+                    first: next_id + 1,
+                    last,
+                    token,
+                }
+            } else {
+                let ended = sqlx::query(
+                    "UPDATE reputation_sweep SET active = false, finished_at = now() \
+                      WHERE NOT EXISTS (SELECT 1 FROM reputation_sweep_batches) \
+                  RETURNING links, taken_down",
+                )
+                .fetch_optional(&mut *tx)
+                .await?;
+                match ended {
+                    Some(r) => Claim::Finished {
+                        links: r.try_get("links")?,
+                        taken_down: r.try_get("taken_down")?,
+                    },
+                    None => Claim::Idle,
+                }
+            };
+            tx.commit().await?;
+            Ok(claim)
+        })
+        .await
+    }
+
+    /// Rechecks the links `first..=last` that are not down, `concurrency`
+    /// at a time. A link a moderator restored and nobody changed since is
+    /// left alone: the moderator overruled the feeds for it. Returns how
+    /// many it rechecked and took down.
+    async fn batch(&self, first: i64, last: i64) -> Result<(u64, u64), DbError> {
+        let db = &self.app.db;
+        let rows = db
+            .timed(
+                sqlx::query(concat!(
+                    "SELECT ",
+                    columns!(),
+                    " FROM links WHERE id BETWEEN $1 AND $2 AND takedown_reason IS NULL \
+                       AND NOT EXISTS (SELECT 1 FROM moderation_cases c \
+                                        WHERE c.link_id = links.id AND c.status = 'restored' \
+                                          AND c.decided_at >= links.updated_at) \
+                     ORDER BY id"
+                ))
+                .bind(first)
+                .bind(last)
+                .fetch_all(db.pool()),
+            )
+            .await?;
+        let mut links = Vec::with_capacity(rows.len());
+        for row in &rows {
+            match db.row_to_link(row) {
+                Ok(link) => links.push(link),
+                Err(e) => tracing::warn!(error = %e, "a stored link could not be read to recheck"),
+            }
+        }
+        let n = links.len() as u64;
+        let concurrency = self.cfg.concurrency.max(1) as usize;
+        let mut running: JoinSet<Result<bool, DbError>> = JoinSet::new();
+        let mut taken_down = 0;
+        let mut failed: Option<DbError> = None;
+        let mut pending = links.into_iter();
+        loop {
+            while running.len() < concurrency {
+                let Some(link) = pending.next() else { break };
+                running.spawn(recheck(self.app.clone(), self.cfg.reason, link));
+            }
+            let Some(done) = running.join_next().await else {
+                break;
+            };
+            match done {
+                Ok(Ok(down)) => taken_down += u64::from(down),
+                Ok(Err(e)) => {
+                    // The rest of the batch waits for the retry.
+                    failed.get_or_insert(e);
+                    pending = Vec::new().into_iter();
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "a blocklist recheck task failed");
+                    failed.get_or_insert(DbError::Other(e.to_string()));
+                    pending = Vec::new().into_iter();
+                }
+            }
+        }
+        match failed {
+            Some(e) => Err(e),
+            None => Ok((n, taken_down)),
+        }
+    }
+    /// Records batch `first` done, if this instance still holds it, and
+    /// counts it in the sweep.
+    async fn complete(
+        &self,
+        first: i64,
+        token: i64,
+        links: u64,
+        taken_down: u64,
+    ) -> Result<(), DbError> {
+        let db = &self.app.db;
+        db.timed(
+            sqlx::query(
+                "WITH done AS (DELETE FROM reputation_sweep_batches \
+                                WHERE first_id = $1 AND token = $2 RETURNING 1) \
+                 UPDATE reputation_sweep SET links = links + $3, taken_down = taken_down + $4 \
+                  WHERE EXISTS (SELECT 1 FROM done)",
+            )
+            .bind(first)
+            .bind(token)
+            .bind(links as i64)
+            .bind(taken_down as i64)
+            .execute(db.pool()),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Hands batch `first` back at once, for any instance to retry.
+    async fn release(&self, first: i64, token: i64) -> Result<(), DbError> {
+        let db = &self.app.db;
+        db.timed(
+            sqlx::query(
+                "UPDATE reputation_sweep_batches SET lease_until = now() \
+                  WHERE first_id = $1 AND token = $2",
+            )
+            .bind(first)
+            .bind(token)
+            .execute(db.pool()),
+        )
+        .await
+        .map(|_| ())
+    }
+}
+
+/// Re-screens one stored link, and takes it down if a feed lists one of
+/// its URLs or a URL its chains reach. Returns whether it did.
+async fn recheck(app: Arc<App>, reason: AbuseCategory, link: StoredLink) -> Result<bool, DbError> {
+    let app = &*app;
+    let link = &link;
+    app.metrics.reputation_rechecked.inc();
+    let urls = link_urls(
+        Some(&link.destinations),
+        link.fallback_url.as_deref(),
+        Some(&link.rules),
+        link.app.as_ref(),
+    );
+    let Some(listed) = find_listed(app, &urls, Purpose::Recheck).await? else {
+        return Ok(false);
+    };
+    let url = urls
+        .iter()
+        .find(|(f, _)| *f == listed.field)
+        .map_or("", |(_, u)| *u);
+    let by = format!("blocklist:{}", listed.hit.feed);
+    let note = format!("Recheck: {}", listed.describe(url));
+    let Some(case) = take_down_listed(&app.db, link.id, &by, note, reason).await? else {
+        return Ok(false);
+    };
+    app.metrics.takedowns.inc();
+    app.metrics.takedowns_automatic.inc();
+    app.metrics.reputation_recheck_takedowns.inc();
+    tracing::info!(case, link = link.id, field = %listed.field,
+            hop = listed.hop.as_ref().map_or(0, |h| h.depth), feed = %listed.hit.feed,
+            expression = %listed.hit.expression, "link taken down: rechecked and on a blocklist");
+    Ok(true)
 }
 
 async fn notify_changed(

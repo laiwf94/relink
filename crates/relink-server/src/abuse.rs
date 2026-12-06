@@ -550,6 +550,63 @@ pub(crate) fn clip_note(mut note: String) -> String {
     note
 }
 
+/// Takes link `link_id` down because a blocklist feed lists one of its
+/// URLs, or a URL its redirect chains reach, found when stored links are
+/// rechecked ([`reputation::Recheck`]): through its open case (opened if it
+/// has none), decided by `by` (`blocklist:<feed>`), as a report on it would
+/// have been. The reason is the one its reports give most, or `fallback`
+/// when it has none. `None` when the link is gone or already down, or a
+/// moderator decided the case first.
+pub(crate) async fn take_down_listed(
+    db: &Db,
+    link_id: i64,
+    by: &str,
+    note: String,
+    fallback: AbuseCategory,
+) -> Result<Option<i64>, DbError> {
+    let row = db
+        .timed(
+            sqlx::query(
+                "INSERT INTO moderation_cases (link_id) \
+                 SELECT id FROM links WHERE id = $1 AND takedown_reason IS NULL \
+                 ON CONFLICT (link_id) WHERE status = 'open' DO UPDATE SET link_id = EXCLUDED.link_id \
+                 RETURNING id, phishing, malware, spam, other",
+            )
+            .bind(link_id)
+            .fetch_optional(db.pool()),
+        )
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let case_id: i64 = row.try_get("id").map_err(DbError::from)?;
+    let mut counts = [0i32; 4];
+    for (n, c) in counts.iter_mut().zip(AbuseCategory::ALL) {
+        *n = row.try_get(c.as_str()).map_err(DbError::from)?;
+    }
+    let reason = leading_category(counts, fallback);
+    match take_down(db, case_id, reason, by, Some(&clip_note(note))).await {
+        Ok(()) => Ok(Some(case_id)),
+        Err(DbError::Precondition(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The category reported most often (`counts` in [`AbuseCategory::ALL`]
+/// order, ties to the earlier one), or `fallback` without reports.
+fn leading_category(counts: [i32; 4], fallback: AbuseCategory) -> AbuseCategory {
+    let (i, n) = counts
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(&a.0)))
+        .unwrap_or((0, &0));
+    if *n > 0 {
+        AbuseCategory::ALL[i]
+    } else {
+        fallback
+    }
+}
+
 fn db_error(app: &App, e: &DbError) {
     if matches!(e, DbError::Unavailable(_) | DbError::Other(_)) {
         app.metrics.db_error(DbOp::Abuse);
@@ -634,6 +691,12 @@ pub async fn decide(
         let code: String = row.try_get("code")?;
         let workspace_id: i64 = row.try_get("workspace_id")?;
         let current: Option<String> = row.try_get("takedown_reason")?;
+        // A link already down through another case stays as it is.
+        if matches!(decision, Decision::TakeDown(_)) && current.is_some() {
+            return Ok(Err(DbError::Precondition(
+                "the link is already taken down".into(),
+            )));
+        }
         let reason = match decision {
             Decision::TakeDown(r) => Some(r),
             _ => None,
@@ -1161,6 +1224,21 @@ mod tests {
 
     fn signer() -> Signer {
         Signer::new([7; 32])
+    }
+
+    #[test]
+    fn a_recheck_takedown_gives_the_reason_reported_most() {
+        let f = AbuseCategory::Other;
+        assert_eq!(leading_category([0, 0, 0, 0], f), AbuseCategory::Other);
+        assert_eq!(
+            leading_category([0, 0, 0, 0], AbuseCategory::Phishing),
+            AbuseCategory::Phishing
+        );
+        assert_eq!(leading_category([1, 3, 0, 0], f), AbuseCategory::Malware);
+        assert_eq!(leading_category([0, 0, 2, 1], f), AbuseCategory::Spam);
+        // Ties go to the earlier, more harmful category.
+        assert_eq!(leading_category([2, 2, 2, 2], f), AbuseCategory::Phishing);
+        assert_eq!(leading_category([0, 1, 0, 1], f), AbuseCategory::Malware);
     }
 
     #[test]

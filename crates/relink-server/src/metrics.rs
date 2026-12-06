@@ -422,6 +422,11 @@ pub struct Metrics {
     pub reputation_failures: Counter,
     pub reputation_checks: Counter,
     pub reputation_blocked: Counter,
+    /// The recheck of stored links: links re-screened, links it took down
+    /// and sweeps of every link finished.
+    pub reputation_rechecked: Counter,
+    pub reputation_recheck_takedowns: Counter,
+    pub reputation_recheck_sweeps: Counter,
     pub lookalike_flagged: Counter,
     /// Links refused by a workspace's hourly limit (src/velocity.rs), and
     /// of them those under the stricter limit of probation.
@@ -519,6 +524,9 @@ impl Default for Metrics {
             reputation_failures: Counter::default(),
             reputation_checks: Counter::default(),
             reputation_blocked: Counter::default(),
+            reputation_rechecked: Counter::default(),
+            reputation_recheck_takedowns: Counter::default(),
+            reputation_recheck_sweeps: Counter::default(),
             lookalike_flagged: Counter::default(),
             velocity_exceeded: Counter::default(),
             velocity_exceeded_probation: Counter::default(),
@@ -661,7 +669,7 @@ impl Metrics {
             .iter()
             .map(|k| (k.as_str(), self.quota_exceeded_count(*k))),
         );
-        let counters: [(&str, &str, u64); 75] = [
+        let counters: [(&str, &str, u64); 78] = [
             (
                 "relink_kv_writes_total",
                 "Link and domain records written to Workers KV.",
@@ -803,6 +811,21 @@ impl Metrics {
                 self.reputation_blocked.get(),
             ),
             (
+                "relink_reputation_rechecked_total",
+                "Stored links re-screened against the blocklist feeds by the recheck sweep.",
+                self.reputation_rechecked.get(),
+            ),
+            (
+                "relink_reputation_recheck_takedowns_total",
+                "Links the recheck sweep took down: a feed now lists one of their URLs or a URL their redirect chains reach.",
+                self.reputation_recheck_takedowns.get(),
+            ),
+            (
+                "relink_reputation_recheck_sweeps_total",
+                "Recheck sweeps finished, each having re-screened every stored link once.",
+                self.reputation_recheck_sweeps.get(),
+            ),
+            (
                 "relink_lookalike_flagged_total",
                 "Link URLs written whose host looks like a protected brand's.",
                 self.lookalike_flagged.get(),
@@ -859,7 +882,7 @@ impl Metrics {
             ),
             (
                 "relink_takedowns_automatic_total",
-                "Links taken down automatically: reported, and on a blocklist feed.",
+                "Links taken down automatically because a blocklist feed lists them: when reported, or when rechecked.",
                 self.takedowns_automatic.get(),
             ),
             (

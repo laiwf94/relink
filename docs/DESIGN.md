@@ -2542,8 +2542,92 @@ and the app targets' web URLs. A listed one is refused with 422
 `destination_blocked`, naming the field, the feed and the expression. A
 prefix match that cannot be confirmed because Postgres is down is refused
 with 503 like any other write. Links written before a feed listed their
-destination are not rechecked on a schedule yet; one that is reported is
-taken down at once ("Reports and takedowns").
+destination are found by the daily recheck ("Rechecking links"), or
+sooner when someone reports them ("Reports and takedowns").
+
+## Rechecking links
+
+A feed usually lists a phishing host days after links to it were made,
+so a link that passed every check when it was written may lead to a
+listed URL a week later. Every instance therefore takes part in a sweep
+that re-screens every stored link once per `RELINK_REPUTATION_RECHECK_S`
+(a day): `Recheck` in `src/reputation.rs`, migration 0031.
+
+**Sharing a sweep.** One row, `reputation_sweep`, says whether a sweep is
+in progress, when it began and the highest link ID handed out so far. An
+instance looking for work locks that row and, in the same transaction,
+takes the first of these that exists:
+1. a batch in `reputation_sweep_batches` whose holder's lease ran out;
+2. the next `RELINK_REPUTATION_RECHECK_BATCH` (200) link IDs, as a new
+   batch under its own lease and a random token;
+3. when no batch is left, the end of the sweep.
+
+With no sweep in progress, an instance begins one if the last began an
+interval ago or more. Sweeps therefore start a day apart however long
+each takes, and every instance agrees on when one is due.
+
+Claims are a few indexed statements under one row lock. The links
+themselves are written only when one is taken down, so a sweep adds no
+bloat or WAL to the busiest table. A lease lasts long enough for every
+link of the batch to walk its chains until the chain timeout,
+`RELINK_REPUTATION_RECHECK_CONCURRENCY` (4) links at a time, plus a
+minute. An instance that dies or stalls holding a batch only delays those
+links until the lease runs out, when another instance takes them up.
+
+If a batch's recheck fails because Postgres did not answer, the batch is
+handed back at once. A finished batch is deleted only by the instance
+holding its token, and the same statement adds to the sweep's counts of
+links rechecked and taken down. While no feed lists anything, no instance
+claims at all, since no link could fail; the first sweep begins when a
+feed is first loaded.
+
+**What is rechecked.** Every link that is not already down, enabled or
+not, since a disabled link can be enabled again without changing its
+URLs. A link is screened on the same URLs a write screens (destinations,
+fallback, rules' URLs, app targets' web URLs) and on their redirect
+chains, followed and bounded exactly as in "Redirect chains" and set by
+`RELINK_CHAIN_FOLLOW`. Hosts are not scored for lookalikes again; that
+was done when the link was written. A chain that runs through a
+taken-down link here still reaches the listed URL behind it, so the link
+at its start goes down too.
+
+A link a moderator restored, and that nobody has changed since, is
+skipped: the moderator overruled the feeds for it. Once its owner changes
+it, the sweep rechecks it again.
+
+**Taking a link down.** A link that fails goes down the way a report on
+it would ("Reports and takedowns"): through its open case, or a new one
+if it has none, decided by `blocklist:<feed>`. The case decision, the
+change notification, the KV tombstone and the audit entry are written in
+one transaction.
+
+The reason is the one the case's reports give most. Ties go to the more
+harmful category, in the order phishing, malware, spam, other. With no
+reports, the reason is `RELINK_REPUTATION_RECHECK_REASON` (`phishing`).
+
+The note tells the moderator who reads the case what was found, cut to
+the 2,000 characters a case keeps:
+`Recheck: destinations[0].url https://s.example.com/x leads, 1 hop on, to
+https://kit.phish.example/login, on the urlhaus blocklist (as
+phish.example/)`. A link a moderator or a report took down in the
+meantime is left as it is.
+
+**Cost.** Take a link that no feed lists and whose URLs do not redirect.
+Rechecking it costs the in-memory prefix lookups of its URLs. With
+`RELINK_CHAIN_FOLLOW=all`, it also costs one `GET` that reads no body for
+each URL on another site. Links on this deployment are resolved through
+the redirect cache.
+
+**Metrics.** Links rechecked are counted in
+`relink_reputation_rechecked_total`. Recheck takedowns are counted in
+`relink_reputation_recheck_takedowns_total`, and also in
+`relink_takedowns_automatic_total`. Finished sweeps are counted in
+`relink_reputation_recheck_sweeps_total`. Each sweep's totals are logged
+when it ends and kept in its row.
+
+**Tests.** `crates/relink-server/tests/reputation.rs` runs two instances
+over one sweep and checks that each link is rechecked exactly once
+between them.
 
 ## Lookalike domains
 
@@ -2977,6 +3061,8 @@ and counts the clicks it could not write.
 | Blocklist feed down, wrong or empty | The fetch rolls back and the feed keeps the entries it had; retried after 30 s, doubling to the refresh interval, with the reason in `reputation_feeds.last_error`. |
 | Reports while Postgres is down | 503; the challenge is not spent, so the reporter can send it again within its ten minutes. |
 | Takedown while the KV API is failing | The origin serves the warning page at once; the tombstone waits in the outbox and the edge keeps serving the old record until a retry succeeds. |
+| Instance dies holding a recheck batch | Another instance rechecks those links once the batch's lease runs out (a few minutes); the sweep ends only when every batch is done. |
+| Postgres down during a recheck | The batch is handed back for any instance to retry; links already taken down stay down and are skipped. |
 | Blocklist notification lost | The prefix set is reloaded at the next poll (`RELINK_REPUTATION_POLL_MS`, 10 s). |
 
 ## Limits
@@ -2996,6 +3082,7 @@ and counts the clicks it could not write.
 | Schedules | 20 pending per link; `run_at` within 10 years; due schedules looked for every second (`RELINK_SCHEDULE_POLL_MS`), 100 per query |
 | QR codes | byte mode, versions 1 to 40: 2,953 bytes at L, 2,331 at M, 1,663 at Q, 1,273 at H; quiet zone 0 to 16 modules (4 by default); 1 to 32 pixels per module (8 by default); `GET /v1/links/{code}/qr` cached privately for 5 minutes |
 | Blocklist feeds | 32; bodies up to 64 MiB (`RELINK_REPUTATION_MAX_FEED_MB`, 1 to 4,096); 2,000,000 distinct entries each (`RELINK_REPUTATION_MAX_ENTRIES`, 1 to 10⁸); lines up to 4 KiB; fetched hourly (`RELINK_REPUTATION_REFRESH_S`) within 2 minutes (`RELINK_REPUTATION_TIMEOUT_MS`); 5 redirects; 30 expressions per URL checked; 4 bytes of memory per entry |
+| Recheck of stored links | Every link once a day (`RELINK_REPUTATION_RECHECK_S`: 1 s to 30 days, or 0 to take no part), in batches of 200 (`RELINK_REPUTATION_RECHECK_BATCH`: 1 to 10,000), 4 links at a time per instance (`RELINK_REPUTATION_RECHECK_CONCURRENCY`: 1 to 64) |
 | Redirect chains screened | 5 hops from each URL, 32 URLs per screening, remote servers asked for 3 s (`RELINK_CHAIN_TIMEOUT_MS`, 100 to 60,000); `Location` up to 4 KiB |
 | Abuse reports | proof of work of 18 bits (`RELINK_ABUSE_POW_BITS`, 0 to 28); challenges valid 10 minutes and spent once; 30 reports per address and hour in bursts of 10 (`RELINK_ABUSE_REPORTS_PER_HOUR`); URL 2,048 characters, comment 2,000, contact 254; 100,000 addresses tracked |
 | Velocity and probation | hourly link limits of 1 to 10,000,000 or none (`RELINK_VELOCITY_LINKS_PER_HOUR`, unlimited by default; `RELINK_PROBATION_LINKS_PER_HOUR`, 100); counted in one-minute steps; probation of 0 to 365 days (`RELINK_PROBATION_DAYS`, 0 by default) |

@@ -47,6 +47,19 @@ Added:
   answers every visit with a 410 warning page that does not name the
   destination, publishes a tombstone to KV that the edge answers with the
   same page, and cannot be lifted from a tenant transaction.
+- **Daily recheck of stored links** (`src/reputation.rs`, migration 0031).
+  Every `RELINK_REPUTATION_RECHECK_S` (a day) the instances share one
+  sweep of every link that is not down, in leased batches of
+  `RELINK_REPUTATION_RECHECK_BATCH` consecutive IDs, re-screening each
+  link's URLs and redirect chains as a write would. A link a feed now
+  lists is taken down through its open case as `blocklist:<feed>`, for
+  the reason its reports give most or `RELINK_REPUTATION_RECHECK_REASON`,
+  with the URL, hop and expression in the note. A link a moderator
+  restored is left up until it is changed. A crashed instance's batch
+  is taken up when its lease runs out, and no sweep runs while no feed
+  lists anything. Counted in `relink_reputation_rechecked_total`,
+  `relink_reputation_recheck_takedowns_total` and
+  `relink_reputation_recheck_sweeps_total`.
 - **Velocity limits and probation** (`src/velocity.rs`, migration 0029).
   `RELINK_VELOCITY_LINKS_PER_HOUR` caps any workspace's links an hour and
   `RELINK_PROBATION_LINKS_PER_HOUR` a workspace younger than
@@ -97,6 +110,8 @@ Fixed:
 - A request cancelled while its transaction began could put a connection
   back in the pool still acting as the tenant role (#93).
 - Float settings accepted `NaN` (#98).
+- An automatic takedown of a link whose listed URL was close to 2 KB long
+  failed, because its note was longer than a case keeps (#103).
 - Flaky tests: the large-backlog flush (#90), the feed 304 counter (#92),
   feed seeding racing the prefix reload (#94), a second origin compared
   before it heard of a domain change (#95), an outage test's first
@@ -105,8 +120,6 @@ Fixed:
 
 Not yet done (the issue says what is left):
 
-- Links written before a feed listed their destination are rechecked only
-  when reported, not every day.
 - A lookalike or a suspicious chain is counted and logged, not yet held
   for review in the moderation queue.
 

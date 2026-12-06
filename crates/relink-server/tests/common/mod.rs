@@ -207,6 +207,10 @@ pub fn config(database_url: &str, extra: &[(&str, &str)]) -> Config {
         ("RELINK_COOKIE_KEY", &"5a".repeat(32)),
         ("RELINK_COOKIE_SECURE", "false"),
         ("RELINK_HEALTH_ENABLED", "false"),
+        // The daily recheck would take down links that tests list after
+        // writing them, racing what those tests check (a report's own
+        // takedown, a redirect before it). Its tests turn it on.
+        ("RELINK_REPUTATION_RECHECK_S", "0"),
         // Tests play the CDN from loopback.
         ("RELINK_TRUSTED_PROXIES", "127.0.0.1,::1"),
         ("RELINK_COUNTRY_HEADER", "cf-ipcountry"),

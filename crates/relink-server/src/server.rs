@@ -40,7 +40,7 @@ use crate::partitions;
 use crate::protect::{self, Hasher};
 use crate::ratelimit::{KeyedLimiter, Rate};
 use crate::redirect;
-use crate::reputation::{self, ChainFollow, Reputation, ReputationWorker};
+use crate::reputation::{self, ChainFollow, Recheck, Reputation, ReputationWorker};
 use crate::resolver::{HttpHops, LinkSource, Resolver};
 use crate::schedule;
 use crate::session;
@@ -562,6 +562,10 @@ pub async fn start(cfg: Config, db: Db) -> Result<Running, String> {
         .run(bg_rx.clone()),
     );
 
+    // On every instance that takes part (RELINK_REPUTATION_RECHECK_S is
+    // not 0): they share each sweep of the stored links.
+    let recheck = Recheck::new(app.clone()).map(|r| tokio::spawn(r.run(bg_rx.clone())));
+
     let job_worker = cfg
         .jobs
         .enabled
@@ -651,6 +655,7 @@ pub async fn start(cfg: Config, db: Db) -> Result<Running, String> {
             scheduler,
             reputation_worker,
         ];
+        tasks.extend(recheck);
         tasks.extend(health);
         tasks.extend(deliveries);
         tasks.extend(job_worker);

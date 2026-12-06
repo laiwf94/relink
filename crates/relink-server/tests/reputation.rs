@@ -16,7 +16,8 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use common::{Harness, admin_url, eventually, metric};
-use relink_server::reputation::{REPUTATION_CHANGED, expression_hash};
+use relink_server::abuse::{Decision, decide};
+use relink_server::reputation::{Progress, REPUTATION_CHANGED, Recheck, expression_hash};
 use reqwest::Method;
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -1010,4 +1011,318 @@ async fn chains_are_followed_only_as_far_as_configured() {
             "no client unless chains go elsewhere"
         );
     }
+}
+
+/// Adds `expression` to the feed `manual`, moving its generation, as a
+/// fetcher would.
+async fn add_to_manual_feed(h: &Harness, expression: &str) {
+    let mut tx = h.store.pool().begin().await.unwrap();
+    sqlx::query("INSERT INTO reputation_hashes (hash, feed) VALUES ($1, 'manual')")
+        .bind(expression_hash(expression).to_vec())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE reputation_feeds SET generation = generation + 1, entries = entries + 1
+          WHERE name = 'manual'",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+}
+
+/// The recheck sweep's row: (active, links, taken down, finished).
+async fn sweep(h: &Harness) -> (bool, i64, i64, bool) {
+    let r = sqlx::query(
+        "SELECT active, links, taken_down, finished_at IS NOT NULL AS finished FROM reputation_sweep",
+    )
+    .fetch_one(h.store.pool())
+    .await
+    .unwrap();
+    (
+        r.get("active"),
+        r.get("links"),
+        r.get("taken_down"),
+        r.get("finished"),
+    )
+}
+
+/// Waits until a sweep has ended with `links` links rechecked.
+async fn wait_sweep_ended(h: &Harness, links: i64) {
+    assert!(
+        eventually(Duration::from_secs(20), || async {
+            let (active, n, _, finished) = sweep(h).await;
+            !active && finished && n == links
+        })
+        .await,
+        "the sweep did not end with {links} links: {:?}",
+        sweep(h).await
+    );
+}
+
+/// The codes of the links that are down, in code order.
+async fn down_codes(h: &Harness) -> Vec<String> {
+    sqlx::query_scalar("SELECT code FROM links WHERE takedown_reason IS NOT NULL ORDER BY code")
+        .fetch_all(h.store.pool())
+        .await
+        .unwrap()
+}
+
+/// Every case of `code`'s link: (id, status, decided_by, reason, note,
+/// reporters).
+async fn cases_of(h: &Harness, code: &str) -> Vec<(i64, String, String, String, String, i32)> {
+    sqlx::query(
+        "SELECT c.id, c.status, coalesce(c.decided_by, '') AS by, coalesce(c.reason, '') AS reason,
+                coalesce(c.note, '') AS note, c.reporters
+           FROM moderation_cases c JOIN links l ON l.id = c.link_id
+          WHERE l.code = $1 ORDER BY c.id",
+    )
+    .bind(code)
+    .fetch_all(h.store.pool())
+    .await
+    .unwrap()
+    .iter()
+    .map(|r| {
+        (
+            r.get("id"),
+            r.get("status"),
+            r.get("by"),
+            r.get("reason"),
+            r.get("note"),
+            r.get("reporters"),
+        )
+    })
+    .collect()
+}
+
+/// A metric summed over two instances.
+async fn both(h: &Harness, other: &relink_server::server::Running, name: &str) -> f64 {
+    let theirs = common::client()
+        .get(format!("http://{}/metrics", other.admin_addr))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    metric(&h.metrics().await, name) + metric(&theirs, name)
+}
+
+#[tokio::test]
+async fn stored_links_are_rechecked_on_a_schedule_and_taken_down_when_listed() {
+    let Some(admin) = admin_url() else { return };
+    let vars = [
+        ("RELINK_PUBLIC_BASE_URL", "https://s.example.com"),
+        ("RELINK_REPUTATION_FETCH", "false"),
+        ("RELINK_REPUTATION_POLL_MS", "50"),
+        // A sweep an hour, so one runs during the test unless it is moved.
+        ("RELINK_REPUTATION_RECHECK_S", "3600"),
+        ("RELINK_REPUTATION_RECHECK_BATCH", "2"),
+        ("RELINK_REPUTATION_RECHECK_CONCURRENCY", "2"),
+    ];
+    let mut h = Harness::start(&admin, &vars).await;
+    let other = h.second_instance(&vars).await;
+    // Written while no feed listed anything: one link straight to the host
+    // a feed will list, one through its fallback, one through a link here,
+    // one already reported, and four clean ones.
+    for body in [
+        json!({"alias": "direct", "url": "https://kit.later.example.net/login"}),
+        json!({"alias": "fallback", "url": "https://example.com/a",
+               "fallback_url": "https://later.example.net/f"}),
+        json!({"alias": "outer", "url": "https://s.example.com/direct"}),
+        json!({"alias": "reported", "url": "https://later.example.net/r"}),
+        json!({"alias": "clean1", "url": "https://example.com/1"}),
+        json!({"alias": "clean2", "url": "https://example.com/2"}),
+        json!({"alias": "clean3", "url": "https://example.com/3"}),
+        json!({"alias": "clean4", "url": "https://example.com/4"}),
+    ] {
+        let (s, b) = create(&h, body).await;
+        assert_eq!(s, 201, "{b}");
+    }
+    // Two malware reports on `reported` wait in its open case.
+    let open_case: i64 = sqlx::query_scalar(
+        "INSERT INTO moderation_cases (link_id, reporters, malware)
+         SELECT id, 2, 2 FROM links WHERE code = 'reported' RETURNING id",
+    )
+    .fetch_one(h.store.pool())
+    .await
+    .unwrap();
+    // With no feed listing anything, no sweep begins: no link could fail.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(sweep(&h).await, (false, 0, 0, false));
+    assert_eq!(
+        both(&h, &other, "relink_reputation_rechecked_total").await,
+        0.0
+    );
+
+    store_manual_feed(&h, &["later.example.net/"]).await;
+    wait_prefixes(h.app(), 1).await;
+    wait_prefixes(&other.app, 1).await;
+    wait_sweep_ended(&h, 8).await;
+    assert_eq!(sweep(&h).await, (false, 8, 4, true));
+    assert_eq!(
+        down_codes(&h).await,
+        ["direct", "fallback", "outer", "reported"]
+    );
+    // The two instances shared the sweep: every link once, and one of
+    // them ended it.
+    for (name, want) in [
+        ("relink_reputation_rechecked_total", 8.0),
+        ("relink_reputation_recheck_takedowns_total", 4.0),
+        ("relink_reputation_recheck_sweeps_total", 1.0),
+        ("relink_takedowns_automatic_total", 4.0),
+        ("relink_reputation_blocked_total", 0.0),
+        ("relink_lookalike_flagged_total", 0.0),
+    ] {
+        assert_eq!(both(&h, &other, name).await, want, "{name}");
+    }
+    let empty: i64 = sqlx::query_scalar("SELECT count(*) FROM reputation_sweep_batches")
+        .fetch_one(h.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(empty, 0);
+
+    // Each takedown is a decided case, as a report's would be, with what
+    // was found in its note.
+    let direct = cases_of(&h, "direct").await;
+    assert_eq!(direct.len(), 1);
+    let (_, status, by, reason, note, reporters) = &direct[0];
+    assert_eq!(
+        (status.as_str(), by.as_str(), reason.as_str(), *reporters),
+        ("taken_down", "blocklist:manual", "phishing", 0)
+    );
+    assert_eq!(
+        note,
+        "Recheck: destinations[0].url https://kit.later.example.net/login is on the manual \
+         blocklist (as later.example.net/)"
+    );
+    let (_, _, _, _, note, _) = &cases_of(&h, "fallback").await[0];
+    assert!(
+        note.starts_with("Recheck: fallback_url https://later.example.net/f is on"),
+        "{note}"
+    );
+    let (_, _, _, _, note, _) = &cases_of(&h, "outer").await[0];
+    assert_eq!(
+        note,
+        "Recheck: destinations[0].url https://s.example.com/direct leads, 1 hop on, to \
+         https://kit.later.example.net/login, on the manual blocklist (as later.example.net/)"
+    );
+    // The reported link went down through its open case, for the reason
+    // its reports gave.
+    let reported = cases_of(&h, "reported").await;
+    assert_eq!(reported.len(), 1);
+    let (id, status, by, reason, _, reporters) = &reported[0];
+    assert_eq!(
+        (
+            *id,
+            status.as_str(),
+            by.as_str(),
+            reason.as_str(),
+            *reporters
+        ),
+        (open_case, "taken_down", "blocklist:manual", "malware", 2)
+    );
+    for (code, status) in [("direct", 410), ("outer", 410), ("clean1", 302)] {
+        assert!(
+            eventually(Duration::from_secs(5), || async {
+                h.visit(code, &[]).await.status() == status
+            })
+            .await,
+            "{code} should answer {status}"
+        );
+    }
+
+    // A moderator overrules the feed for `direct`: the next sweeps leave
+    // it up until it is changed.
+    let direct_case = cases_of(&h, "direct").await[0].0;
+    decide(&h.store, direct_case, Decision::Restore, "ana", None)
+        .await
+        .unwrap();
+    // A link written after that sweep, to a host listed after it, waits
+    // for the next sweep, an interval after the last began.
+    let (s, b) = create(
+        &h,
+        json!({"alias": "next", "url": "https://second.example.net/"}),
+    )
+    .await;
+    assert_eq!(s, 201, "{b}");
+    add_to_manual_feed(&h, "second.example.net/").await;
+    wait_prefixes(h.app(), 2).await;
+    wait_prefixes(&other.app, 2).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(h.visit("next", &[]).await.status(), 302);
+    sqlx::query("UPDATE reputation_sweep SET started_at = started_at - interval '1 hour'")
+        .execute(h.store.pool())
+        .await
+        .unwrap();
+    // The four clean links and `next`; not the restored `direct`.
+    wait_sweep_ended(&h, 5).await;
+    assert_eq!(sweep(&h).await, (false, 5, 1, true));
+    assert_eq!(
+        down_codes(&h).await,
+        ["fallback", "next", "outer", "reported"]
+    );
+    assert_eq!(
+        both(&h, &other, "relink_reputation_recheck_sweeps_total").await,
+        2.0
+    );
+
+    // An instance that stopped holding a batch: once its lease runs out,
+    // another instance rechecks those links and ends the sweep.
+    let (s, b) = create(
+        &h,
+        json!({"alias": "third", "url": "https://third.example.net/"}),
+    )
+    .await;
+    assert_eq!(s, 201, "{b}");
+    add_to_manual_feed(&h, "third.example.net/").await;
+    // Once its owner changes it, the restored link is rechecked again.
+    let (s, b) = h
+        .api(
+            Method::PATCH,
+            "/v1/links/direct",
+            &h.alice,
+            Some(json!({"tags": ["spring"]})),
+        )
+        .await;
+    assert_eq!(s, 200, "{b}");
+    wait_prefixes(h.app(), 3).await;
+    wait_prefixes(&other.app, 3).await;
+    let mut tx = h.store.pool().begin().await.unwrap();
+    sqlx::query(
+        "UPDATE reputation_sweep SET active = true, started_at = now(), links = 0, taken_down = 0,
+                next_id = (SELECT max(id) FROM links)",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO reputation_sweep_batches (first_id, last_id, lease_until, token)
+         SELECT min(id), max(id), now() - interval '1 second', 42 FROM links",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    // The four clean links, `third` and the changed `direct`.
+    wait_sweep_ended(&h, 6).await;
+    assert_eq!(sweep(&h).await, (false, 6, 2, true));
+    let down = down_codes(&h).await;
+    assert!(down.contains(&"third".to_owned()) && down.contains(&"direct".to_owned()));
+    // Through a new case: the restored one stays as the moderator left it.
+    let statuses: Vec<String> = cases_of(&h, "direct")
+        .await
+        .into_iter()
+        .map(|c| c.1)
+        .collect();
+    assert_eq!(statuses, ["restored", "taken_down"]);
+
+    // Without the database nothing is claimed, and the round says so.
+    let recheck = Recheck::new(h.app().clone()).expect("rechecks are on");
+    h.proxy.cut();
+    assert_eq!(recheck.round().await, Progress::Idle);
+    h.proxy.restore();
+    other.shutdown().await;
+    h.shutdown().await;
 }
