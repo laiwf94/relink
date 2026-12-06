@@ -13,19 +13,25 @@
 # monthly partition, then a campaign through the integrations: a webhook
 # with its delivery log, a link template, a bulk import of a thousand
 # links with tags and a folder, search, conversions attributed to an A/B
-# link's variants, a bulk patch and QR codes, then stops Postgres to show
-# redirects still being served from memory while writes fail cleanly, and
-# finally restarts Postgres to show recovery.
+# link's variants, a bulk patch and QR codes, then trust and safety: a
+# blocklist feed served from loopback refusing a destination and a redirect
+# chain, a lookalike of a protected brand counted, and abuse reports behind
+# a proof of work, one taking a listed link down at once and one going to
+# the moderation queue for a takedown and a restore, then stops Postgres to
+# show redirects still being served from memory while writes fail cleanly,
+# and finally restarts Postgres to show recovery.
 #
 # Needs: docker, cargo, curl, python3. Uses ports 18080, 19090 and 55432 by
 # default (RELINK_DEMO_PORT, RELINK_DEMO_ADMIN_PORT, RELINK_DEMO_PG_PORT),
-# and UDP port 15353 for DNS (RELINK_DEMO_DNS_PORT).
+# UDP port 15353 for DNS (RELINK_DEMO_DNS_PORT) and port 18181 for the
+# blocklist feed (RELINK_DEMO_FEED_PORT).
 set -euo pipefail
 
 PORT="${RELINK_DEMO_PORT:-18080}"
 ADMIN_PORT="${RELINK_DEMO_ADMIN_PORT:-19090}"
 PG_PORT="${RELINK_DEMO_PG_PORT:-55432}"
 DNS_PORT="${RELINK_DEMO_DNS_PORT:-15353}"
+FEED_PORT="${RELINK_DEMO_FEED_PORT:-18181}"
 DOMAIN="go.relink-demo.net"
 PG_NAME="relink-demo-pg"
 URL="http://127.0.0.1:$PORT"
@@ -34,6 +40,8 @@ BIN="$ROOT/target/release/relink"
 LOG="$(mktemp -t relink-demo.XXXXXX)"
 RELINK_PID=""
 DNS_PID=""
+FEED_PID=""
+FEED_DIR="$(mktemp -d -t relink-demo-feed.XXXXXX)"
 
 export RELINK_DATABASE_URL="postgres://postgres:demo@127.0.0.1:$PG_PORT/postgres"
 export RELINK_ADDR="127.0.0.1:$PORT"
@@ -57,10 +65,20 @@ export RELINK_WEBHOOK_RETRY_BASE_MS=500
 export RELINK_WEBHOOK_RETRY_MAX_MS=2000
 export RELINK_WEBHOOK_TIMEOUT_MS=2000
 export RELINK_JOB_POLL_MS=100
+# Step 10's blocklist, served from loopback and fetched every 2 seconds, a
+# protected brand, and the moderators' token. Reports need 16 bits of work
+# here, a few hundred milliseconds in Python, rather than the default 18.
+export RELINK_REPUTATION_FEEDS="demo=http://127.0.0.1:$FEED_PORT/phish.txt"
+export RELINK_REPUTATION_REFRESH_S=2
+export RELINK_LOOKALIKE_BRANDS=paypal.com
+export RELINK_MODERATION_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
+export RELINK_ABUSE_POW_BITS=16
 
 cleanup() {
   [ -n "$RELINK_PID" ] && kill "$RELINK_PID" 2>/dev/null && wait "$RELINK_PID" 2>/dev/null || true
   [ -n "$DNS_PID" ] && kill "$DNS_PID" 2>/dev/null || true
+  [ -n "$FEED_PID" ] && kill "$FEED_PID" 2>/dev/null || true
+  rm -rf "$FEED_DIR"
   docker rm -f "$PG_NAME" >/dev/null 2>&1 || true
   echo "(server log: $LOG)"
 }
@@ -91,12 +109,30 @@ follow() { # code [curl args...] -> "status location"
   local code="$1"; shift
   curl -sS -o /dev/null -w '%{http_code} %{redirect_url}' -A "$BROWSER" "$@" "$URL/$code"
 }
+moderate() { # method path [json]
+  curl -sS -X "$1" "$URL$2" -H "Authorization: Bearer $RELINK_MODERATION_TOKEN" \
+    -H 'Content-Type: application/json' ${3:+-d "$3"}
+}
+report() { # url category [address] -> HTTP status of an abuse report, its proof of work solved
+  curl -sS "$URL/v1/abuse/challenge" | python3 -c 'import hashlib, itertools, json, sys
+c = json.load(sys.stdin)
+for n in itertools.count():
+    d = hashlib.sha256(("%s:%d" % (c["challenge"], n)).encode()).digest()
+    if int.from_bytes(d, "big") >> (256 - c["bits"]) == 0:
+        break
+print(json.dumps({"url": sys.argv[1], "category": sys.argv[2], "challenge": c["challenge"], "nonce": str(n)}))' "$1" "$2" |
+    curl -sS -o /dev/null -w '%{http_code}' "$URL/v1/abuse/reports" -H 'Content-Type: application/json' \
+      -H "X-Forwarded-For: ${3:-198.51.100.1}" --data-binary @-
+}
 wait_for() { # url
   for _ in $(seq 1 100); do curl -fsS -o /dev/null "$1" 2>/dev/null && return 0; sleep 0.2; done
   echo "timed out waiting for $1" >&2; return 1
 }
 
-echo "== 1. Start Postgres and relink"
+echo "== 1. Start Postgres, a blocklist feed and relink"
+echo "kit.phish-demo.net" >"$FEED_DIR/phish.txt"
+python3 -m http.server "$FEED_PORT" --bind 127.0.0.1 --directory "$FEED_DIR" >/dev/null 2>&1 &
+FEED_PID=$!
 docker rm -f "$PG_NAME" >/dev/null 2>&1 || true
 docker run -d --name "$PG_NAME" -e POSTGRES_PASSWORD=demo -p "127.0.0.1:$PG_PORT:5432" postgres:16-alpine >/dev/null
 for _ in $(seq 1 60); do docker exec "$PG_NAME" pg_isready -U postgres >/dev/null 2>&1 && break; sleep 0.5; done
@@ -387,7 +423,39 @@ print("     %d link.updated deliveries; the newest: %s after %d tries, next try 
       ds[0]["state"], ds[0]["attempts"], ds[0]["next_attempt_at"]))
 print("     last error: %s" % (ds[0]["last_error"] or "")[:100])'
 
-echo "== 10. Stop Postgres"
+echo "== 10. Trust: a blocklist, a lookalike, reports, moderation and takedowns"
+until [ "$(curl -sS "http://127.0.0.1:$ADMIN_PORT/metrics" | sed -n 's/^relink_reputation_prefixes \([0-9]*\).*/\1/p')" = 1 ]; do sleep 0.2; done
+echo "   feed demo lists kit.phish-demo.net; a link to it:"
+api POST /v1/links '{"url":"https://login.kit.phish-demo.net/verify"}' | field "['error']['message']" | sed 's/^/     /'
+LOOKS=$(curl -sS "http://127.0.0.1:$ADMIN_PORT/metrics" | sed -n 's/^relink_lookalike_flagged_total \([0-9]*\).*/\1/p')
+echo "   https://paypa1.com/ with paypal.com protected -> HTTP $(status POST /v1/links '{"url":"https://paypa1.com/signin"}'), lookalikes flagged $LOOKS -> $(curl -sS "http://127.0.0.1:$ADMIN_PORT/metrics" | sed -n 's/^relink_lookalike_flagged_total \([0-9]*\).*/\1/p')"
+api POST /v1/links "{\"url\":\"https://pay.later-phish.example.org/checkout\",\"alias\":\"stage\",\"domain\":\"$DOMAIN\"}" >/dev/null
+api POST /v1/links '{"url":"https://example.com/winter","alias":"winter"}' >/dev/null
+echo "   $DOMAIN/stage goes to later-phish.example.org, which the feed now adds"
+printf 'kit.phish-demo.net\nlater-phish.example.org\n' >"$FEED_DIR/phish.txt"
+until [ "$(curl -sS "http://127.0.0.1:$ADMIN_PORT/metrics" | sed -n 's/^relink_reputation_prefixes \([0-9]*\).*/\1/p')" = 2 ]; do sleep 0.2; done
+echo "   a new link through it:"
+api POST /v1/links "{\"url\":\"https://$DOMAIN/stage\"}" | field "['error']['message']" | sed 's/^/     /'
+echo "   stage still redirects until someone reports it -> $(on_domain stage)"
+echo "   a report on https://$DOMAIN/stage (proof of work solved) -> HTTP $(report "https://$DOMAIN/stage" phishing)"
+moderate GET '/v1/moderation/cases?status=taken_down' | python3 -c 'import sys, json
+c = json.load(sys.stdin)["cases"][0]
+print("   taken down at once by %s: %s" % (c["decided_by"], c["note"]))'
+echo "   stage now -> $(curl -sS -H "Host: $DOMAIN" "$URL/stage" -w ' %{http_code}' | sed -n 's/.*<h1>\(.*\)<\/h1>.* \([0-9]*\)$/\2 \1/p')"
+for i in 2 3; do report "$URL/winter" spam "198.51.100.$i" >/dev/null; done
+CASE=$(moderate GET /v1/moderation/cases | python3 -c 'import sys, json
+c = json.load(sys.stdin)["cases"][0]
+print(c["id"])
+print("   two reports on winter wait in the moderation queue: case %d, %d reporters, %s" % (
+      c["id"], c["reporters"], c["reports"]), file=sys.stderr)')
+moderate POST "/v1/moderation/cases/$CASE/takedown" '{"reason":"spam","moderator":"ana"}' >/dev/null
+echo "   ana takes winter down -> $(follow winter); alice sees takedown=$(api GET /v1/links/winter | field "['takedown']['reason']") and cannot lift it"
+moderate POST "/v1/moderation/cases/$CASE/restore" '{"moderator":"ben","note":"a misunderstanding"}' >/dev/null
+sleep 0.2
+echo "   ben restores it -> $(follow winter)"
+echo "   bob's key on the queue -> HTTP $(KEY=$BOB status GET /v1/moderation/cases)"
+
+echo "== 11. Stop Postgres"
 docker stop "$PG_NAME" >/dev/null
 echo "   $RANDOM_CODE          -> $(follow "$RANDOM_CODE")   (served from memory)"
 echo "   summer-sale      -> $(follow summer-sale)"
@@ -396,7 +464,7 @@ echo "   create link      -> HTTP $(status POST /v1/links '{"url":"https://examp
 echo "   not cached       -> $(follow never-seen)"
 echo "   readyz           -> $(curl -sS "$URL/readyz")"
 
-echo "== 11. Start Postgres again"
+echo "== 12. Start Postgres again"
 docker start "$PG_NAME" >/dev/null
 for _ in $(seq 1 60); do docker exec "$PG_NAME" pg_isready -U postgres >/dev/null 2>&1 && break; sleep 0.5; done
 for _ in $(seq 1 40); do [ "$(status POST /v1/links '{"url":"https://example.com/new"}')" = 201 ] && break; sleep 0.5; done

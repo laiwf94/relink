@@ -5,6 +5,110 @@ issue has the details of every task.
 
 ## Unreleased
 
+### Week 6 (2026-12-07 to 2026-12-13): reputation feeds, lookalikes, redirect chains, reports and takedowns, probation and click fraud (#27)
+
+Added:
+
+- **Blocklist feeds** (`src/reputation.rs`, migration 0027).
+  `RELINK_REPUTATION_FEEDS` names up to 32 plain-text feeds of URLs,
+  hosts, hosts-file lines or `||host^` rules. Fetching instances refresh
+  them every `RELINK_REPUTATION_REFRESH_S` with their validators, stream
+  them into Postgres as SHA-256 hashes of Safe Browsing style expressions
+  and apply only the difference; a failed, oversized or suddenly empty
+  fetch keeps the old entries. Every instance holds the first 4 bytes of
+  each hash in a sorted array (4 MB a million), so a URL no feed lists
+  costs no query. Creating, importing, patching and scheduling a link
+  screen every URL a visitor can be sent to, and a listed one is refused
+  with 422 `destination_blocked`, naming the field, feed and expression.
+- **Lookalike domains** (`relink-core/src/lookalike.rs`).
+  `RELINK_LOOKALIKE_BRANDS` lists up to 256 brand domains. Hosts are
+  compared with them as TR39-style skeletons (258 confusable characters,
+  fullwidth forms, invisible characters, `0`/`o`, `1`/`l`, `rn`/`m`) and
+  by bounded edit distance, and scored from 55 (mixed scripts) to 95 (a
+  non-ASCII homograph). A flagged host is counted in
+  `relink_lookalike_flagged_total` and logged; the link is still written.
+  Scoring costs 47 µs a host against 256 brand domains, once per URL
+  written.
+- **Redirect chains** (`src/resolver.rs`). Every URL of a link is followed
+  five hops deep and 32 URLs wide, through this deployment's links via the
+  redirect cache and through other sites' redirects with one `GET` each
+  over the health checker's SSRF-safe client, within
+  `RELINK_CHAIN_TIMEOUT_MS`. Every hop is checked against the feeds and
+  scored for lookalikes, and a chain stops at its first listed URL, which
+  is never requested. `RELINK_CHAIN_FOLLOW` is `all`, `links` or `off`.
+- **Reports and takedowns** (`src/abuse.rs`, migration 0028). Anyone can
+  report a short link with `POST /v1/abuse/reports` after solving a signed
+  proof-of-work challenge (`RELINK_ABUSE_POW_BITS`, 18 bits), spent once,
+  within `RELINK_ABUSE_REPORTS_PER_HOUR` per address, which is kept only as
+  a keyed hash. Reports gather in one case per link. Moderators holding
+  `RELINK_MODERATION_TOKEN` list the queue, take links down, dismiss cases
+  and restore links, or take down a link nobody reported. A report on a
+  link whose URL a feed now lists takes it down at once. A takedown
+  answers every visit with a 410 warning page that does not name the
+  destination, publishes a tombstone to KV that the edge answers with the
+  same page, and cannot be lifted from a tenant transaction.
+- **Velocity limits and probation** (`src/velocity.rs`, migration 0029).
+  `RELINK_VELOCITY_LINKS_PER_HOUR` caps any workspace's links an hour and
+  `RELINK_PROBATION_LINKS_PER_HOUR` a workspace younger than
+  `RELINK_PROBATION_DAYS`, exactly across instances and imports, refused
+  with 429 `velocity_exceeded` and `Retry-After`. Links made on probation
+  answer with a page naming the site they go to, at the origin and the
+  edge, until the probation ends or `relink workspace-trust` lifts it.
+- **Click anomalies** (`src/clicks.rs`, migration 0030). The flusher scores
+  each link's clicks per minute against its own baseline with a
+  quasi-Poisson tail bound, and finds a visitor clicking again and again
+  with Misra–Gries counters, in 64 bytes a link. Flagged minutes are kept
+  per link and hour, and `GET /v1/analytics` lists the period's flagged
+  hours and marks the points they fall in. Scoring adds about 53 ns a
+  click on the flusher, never on the redirect path.
+- **End to end.** `tests/trust.rs` walks the week on two instances and the
+  edge's request logic reading what they publish:
+  - a fetched feed refusing a destination at both instances, and after a
+    feed change, chains of one and two links here to a newly listed URL
+  - a lookalike written and counted
+  - a new workspace's link on the probation page at both instances and the
+    edge, its hourly limit shared by both, then trusted
+  - a report taking down a link a feed now lists at once
+  - two reports on a clean link moderated at the other instance, reaching
+    every instance and the KV tombstone in about 70 ms, warned at the edge
+    with the origin's page and without the origin, then restored
+  - a late edge batch of one visitor's 25 clicks in a minute flagged in
+    the owner's analytics, and nothing of it visible to another workspace
+
+  `examples/demo.sh` has a new step 10 showing the feed, a chain, a
+  lookalike, a report taken down at once and a moderated takedown and
+  restore from the command line.
+
+Changed:
+
+- An import validates and screens 16 rows of a chunk at a time and writes
+  them in row order (#100).
+- CI's Postgres logs slow statements, lock waits and autovacuum runs, and
+  prints the log when the job ends (#90).
+
+Fixed:
+
+- Bulk imports waited one remote round trip per row once redirect chains
+  were followed (#100).
+- Deleting a link while its clicks were being flushed could deadlock and
+  answer 500; a flush now locks its links before their rollup rows (#101).
+- On the 1st of a month a fresh database had no `click_events` partition
+  for yesterday, so late clicks failed to flush (#91).
+- A request cancelled while its transaction began could put a connection
+  back in the pool still acting as the tenant role (#93).
+- Float settings accepted `NaN` (#98).
+- Flaky tests: the large-backlog flush (#90), the feed 304 counter (#92),
+  feed seeding racing the prefix reload (#94), a second origin compared
+  before it heard of a domain change (#95), an outage test's first
+  connection (#96) and the cancelled-begin test (#97).
+
+Not yet done (the issue says what is left):
+
+- Links written before a feed listed their destination are rechecked only
+  when reported, not every day.
+- A lookalike or a suspicious chain is counted and logged, not yet held
+  for review in the moderation queue.
+
 ### Week 5 (2026-11-30 to 2026-12-06): webhooks, conversions, bulk jobs, QR codes, templates and search (#26)
 
 Added:

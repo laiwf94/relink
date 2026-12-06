@@ -2724,6 +2724,16 @@ publishes the link again. `crates/relink-edge/tests/domains.rs` generates
 taken-down links among the others and checks that origin and edge answer
 them alike.
 
+**End to end.** `crates/relink-server/tests/trust.rs` walks the week on
+two instances and the edge's own request logic reading what they publish
+to a fake of the KV API, with an origin the edge is never allowed to
+call. A moderator's takedown at one instance reached the other's cached
+redirect and the KV record in about 70 ms (the sync polls its outbox
+every 50 ms there), and the edge answered the tombstone with the same
+warning page, byte for byte, as the origin. What KV itself adds,
+propagation to every location in up to a minute, is what the week 7
+edge work shortens.
+
 ## Velocity and probation
 
 Feeds, scores and reports catch a phishing link once it is known, looks
