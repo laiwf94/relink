@@ -94,6 +94,8 @@ Fixed:
   check, and `.alt` is now refused (#88).
 - A hostname's final dots are counted after IDNA mapping, so an ignored
   character cannot hide a second one (#85).
+- Destination hosts under `.lan`, `.home`, `.corp`, `.intranet` and
+  `.private` are refused like other names that cannot be public (#99).
 
 ### Week 4 (2026-11-23 to 2026-11-29): raw events, HyperLogLog++, the query API, bots and live clicks (#25)
 

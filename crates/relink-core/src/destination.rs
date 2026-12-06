@@ -58,7 +58,10 @@ impl fmt::Display for UrlError {
 impl std::error::Error for UrlError {}
 
 /// Domain suffixes that never resolve on the public internet (RFC 6761,
-/// RFC 6762, RFC 8375, RFC 9476) plus the `internal` name reserved for private use.
+/// RFC 6762, RFC 8375, RFC 9476), the `internal` name reserved for private
+/// use, and the private-use names that are not delegated in the public DNS
+/// and that home and company networks use (`lan`, `home`, `corp`,
+/// `intranet`, `private`).
 const NON_PUBLIC_SUFFIXES: &[&str] = &[
     "localhost",
     "local",
@@ -69,6 +72,11 @@ const NON_PUBLIC_SUFFIXES: &[&str] = &[
     "example",
     "onion",
     "alt",
+    "lan",
+    "home",
+    "corp",
+    "intranet",
+    "private",
 ];
 
 /// Validates `raw` and returns its normalised form (WHATWG serialisation:
@@ -196,6 +204,11 @@ mod tests {
             ("https://printer.local.../", UrlError::NonPublicHost),
             ("https://a.alt/", UrlError::NonPublicHost),
             ("https://a.b.ALT./", UrlError::NonPublicHost),
+            ("https://nas.lan/", UrlError::NonPublicHost),
+            ("https://a.b.home/", UrlError::NonPublicHost),
+            ("https://wiki.corp./", UrlError::NonPublicHost),
+            ("https://x.INTRANET/", UrlError::NonPublicHost),
+            ("https://y.private../", UrlError::NonPublicHost),
             ("http://127.0.0.1/", UrlError::IpLiteral),
             ("http://2130706433/", UrlError::IpLiteral),
             ("http://[::1]/", UrlError::IpLiteral),
@@ -219,6 +232,10 @@ mod tests {
         assert!(normalize("https://example.com.local/", STRICT).is_err());
         assert!(normalize("https://example.com./", STRICT).is_ok());
         assert!(normalize("https://salt.com/", STRICT).is_ok());
+        assert!(normalize("https://mylan.com/", STRICT).is_ok());
+        assert!(normalize("https://homecorp.io/", STRICT).is_ok());
+        assert!(normalize("https://private.example.com/", STRICT).is_ok());
+        assert!(normalize("https://lan.example.org/", STRICT).is_ok());
     }
 
     #[test]
