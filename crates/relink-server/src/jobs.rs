@@ -63,7 +63,7 @@ use crate::audit::{self, Action, Actor, Change, Via};
 use crate::config::JobConfig;
 use crate::metrics::DbOp;
 use crate::server::App;
-use crate::store::{Db, DbError, StoredLink, api_columns, columns, link_key};
+use crate::store::{Db, DbError, NewLink, StoredLink, api_columns, columns, link_key};
 use crate::templates::TemplateSpec;
 use crate::tenant::{Allowed, Edit, LinksRead, LinksWrite, Tenant};
 use crate::util::{fast_random, stopped};
@@ -73,6 +73,11 @@ pub const CHUNK_ROWS: usize = 500;
 /// An import chunk, or an export's output chunk, is cut once it holds this
 /// many bytes.
 pub const CHUNK_BYTES: usize = 1 << 20;
+/// Rows of an import chunk validated at once. Validating a row screens its
+/// redirect chains (crate::reputation), which with `RELINK_CHAIN_FOLLOW=all`
+/// asks a remote server for every URL that is not a link here; one at a
+/// time, a chunk would hold its transaction for a round trip per row (#100).
+pub const SCREEN_CONCURRENCY: usize = 16;
 /// Longest record in an import, in bytes.
 pub const MAX_RECORD: usize = 64 * 1024;
 /// Failed rows kept per job, with their reasons; later ones are counted.
@@ -1617,11 +1622,14 @@ impl JobWorker {
         let mut created = Vec::new();
         // The templates rows name, each read once per chunk.
         let mut templates: HashMap<String, Option<TemplateSpec>> = HashMap::new();
+        // Parsed and expanded in order, in the transaction...
+        let mut requests: Vec<(i64, Result<CreateLink, RowError>)> =
+            Vec::with_capacity(records.len());
         for (i, record) in records.iter().enumerate() {
             let row = first_row + i as i64;
-            let fail = |code: &str, message: String| RowError {
+            let fail = |message: String| RowError {
                 row,
-                code: code.into(),
+                code: "invalid_argument".into(),
                 message,
             };
             let parsed = match format {
@@ -1631,7 +1639,7 @@ impl JobWorker {
             let mut req = match parsed {
                 Ok(r) => r,
                 Err(m) => {
-                    errors.push(fail("invalid_argument", m));
+                    requests.push((row, Err(fail(m))));
                     continue;
                 }
             };
@@ -1645,14 +1653,46 @@ impl JobWorker {
                     None => Err(crate::templates::unknown_template(&name)),
                 };
                 if let Err(m) = expanded {
-                    errors.push(fail("invalid_argument", m));
+                    requests.push((row, Err(fail(m))));
                     continue;
                 }
             }
-            let new = match validate_create(&self.app, owner.clone(), req).await {
+            requests.push((row, Ok(req)));
+        }
+        // ...validated and screened [`SCREEN_CONCURRENCY`] at a time, still
+        // in row order...
+        let app = &self.app;
+        let validated: Vec<(i64, Result<NewLink, RowError>)> = futures_util::stream::iter(requests)
+            .map(|(row, req)| {
+                let owner = owner.clone();
+                async move {
+                    let new = match req {
+                        Ok(req) => validate_create(app, owner, req)
+                            .await
+                            .map_err(|e| RowError {
+                                row,
+                                code: e.code.into(),
+                                message: e.message,
+                            }),
+                        Err(e) => Err(e),
+                    };
+                    (row, new)
+                }
+            })
+            .buffered(SCREEN_CONCURRENCY)
+            .collect()
+            .await;
+        // ...and written in row order.
+        for (row, new) in validated {
+            let fail = |code: &str, message: String| RowError {
+                row,
+                code: code.into(),
+                message,
+            };
+            let new = match new {
                 Ok(n) => n,
                 Err(e) => {
-                    errors.push(fail(e.code, e.message));
+                    errors.push(e);
                     continue;
                 }
             };

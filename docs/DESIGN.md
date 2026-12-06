@@ -2135,7 +2135,18 @@ lease runs out another worker claims the job and does the step again from
 the stored cursor, and a worker that comes back after losing its lease
 finds a different token and stops before writing. So each record is done
 exactly once (`tests/jobs.rs` takes a job over mid-way and counts the
-links). A step may run for half the lease. After `RELINK_JOB_SLICE_MS`
+links). Within a step, an import's rows are
+parsed and their templates expanded in order, then validated 16 at a
+time (`SCREEN_CONCURRENCY`), results kept in row order, then written in
+row order. Validating a row screens its URLs and their redirect chains
+("Redirect chains"), and with `RELINK_CHAIN_FOLLOW=all` that asks a
+remote server for every URL that is not a link here: one row at a time,
+a 500-row chunk held its transaction for 500 round trips, and an import
+of a thousand links to one shop's site took the 90 ms of a request per
+row (#100). Sixteen at a time, `tests/jobs.rs` imports 63 rows whose
+chains each take 150 ms to answer in 0.85 s rather than 11 s, with the
+two whose chains reach a listed host refused under their row numbers.
+A step may run for half the lease. After `RELINK_JOB_SLICE_MS`
 (2 s) the worker releases the job and claims again, so jobs take turns
 and one big import does not hold up another workspace's export. A step
 that fails is tried again after the poll interval; five in a row fail the

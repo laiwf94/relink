@@ -1,12 +1,18 @@
 //! Background jobs end to end: CSV and NDJSON imports with per-row errors,
 //! uploads refused whole, exports that import again, bulk patches,
 //! cancelling, limits, workspace isolation, a lost lease taken over with
-//! every row done once, jobs taking turns, and the background worker.
+//! every row done once, jobs taking turns, the background worker, and an
+//! import whose rows' redirect chains are followed several at a time.
 
 mod common;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use axum::extract::{Path, State};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use common::{Harness, admin_url, eventually, metric};
 use relink_server::jobs::{JobWorker, Step};
 use reqwest::Method;
@@ -838,5 +844,142 @@ async fn the_background_worker_runs_jobs() {
     let m = h.metrics().await;
     assert_eq!(metric(&m, "relink_jobs_succeeded_total"), 1.0);
     assert_eq!(metric(&m, "relink_job_rows_total"), 2_000.0);
+    h.shutdown().await;
+}
+
+/// A slow site on loopback: every answer takes 150 ms, `/to/{n}` redirects
+/// to the URL the test listed and anything else is a page; it keeps the
+/// most requests it ever had in flight at once.
+#[derive(Default)]
+struct SlowSite {
+    in_flight: AtomicUsize,
+    most: AtomicUsize,
+    asked: AtomicUsize,
+}
+
+async fn slow(State(site): State<Arc<SlowSite>>, Path(path): Path<String>) -> Response {
+    let now = site.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+    site.most.fetch_max(now, Ordering::SeqCst);
+    site.asked.fetch_add(1, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    site.in_flight.fetch_sub(1, Ordering::SeqCst);
+    if path == "to/kit" {
+        (
+            StatusCode::FOUND,
+            [(header::LOCATION, "https://kit.phish-demo.net/")],
+        )
+            .into_response()
+    } else {
+        "a page".into_response()
+    }
+}
+
+#[tokio::test]
+async fn an_import_follows_its_rows_chains_several_at_a_time_and_in_order() {
+    let site = Arc::new(SlowSite::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let router = axum::Router::new()
+        .route("/{*path}", axum::routing::get(slow))
+        .with_state(site.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let mut h = harness!(
+        // localhost is the site's, not this deployment's.
+        ("RELINK_PUBLIC_BASE_URL", "https://s.example.test"),
+        ("RELINK_CHAIN_FOLLOW", "all"),
+        ("RELINK_ALLOW_PRIVATE_DESTINATIONS", "true"),
+        ("RELINK_REPUTATION_FETCH", "false"),
+        ("RELINK_REPUTATION_POLL_MS", "50")
+    );
+    let mut tx = h.store.pool().begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO reputation_feeds (name, url, refresh_s, generation, entries) \
+         VALUES ('manual', 'https://feeds.example.org/m', 3600, 1, 1)",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO reputation_hashes (hash, feed) VALUES ($1, 'manual')")
+        .bind(&relink_server::reputation::expression_hash("kit.phish-demo.net/")[..])
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let app = h.app().clone();
+    assert!(
+        eventually(Duration::from_secs(5), || {
+            let app = app.clone();
+            async move { app.reputation.prefixes().len() == 1 }
+        })
+        .await
+    );
+
+    // 64 rows, each asking the slow site once; rows 10 and 50 redirect to
+    // the listed host, and row 30 is not a link at all.
+    let mut file = String::from("code,url\n");
+    for i in 1..=64 {
+        let url = match i {
+            10 | 50 => format!("http://localhost:{port}/to/kit"),
+            30 => "not a url".to_owned(),
+            _ => format!("http://localhost:{port}/p/{i}"),
+        };
+        file.push_str(&format!("row-{i},{url}\n"));
+    }
+    let (status, queued) = upload(&h, &h.alice, "text/csv", file.as_bytes()).await;
+    assert_eq!(status, 202, "{queued}");
+    let started = std::time::Instant::now();
+    drain(&h).await;
+    let took = started.elapsed();
+    let done = job(&h, &h.alice, &queued["id"]).await;
+    assert_eq!(done["state"], "succeeded", "{done}");
+    assert_eq!(done["succeeded"], 61, "{done}");
+    let errors: Vec<(i64, String)> = done["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["row"].as_i64().unwrap(),
+                e["code"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        errors,
+        [
+            (10, "destination_blocked".to_owned()),
+            (30, "invalid_argument".to_owned()),
+            (50, "destination_blocked".to_owned()),
+        ]
+    );
+    assert!(
+        done["errors"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("leads, 1 hop on, to a URL on the manual blocklist"),
+        "{done}"
+    );
+    // Every row that names a URL asked once, at most 16 at a time and
+    // more than one at a time: one by one, 63 answers of 150 ms would
+    // take over 9 s.
+    assert_eq!(site.asked.load(Ordering::SeqCst), 63);
+    let most = site.most.load(Ordering::SeqCst);
+    assert!(
+        (2..=relink_server::jobs::SCREEN_CONCURRENCY).contains(&most),
+        "{most}"
+    );
+    println!("63 rows with a 150 ms chain each: {took:?}, {most} at once");
+    let codes: Vec<String> =
+        sqlx::query_scalar("SELECT code FROM links WHERE code LIKE 'row-%' ORDER BY id")
+            .fetch_all(h.store.pool())
+            .await
+            .unwrap();
+    let expected: Vec<String> = (1..=64)
+        .filter(|i| ![10, 30, 50].contains(i))
+        .map(|i| format!("row-{i}"))
+        .collect();
+    assert_eq!(codes, expected, "rows are written in their order");
     h.shutdown().await;
 }
