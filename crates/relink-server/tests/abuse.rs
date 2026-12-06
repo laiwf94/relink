@@ -679,6 +679,70 @@ async fn a_reported_link_on_a_blocklist_is_taken_down_at_once() {
     h.shutdown().await;
 }
 
+/// Lists `expression` on a feed named `feed`, the feed and its entry in
+/// one transaction as a fetcher writes them (#94), and waits until the
+/// instance holds `prefixes` prefixes.
+async fn list(h: &Harness, feed: &str, expression: &str, prefixes: usize) {
+    let mut tx = h.store.pool().begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO reputation_feeds (name, url, refresh_s, generation, entries) \
+                 VALUES ($1, 'https://feeds.example.org/t', 3600, 1, 1)",
+    )
+    .bind(feed)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO reputation_hashes (hash, feed) VALUES ($1, $2)")
+        .bind(&expression_hash(expression)[..])
+        .bind(feed)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let app = h.app().clone();
+    assert!(
+        eventually(Duration::from_secs(5), || {
+            let app = app.clone();
+            async move { app.reputation.prefixes().len() == prefixes }
+        })
+        .await,
+        "the instance must load the feed"
+    );
+}
+
+#[tokio::test]
+async fn a_long_listed_url_is_taken_down_with_its_note_clipped() {
+    let Some((mut h, _kv)) = start(&[]).await else {
+        return;
+    };
+    // Close to the 2 KB a destination may have: with the feed and the
+    // expression, the note would be over the 2,000 characters a case keeps.
+    let url = format!("https://long-lure.net/{}", "p".repeat(1_990));
+    let l = h.create(json!({"url": url, "alias": "longone"})).await;
+    list(&h, "testfeed", "long-lure.net/", 1).await;
+    let short = l["short_url"].as_str().unwrap().to_owned();
+    assert_eq!(
+        report(&h, "192.0.2.10", &short, "phishing", json!({}))
+            .await
+            .0,
+        202
+    );
+    let (_, down) = moderate(
+        &h,
+        Method::GET,
+        "/v1/moderation/cases?status=taken_down",
+        None,
+    )
+    .await;
+    let case = &down["cases"][0];
+    assert_eq!(case["decided_by"], "blocklist:testfeed", "{down}");
+    let note = case["note"].as_str().unwrap();
+    assert_eq!(note.chars().count(), 2_000);
+    assert!(note.starts_with(&url[..100]));
+    assert_eq!(h.visit("longone", &[]).await.status(), 410);
+    h.shutdown().await;
+}
+
 #[tokio::test]
 async fn reports_are_limited_per_address_and_moderation_is_off_without_a_token() {
     let Some(admin) = admin_url() else { return };

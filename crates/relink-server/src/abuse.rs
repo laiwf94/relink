@@ -521,10 +521,10 @@ async fn auto_takedown(app: &App, link: &StoredLink, case_id: i64, category: Abu
             }
         };
         let by = format!("blocklist:{}", hit.feed);
-        let note = format!(
+        let note = clip_note(format!(
             "{url} is on the {} blocklist (as {})",
             hit.feed, hit.expression
-        );
+        ));
         match take_down(&app.db, case_id, category, &by, Some(&note)).await {
             Ok(()) => {
                 app.metrics.takedowns.inc();
@@ -538,6 +538,16 @@ async fn auto_takedown(app: &App, link: &StoredLink, case_id: i64, category: Abu
         }
         return;
     }
+}
+
+/// `note` cut to [`MAX_NOTE`] characters, which is all a case keeps: a
+/// note written by the service names URLs and expressions of up to 2 KB
+/// each, and one over the limit would fail the decision it explains.
+pub(crate) fn clip_note(mut note: String) -> String {
+    if let Some((at, _)) = note.char_indices().nth(MAX_NOTE) {
+        note.truncate(at);
+    }
+    note
 }
 
 fn db_error(app: &App, e: &DbError) {
@@ -1151,6 +1161,18 @@ mod tests {
 
     fn signer() -> Signer {
         Signer::new([7; 32])
+    }
+
+    #[test]
+    fn service_notes_are_clipped_to_what_a_case_keeps() {
+        assert_eq!(clip_note("short".into()), "short");
+        let exact = "a".repeat(MAX_NOTE);
+        assert_eq!(clip_note(exact.clone()), exact);
+        // Characters, not bytes, as the column counts them.
+        let long = "é".repeat(MAX_NOTE + 5);
+        let clipped = clip_note(long);
+        assert_eq!(clipped.chars().count(), MAX_NOTE);
+        assert!(clipped.chars().all(|c| c == 'é'));
     }
 
     #[test]
