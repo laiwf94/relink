@@ -880,3 +880,93 @@ async fn click_anomalies_merge_across_instances_and_expire() {
         assert_eq!(code.as_deref(), Some("42501"), "{sql}: {err}");
     }
 }
+
+/// A flush that updated a link's daily row and then inserted its new hourly
+/// row took the link's key-share lock after the rollup row's lock; a delete
+/// takes them the other way round, so Postgres broke the deadlock by
+/// failing one of them, and the delete answered 500 (#101). A batch now
+/// locks its links first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_links_while_their_clicks_flush_never_fails() {
+    let Some((_db, store)) = fresh().await else {
+        return;
+    };
+    const LINKS: usize = 40;
+    let mut links = Vec::new();
+    for i in 0..LINKS {
+        let l = insert_link(&store, &new_link_for("alice", &format!("busy-{i}")), 7)
+            .await
+            .unwrap();
+        links.push(l.id);
+    }
+    let base = this_hour() - 200;
+    let links = Arc::new(links);
+    store
+        .write_batch(&busy_batch(&links, base, 0))
+        .await
+        .unwrap();
+    let done = Arc::new(AtomicBool::new(false));
+    let mut flushers = Vec::new();
+    for f in 0..3 {
+        let (store, done, links) = (store.clone(), done.clone(), links.clone());
+        flushers.push(tokio::spawn(async move {
+            let mut n = 1 + f;
+            while !done.load(Ordering::Relaxed) {
+                // A batch that loses a deadlock is simply not written here;
+                // the flusher would retry it.
+                let _ = store.write_batch(&busy_batch(&links, base, n)).await;
+                n += 3;
+                // Three instances flushing every 20 ms: far more often than
+                // RELINK_CLICK_FLUSH_MS (1 s), with gaps as real flushes have.
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }));
+    }
+    let ws = store.personal_workspace("alice").await.unwrap();
+    let mut deletes = Vec::new();
+    for chunk in (0..LINKS).collect::<Vec<_>>().chunks(LINKS / 4) {
+        let (store, chunk) = (store.clone(), chunk.to_vec());
+        deletes.push(tokio::spawn(async move {
+            for i in chunk {
+                store
+                    .tenant(ws)
+                    .delete_link(&format!("busy-{i}"), None)
+                    .await
+                    .unwrap_or_else(|e| panic!("deleting busy-{i}: {e:?}"));
+            }
+        }));
+    }
+    for d in deletes {
+        d.await.unwrap();
+    }
+    done.store(true, Ordering::Relaxed);
+    for f in flushers {
+        f.await.unwrap();
+    }
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM click_daily")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(left, 0, "the links' statistics went with them");
+}
+
+/// Batch `n` of [`deleting_links_while_their_clicks_flush_never_fails`]:
+/// one click for each link on the same day every time (an update) and in a
+/// new hour every time (an insert, checked against the link).
+fn busy_batch(links: &[i64], base: i32, n: i32) -> FlushBatch {
+    let row = |link_id: i64, hour: i32| HourRow {
+        link_id,
+        hour,
+        country: *b"NZ",
+        device: "mobile",
+        referrer: None,
+    };
+    let mut id = [0u8; 16];
+    id[..4].copy_from_slice(&n.to_be_bytes());
+    FlushBatch {
+        id,
+        daily: links.iter().map(|&l| (row(l, base).daily(), 1)).collect(),
+        hourly: links.iter().map(|&l| (row(l, base + n), 1)).collect(),
+        ..FlushBatch::default()
+    }
+}

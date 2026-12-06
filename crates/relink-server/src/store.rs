@@ -749,6 +749,24 @@ impl AnomalyColumns {
 }
 
 impl FlushBatch {
+    /// Every link the batch writes a row for, each once, in ascending order.
+    pub fn link_ids(&self) -> Vec<i64> {
+        let mut ids: Vec<i64> = self
+            .daily
+            .iter()
+            .map(|(r, _)| r.link_id)
+            .chain(self.hourly.iter().map(|(r, _)| r.link_id))
+            .chain(self.visitors.iter().map(|v| v.0))
+            .chain(self.events.iter().map(|e| e.link_id))
+            .chain(self.hour_sketches.iter().map(|s| s.0))
+            .chain(self.day_sketches.iter().map(|s| s.0))
+            .chain(self.anomalies.iter().map(|a| a.link_id))
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
     /// Clicks this batch counts.
     pub fn clicks(&self) -> i64 {
         self.hourly.iter().map(|(_, n)| n).sum::<i64>()
@@ -1771,6 +1789,7 @@ impl Db {
         let v_hashes: Vec<Vec<u8>> = batch.visitors.iter().map(|v| v.2.to_vec()).collect();
         let events = EventColumns::new(&batch.events);
         let anomalies = AnomalyColumns::new(&batch.anomalies);
+        let link_ids = batch.link_ids();
 
         let run = || async {
             let mut tx = self.begin().await?;
@@ -1784,6 +1803,20 @@ impl Db {
             if !fresh {
                 tx.rollback().await?;
                 return Ok(Applied::Replayed);
+            }
+            // The batch's links first, in ID order, then their rollup rows:
+            // the order a link delete takes them in (the link, then the
+            // rows its cascade deletes). Locking a link only through the
+            // foreign-key check of a new row, after updating an existing
+            // row of the same link, deadlocked with a concurrent delete
+            // (#101). KEY SHARE conflicts only with deletes and key
+            // changes, so redirects, patches and click reservations do not
+            // wait.
+            if !link_ids.is_empty() {
+                sqlx::query("SELECT id FROM links WHERE id = ANY($1) ORDER BY id FOR KEY SHARE")
+                    .bind(&link_ids)
+                    .execute(&mut *tx)
+                    .await?;
             }
             if !daily.ids.is_empty() {
                 daily.write(&mut tx).await?;

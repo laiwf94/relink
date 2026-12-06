@@ -1494,6 +1494,16 @@ retry finds its key, writes nothing and reports a replay
 twice. Keys are kept a week (a batch is only ever retried by the flusher
 that made it, which gives up at shutdown) and deleted by housekeeping.
 
+**Lock order.** Next, the transaction takes `FOR KEY SHARE` on every link
+the batch writes, in ID order, before it touches a rollup row. A link
+delete takes the link first and then, through its cascade, the rows. A
+batch that updated a link's existing daily row and only then locked the
+link, through the foreign-key check of a new hourly row, took the same
+two locks the other way round. Postgres broke that deadlock by failing
+one side, and a delete that lost answered 500 (#101). `KEY SHARE`
+conflicts only with deletes and key changes, so redirects, patches and
+click reservations never wait for a flush.
+
 **Visitor sketches.** Each batch builds, per link, a sketch for every hour
 and every day it covers, and merges them into `visitor_sketch_hourly` and
 `visitor_sketch_daily`. A plain upsert cannot merge, because the new value
