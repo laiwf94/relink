@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use common::{Harness, admin_url, eventually, metric};
 use reqwest::Method;
-use serde_json::json;
+use serde_json::{Value, json};
 
 macro_rules! harness {
     ($($extra:expr),*) => {{
@@ -121,12 +121,35 @@ async fn redirects_survive_a_database_outage() {
     h.shutdown().await;
 }
 
+/// Creates a link as the first request of a test running with a short
+/// query timeout. That request also opens the server's first connection,
+/// which can take longer than the timeout on a busy runner or in an
+/// instrumented build (#82, #102), so a 503 is retried for up to 10 s while
+/// the database is up. What the tests check comes after.
+async fn first_create(h: &Harness, body: Value) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (status, l) = h
+            .api(Method::POST, "/v1/links", &h.alice, Some(body.clone()))
+            .await;
+        match status {
+            201 => return l,
+            503 if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await
+            }
+            _ => panic!("create failed: {status} {l}"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn max_clicks_fail_closed_when_the_lease_runs_out() {
     let mut h = harness!(("RELINK_LEASE_MAX", "5"), ("RELINK_DB_TIMEOUT_MS", "1000"));
-    let l = h
-        .create(json!({"url": "https://example.com/", "max_clicks": 1000}))
-        .await;
+    let l = first_create(
+        &h,
+        json!({"url": "https://example.com/", "max_clicks": 1000}),
+    )
+    .await;
     let code = l["code"].as_str().unwrap().to_owned();
     assert_eq!(h.visit(&code, &[]).await.status(), 302); // takes a lease of 5
     h.proxy.cut();
@@ -203,23 +226,11 @@ async fn shutdown_with_the_database_down_respects_one_deadline() {
         ("RELINK_DB_TIMEOUT_MS", "500"),
         ("RELINK_LEASE_MAX", "50")
     );
-    // The create is the first request to need a connection, and opening
-    // one can take longer than the 500 ms query timeout in instrumented
-    // builds (#82); retry while the database is still up.
-    let body = json!({"url": "https://example.com/", "max_clicks": 1000});
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let l = loop {
-        let (status, l) = h
-            .api(Method::POST, "/v1/links", &h.alice, Some(body.clone()))
-            .await;
-        match status {
-            201 => break l,
-            503 if Instant::now() < deadline => {
-                tokio::time::sleep(Duration::from_millis(100)).await
-            }
-            _ => panic!("create failed: {status} {l}"),
-        }
-    };
+    let l = first_create(
+        &h,
+        json!({"url": "https://example.com/", "max_clicks": 1000}),
+    )
+    .await;
     let code = l["code"].as_str().unwrap().to_owned();
     assert_eq!(h.visit(&code, &[]).await.status(), 302);
     h.proxy.cut();

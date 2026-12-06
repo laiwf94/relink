@@ -100,7 +100,8 @@ Fixed:
 - Flaky tests: the large-backlog flush (#90), the feed 304 counter (#92),
   feed seeding racing the prefix reload (#94), a second origin compared
   before it heard of a domain change (#95), an outage test's first
-  connection (#96) and the cancelled-begin test (#97).
+  connection (#96), the cancelled-begin test (#97) and the lease outage
+  test's first connection (#102).
 
 Not yet done (the issue says what is left):
 
