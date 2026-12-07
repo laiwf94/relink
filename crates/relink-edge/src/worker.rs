@@ -7,16 +7,18 @@ use std::time::Duration;
 use relink_core::abtest::Signer;
 use relink_core::classify::country;
 use relink_core::hex;
+use relink_core::model::Link;
 use relink_core::rules::Settings;
 use relink_core::wire::ClickBatch;
 use worker::{
-    Context, Delay, Env, Fetch, Headers, KvStore, Method, Request, RequestInit, RequestRedirect,
-    Response, Result, console_warn, event, js_sys, wasm_bindgen::JsValue,
+    Context, Delay, Env, Fetch, Headers, KvStore, Method, ObjectNamespace, Request, RequestInit,
+    RequestRedirect, Response, Result, console_warn, event, js_sys, wasm_bindgen::JsValue,
 };
 
+use crate::counter::{Admit, admit_path, status_admit};
 use crate::logic::{
-    self, ClickBatcher, EdgeError, EdgeRequest, EdgeResponse, Kv, Origin, Push, REGION_HEADER,
-    forwarded_host, origin_path,
+    self, ClickBatcher, Counters, EdgeError, EdgeRequest, EdgeResponse, Kv, Origin, Push,
+    REGION_HEADER, forwarded_host, origin_path,
 };
 
 /// Clicks per batch, and the longest a click waits in an idle isolate.
@@ -146,6 +148,38 @@ impl Origin for WorkerOrigin {
     }
 }
 
+/// The `COUNTERS` Durable Object namespace: one `ClickCounterObject` per
+/// click-limited link, named by the link's id. Without the binding,
+/// limited links go to the origin.
+struct WorkerCounters(Option<ObjectNamespace>);
+
+impl Counters for WorkerCounters {
+    fn enabled(&self) -> bool {
+        self.0.is_some()
+    }
+
+    async fn admit(&self, link: &Link) -> Admit {
+        let (Some(ns), Some(max)) = (&self.0, link.max_clicks) else {
+            return Admit::Unavailable;
+        };
+        let stub = match ns.get_by_name(&link.id.to_string()) {
+            Ok(stub) => stub,
+            Err(e) => {
+                console_warn!("no counter for link {}: {e}", link.id);
+                return Admit::Unavailable;
+            }
+        };
+        let url = format!("https://counter{}", admit_path(link.id, max));
+        match stub.fetch_with_str(&url).await {
+            Ok(resp) => status_admit(resp.status_code()),
+            Err(e) => {
+                console_warn!("counter for link {} unreachable: {e}", link.id);
+                Admit::Unavailable
+            }
+        }
+    }
+}
+
 fn random_u64() -> u64 {
     let hi = (js_sys::Math::random() * 4_294_967_296.0) as u64;
     let lo = (js_sys::Math::random() * 4_294_967_296.0) as u64;
@@ -260,7 +294,16 @@ async fn fetch(mut req: Request, env: Env, ctx: Context) -> Result<Response> {
     let origin = WorkerOrigin {
         base: origin_url.clone(),
     };
-    let out = logic::handle(&kv, &origin, &settings, default_host.trim(), &edge_req).await;
+    let counters = WorkerCounters(env.durable_object("COUNTERS").ok());
+    let out = logic::handle_counted(
+        &kv,
+        &origin,
+        &counters,
+        &settings,
+        default_host.trim(),
+        &edge_req,
+    )
+    .await;
 
     if let Some(click) = out.click {
         let token = env.secret("EDGE_TOKEN")?.to_string();

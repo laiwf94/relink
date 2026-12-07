@@ -332,6 +332,8 @@ pub fn public_router(app: Arc<App>) -> Router {
         .layer(DefaultBodyLimit::max(api::MAX_BODY));
     let edge = Router::new()
         .route("/v1/edge/clicks", post(api::edge_clicks))
+        .route("/v1/edge/leases", post(api::edge_lease))
+        .route("/v1/edge/leases/release", post(api::edge_lease_release))
         .layer(DefaultBodyLimit::max(api::MAX_EDGE_BODY));
     // The upload is streamed, and bounded, by the handler itself.
     let import = Router::new()

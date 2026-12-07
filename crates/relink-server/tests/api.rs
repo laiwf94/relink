@@ -517,6 +517,118 @@ async fn edge_clicks_endpoint() {
     h.shutdown().await;
 }
 
+/// The edge's click counters lease from the same store as the origin: what
+/// they reserve, the origin can no longer serve, and what they return it can.
+#[tokio::test]
+async fn edge_lease_endpoints() {
+    let mut h = harness!(("RELINK_EDGE_TOKEN", EDGE_TOKEN));
+    let link = h
+        .create(json!({"url": "https://example.com/", "max_clicks": 20}))
+        .await;
+    let code = link["code"].as_str().unwrap().to_owned();
+    let id: i64 = sqlx::query_scalar("SELECT id FROM links WHERE code = $1")
+        .bind(&code)
+        .fetch_one(h.store.pool())
+        .await
+        .unwrap();
+    let post = |path: &str, token: &str, body: Value| {
+        let req = h
+            .http
+            .post(format!("{}{path}", h.base))
+            .bearer_auth(token)
+            .header("content-type", "application/json")
+            .body(body.to_string());
+        async move {
+            let r = req.send().await.unwrap();
+            let status = r.status().as_u16();
+            let text = r.text().await.unwrap();
+            (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+        }
+    };
+    let lease = |max: i64| json!({"link_id": id, "max_lease": max});
+    assert_eq!(post("/v1/edge/leases", "wrong", lease(5)).await.0, 401);
+    assert_eq!(post("/v1/edge/leases", &h.alice, lease(5)).await.0, 401);
+    for bad in [
+        json!({"link_id": id, "max_lease": 0}),
+        json!({"link_id": 0, "max_lease": 5}),
+        json!({"link_id": id}),
+        json!({"link_id": id, "max_lease": 5, "extra": 1}),
+    ] {
+        let (status, body) = post("/v1/edge/leases", EDGE_TOKEN, bad.clone()).await;
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (400, Some("invalid_argument")),
+            "{bad}"
+        );
+    }
+    // A link that does not exist, like one without a limit, grants nothing.
+    let (status, body) = post(
+        "/v1/edge/leases",
+        EDGE_TOKEN,
+        json!({"link_id": id + 1_000_000, "max_lease": 5}),
+    )
+    .await;
+    assert_eq!((status, body["granted"].as_i64()), (200, Some(0)));
+
+    // Grants follow the origin's rule and sum to exactly the limit.
+    let mut grants = Vec::new();
+    loop {
+        let (status, body) = post("/v1/edge/leases", EDGE_TOKEN, lease(100)).await;
+        assert_eq!(status, 200, "{body}");
+        let g = body["granted"].as_i64().unwrap();
+        if g == 0 {
+            break;
+        }
+        grants.push(g);
+    }
+    assert_eq!(grants.iter().sum::<i64>(), 20);
+    assert_eq!(grants[0], relink_server::limiter::grant_size(20, 0, 100));
+    assert_eq!(h.store.clicks_reserved(id).await.unwrap(), 20);
+    // Everything is held by the edge, so the origin refuses the click.
+    assert_eq!(h.visit(&code, &[]).await.status(), 410);
+
+    let release = |n: i64| json!({"link_id": id, "clicks": n});
+    assert_eq!(
+        post("/v1/edge/leases/release", EDGE_TOKEN, release(0))
+            .await
+            .0,
+        400
+    );
+    assert_eq!(
+        post("/v1/edge/leases/release", "wrong", release(3)).await.0,
+        401
+    );
+    assert_eq!(
+        post("/v1/edge/leases/release", EDGE_TOKEN, release(3))
+            .await
+            .0,
+        204
+    );
+    assert_eq!(h.store.clicks_reserved(id).await.unwrap(), 17);
+    let (status, body) = post("/v1/edge/leases", EDGE_TOKEN, lease(100)).await;
+    assert_eq!((status, body["granted"].as_i64()), (200, Some(1)));
+    let m = h.metrics().await;
+    assert_eq!(metric(&m, "relink_edge_leased_clicks_total"), 21.0);
+    assert_eq!(metric(&m, "relink_edge_returned_clicks_total"), 3.0);
+    h.shutdown().await;
+
+    // Without a token configured the endpoints do not exist.
+    let mut h = harness!();
+    for path in ["/v1/edge/leases", "/v1/edge/leases/release"] {
+        let r = h
+            .http
+            .post(format!("{}{path}", h.base))
+            .bearer_auth(EDGE_TOKEN)
+            .header("content-type", "application/json")
+            .body(r#"{"link_id":1,"max_lease":1}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 404, "{path}");
+    }
+    h.shutdown().await;
+}
+
 #[tokio::test]
 async fn cursor_pagination_is_complete_and_stable() {
     let mut h = harness!();
@@ -863,8 +975,12 @@ async fn openapi_matches_the_router_and_responses() {
             && !path.ends_with("/retry")
             && !path.ends_with("/cancel")
         {
-            let body = if edge {
+            let body = if path == "/v1/edge/clicks" {
                 r#"{"clicks":[]}"#
+            } else if path == "/v1/edge/leases" {
+                r#"{"link_id":1,"max_lease":1}"#
+            } else if path == "/v1/edge/leases/release" {
+                r#"{"link_id":1,"clicks":1}"#
             } else if path == "/v1/domains" {
                 r#"{"hostname":"other.relink-docs.net"}"#
             } else if path == "/v1/domains/{hostname}" {

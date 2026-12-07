@@ -2,6 +2,7 @@
 //! Workers KV with the same rules as the origin, and hands everything it
 //! cannot answer to the origin.
 
+pub mod counter;
 pub mod logic;
 
 #[cfg(target_arch = "wasm32")]

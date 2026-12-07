@@ -21,6 +21,8 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use relink_core::lease;
+
 use crate::metrics::Metrics;
 use crate::util::BoxFuture;
 
@@ -64,13 +66,13 @@ struct Lease {
 
 /// How long "the database said the limit is reached" is believed before
 /// asking again (in case the limit was raised and the notification missed).
-const EXHAUSTED_RECHECK: Duration = Duration::from_secs(30);
+const EXHAUSTED_RECHECK: Duration = Duration::from_millis(lease::EXHAUSTED_RECHECK_MS as u64);
 
 /// How long a failed reservation is remembered.
-const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(1);
+const RETRY_AFTER_FAILURE: Duration = Duration::from_millis(lease::RETRY_AFTER_FAILURE_MS as u64);
 
 /// Leases unused for this long are returned to the database by [`ClickLimiter::sweep`].
-const IDLE_RETURN: Duration = Duration::from_secs(600);
+const IDLE_RETURN: Duration = Duration::from_millis(lease::IDLE_RETURN_MS as u64);
 
 /// Per-process lease cache.
 pub struct ClickLimiter {
@@ -104,6 +106,17 @@ impl ClickLimiter {
             base: Instant::now(),
             closed: AtomicBool::new(false),
         }
+    }
+
+    /// Where this limiter's leases come from; the edge's counters reserve
+    /// from the same store (`POST /v1/edge/leases`).
+    pub fn store(&self) -> &dyn LeaseStore {
+        &*self.store
+    }
+
+    /// Largest lease this limiter reserves (`RELINK_LEASE_MAX`).
+    pub fn max_lease(&self) -> i64 {
+        self.max_lease
     }
 
     /// Counts lease grants in `metrics`.
@@ -323,13 +336,10 @@ impl Lease {
     }
 }
 
-/// The lease grant rule shared by the SQL implementation and the test model:
-/// `min(max_lease, max(1, remaining / 8), remaining)`.
-pub fn grant_size(max_clicks: i64, reserved: i64, max_lease: i64) -> i64 {
-    let remaining = (max_clicks - reserved).max(0);
-    // The final min() makes this 0 once nothing remains.
-    max_lease.min((remaining / 8).max(1)).min(remaining)
-}
+/// The lease grant rule shared by the SQL implementation, the test model
+/// and the edge's counters: `min(max_lease, max(1, remaining / 8),
+/// remaining)`.
+pub use relink_core::lease::grant_size;
 
 #[cfg(test)]
 pub mod model {
@@ -398,17 +408,6 @@ pub mod model {
 mod tests {
     use super::model::MemoryStore;
     use super::*;
-
-    #[test]
-    fn grant_rule() {
-        assert_eq!(grant_size(1000, 0, 100), 100);
-        assert_eq!(grant_size(1000, 900, 100), 12);
-        assert_eq!(grant_size(10, 0, 100), 1);
-        assert_eq!(grant_size(10, 9, 100), 1);
-        assert_eq!(grant_size(10, 10, 100), 0);
-        assert_eq!(grant_size(10, 12, 100), 0);
-        assert_eq!(grant_size(5, 0, 1), 1);
-    }
 
     #[tokio::test]
     async fn serves_exactly_the_limit_with_one_instance() {

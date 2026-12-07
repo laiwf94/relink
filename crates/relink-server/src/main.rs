@@ -128,7 +128,7 @@
 //! | `RELINK_DB_TIMEOUT_MS` | `2000` | Bound on every query, including waiting for a connection |
 //! | `RELINK_REDIRECT_MAX_AGE_S` | `0` | `Cache-Control: max-age` for redirects that never vary |
 //! | `RELINK_SHUTDOWN_TIMEOUT_S` | `10` | One budget for the whole shutdown: draining requests, flushing clicks, returning leases |
-//! | `RELINK_EDGE_TOKEN` | unset | Shared secret (32+ characters) the edge worker uses for `POST /v1/edge/clicks`; unset disables the endpoint |
+//! | `RELINK_EDGE_TOKEN` | unset | Shared secret (32+ characters) the edge worker uses for `POST /v1/edge/clicks` and its click counters for `POST /v1/edge/leases`; unset disables those endpoints |
 //! | `RELINK_KV_ACCOUNT_ID`, `RELINK_KV_NAMESPACE_ID`, `RELINK_KV_API_TOKEN` | unset | Publish link records to Workers KV for the edge; all three or none |
 //! | `RELINK_KV_API_BASE` | `https://api.cloudflare.com/client/v4` | KV API endpoint; must be https |
 //! | `RELINK_KV_ZONE_ID` | unset | Cloudflare zone whose custom hostnames route custom domains to the Worker: each verified domain is registered there and removed when deleted (same API token, which then needs custom hostname edit rights) |

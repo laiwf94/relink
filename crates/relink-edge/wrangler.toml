@@ -13,6 +13,17 @@ command = "worker-build --release"
 binding = "LINKS"
 id = "relink-links-local"
 
+# One Durable Object per click-limited link counts its clicks against leases
+# reserved from the origin (src/counter.rs). Without this binding, limited
+# links are answered by the origin.
+[[durable_objects.bindings]]
+name = "COUNTERS"
+class_name = "ClickCounterObject"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ClickCounterObject"]
+
 [vars]
 ORIGIN_URL = "http://127.0.0.1:8080"
 # The host of RELINK_PUBLIC_BASE_URL. Requests for any other host are first

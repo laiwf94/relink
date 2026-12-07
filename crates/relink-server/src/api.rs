@@ -25,6 +25,7 @@ use tracing::Instrument;
 use relink_core::conversion;
 use relink_core::deeplink::{self, AppLink};
 use relink_core::gate::{self, Protection};
+use relink_core::lease::{LeaseGrant, LeaseRelease, LeaseRequest};
 use relink_core::rules_v2::{self, Rule, RuleSet};
 use relink_core::wire::{ClickBatch, MAX_BATCH, WireClick};
 use sha2::{Digest, Sha256};
@@ -1671,6 +1672,59 @@ pub async fn edge_clicks(
     ))
 }
 
+/// `POST /v1/edge/leases`: reserves a click lease for one of the edge's
+/// per-link counters, from the same store and by the same rule as this
+/// process's own leases (see [`crate::limiter`]), so the origin and every
+/// counter together never serve more than `max_clicks`. The grant is capped
+/// at `RELINK_LEASE_MAX`; 0 means the link is at its limit, has none or is
+/// gone.
+pub async fn edge_lease(
+    State(app): State<Arc<App>>,
+    _: EdgeAuthed,
+    StrictJson(req): StrictJson<LeaseRequest>,
+) -> Result<Response, ApiError> {
+    if req.link_id <= 0 {
+        return Err(ApiError::invalid("link_id must be positive"));
+    }
+    if req.max_lease < 1 {
+        return Err(ApiError::invalid("max_lease must be at least 1"));
+    }
+    let max = req.max_lease.min(app.limiter.max_lease());
+    let granted = app
+        .limiter
+        .store()
+        .reserve(req.link_id, max)
+        .await
+        .map_err(|_| ApiError::unavailable())?;
+    if granted > 0 {
+        app.metrics.lease_grants.inc();
+        app.metrics.edge_leased_clicks.add(granted as u64);
+    }
+    Ok(json(StatusCode::OK, &LeaseGrant { granted }))
+}
+
+/// `POST /v1/edge/leases/release`: an edge counter hands back the unspent
+/// clicks of its lease (the link's limit changed, or it sat idle).
+pub async fn edge_lease_release(
+    State(app): State<Arc<App>>,
+    _: EdgeAuthed,
+    StrictJson(req): StrictJson<LeaseRelease>,
+) -> Result<Response, ApiError> {
+    if req.link_id <= 0 {
+        return Err(ApiError::invalid("link_id must be positive"));
+    }
+    if req.clicks < 1 {
+        return Err(ApiError::invalid("clicks must be at least 1"));
+    }
+    app.limiter
+        .store()
+        .release(req.link_id, req.clicks)
+        .await
+        .map_err(|_| ApiError::unavailable())?;
+    app.metrics.edge_returned_clicks.add(req.clicks as u64);
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
 pub async fn healthz() -> Response {
     json(StatusCode::OK, &serde_json::json!({"status": "ok"}))
 }
@@ -1775,6 +1829,8 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("get", "/v1/invites/{token}"),
     ("post", "/v1/invites/{token}/accept"),
     ("post", "/v1/edge/clicks"),
+    ("post", "/v1/edge/leases"),
+    ("post", "/v1/edge/leases/release"),
     ("get", "/v1/abuse/challenge"),
     ("post", "/v1/abuse/reports"),
     ("get", "/v1/moderation/cases"),

@@ -260,6 +260,9 @@ pub const NOT_FOUND_TEXT: &str = "not found\n";
 /// Text of the built-in 410 page for an expired link.
 pub const EXPIRED_TEXT: &str = "this link has expired\n";
 
+/// Text of the built-in 410 page for a link at its click limit.
+pub const LIMIT_TEXT: &str = "this link has reached its click limit\n";
+
 /// The page for `kind` on `host` with `settings`, for a request of `path`
 /// (`""` for the root). Without a page of the domain's own, the built-in
 /// plain-text one, whose text for 410 is `gone_text`.

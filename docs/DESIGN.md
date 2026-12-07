@@ -1237,12 +1237,13 @@ removing the re-check makes it fail.
 ### What it serves and what it passes on
 
 The Worker looks up `link:<code>` in KV (read with a 60 s colo cache) and
-evaluates it with `relink-core`. It answers itself when the record exists and
-the link has no click limit: redirects, 404 for disabled links, 410 for
-expired ones, 451 or the fallback for geo-blocked visitors. It forwards to the
+evaluates it with `relink-core`. It answers itself when the record exists:
+redirects, 404 for disabled links, 410 for expired ones, 451 or the fallback
+for geo-blocked visitors, taking a click from the link's counter first when
+it has a click limit ("Click limits at the edge" below). It forwards to the
 origin, without following redirects, when the record is missing (KV may not
-have caught up with a new link), when KV fails, and for every link with a
-click limit. Protected links are never in KV (only the tombstone of one
+have caught up with a new link), when KV fails, and for a limited link whose
+counter cannot admit the click. Protected links are never in KV (only the tombstone of one
 that was taken down, "Reports and takedowns"), and a POST (a protected
 link's form) is forwarded unread ("Protected links" above). The country and
 region come from Cloudflare's `cf` object,
@@ -1398,12 +1399,74 @@ colo for 60 seconds, which fits inside that. So, for links the edge serves:
   origin directly.
 - Expiry is exact at the edge: the record carries `expires_at` and the
   Worker compares it with its own clock.
-- Click limits are exact because the edge never serves limited links. Every
-  click on them goes through the origin's lease counter. Serving them at the
-  edge would need either a per-click call to a central counter or leases held
-  by isolates that can disappear without notice, which would turn the zero
-  overshoot bound into something much weaker.
+- Click limits are exact at the edge as well: limited links are admitted by
+  a Durable Object holding a lease from the same store as the origin's
+  ("Click limits at the edge" below), never by an isolate. A limit changed
+  in the database applies at once to new grants; a counter still holding a
+  lease taken under the old limit hands it back when the link's new record
+  reaches it, so a lowered limit can be exceeded only by what that one
+  counter held, for as long as the record takes to arrive.
 - A new link is served by the origin until its record arrives.
+
+### Click limits at the edge
+
+A click-limited link is served at the edge by one Durable Object per link
+(`crates/relink-edge/src/counter.rs`, class `ClickCounterObject`, binding
+`COUNTERS`, named by the link's id). A Durable Object is a single instance
+worldwide that handles one event at a time except where it awaits, so it is
+the only holder of that link's edge lease. When the link's decision is a
+redirect, the Worker asks the counter (`/admit?link=<id>&max=<max_clicks>`),
+which answers 200, 410 or 503. 200 serves the redirect with its click; 410
+serves the 410 page the origin serves for a link at its limit, the domain's
+own when it has one; 503, or a counter that cannot be reached, sends the
+request to the origin, which admits it from its own lease. Disabled, expired,
+geo-blocked and taken-down links are answered without asking. Without the
+binding the Worker sends every request for a limited link to the origin, as
+it did before.
+
+The counter spends leases exactly like an origin process. It reserves up to
+100 clicks with `POST /v1/edge/leases`, which calls the same `LeaseStore`
+the origin's limiter uses, so the grant comes from the same row, by the same
+`relink_core::lease::grant_size` rule, capped at `RELINK_LEASE_MAX`. The
+origin's own leases and the counter's are drawn from one balance, and
+clicks served at the edge and at every instance together never exceed
+`max_clicks`. Callers that arrive while a reservation is in flight wait for
+it and share its grant, so a burst costs one round trip, and a cancelled
+request cannot leave the counter waiting forever (its busy mark is a guard
+cleared on drop). After a grant of 0 it answers 410 for 30 seconds before
+asking again (in case the limit was raised); after a failed reservation, 503
+for a second.
+
+What isolates could not offer is durability, and Durable Object storage
+does. Every change to the balance is written (`"<remaining> <max_clicks>"`
+under `lease`) before the click it admits is answered: writes are applied in
+the order they are made and the runtime holds a response until the writes
+before it are durable, so the stored balance is never more than what is
+really unspent. An evicted object restores it when it is next created, and a
+click whose write fails is refused (503, so the origin decides) rather than
+served. A restart can therefore lose clicks, never serve one twice. The
+same order applies to handing clicks back: the balance is zeroed in storage
+first and only then returned with `POST /v1/edge/leases/release`, and if the
+write fails nothing is returned, because storage still holds those clicks.
+Clicks are handed back when a request carries a different `max_clicks` than
+the lease was taken under (the link was edited), and when the lease sits
+unused for 10 minutes: the object sets an alarm for then, and an object
+woken only by its alarm reads its link id from its name.
+
+`crates/relink-edge/src/counter.rs` tests the state machine natively: 1,000
+clicks of a 1,000-click link served in 48 round trips, 2,000 concurrent
+callers sharing reservations without passing 500, an object evicted every
+seven clicks losing nothing, failed writes and failed hand-backs, a raised
+and a lowered limit, idle return and a cancelled reservation.
+`crates/relink-edge/tests/counter.rs` runs the edge's request logic with
+counters that are evicted and restored at random, against the origin's real
+lease endpoints and redirect handler sharing one store, with 900 requests
+for a 300-click link split between edge and origin: exactly 300 are served,
+the edge's 410 page equals the origin's, and a lowered limit hands the
+counter's lease back.
+
+The counter and its glue add 22.4 KB to the gzipped Worker bundle (255,040
+to 277,455 bytes); most of it is the runtime's Durable Object bindings.
 
 ### Clicks from the edge
 
@@ -3211,6 +3274,6 @@ miss path is a single-row read by unique key and could go to read replicas,
 with notifications still from the primary.
 Partitioning `click_daily` by month would make retention a `DROP PARTITION`.
 Per-key rate limits are per instance; a global limit needs a shared counter.
-And at the edge, a link with a click limit could be served from a Durable
-Object holding its counter, at the cost of a hop to wherever that object
-lives.
+At the edge, a click-limited link now costs a hop to wherever its Durable
+Object lives ("Click limits at the edge"); placing each object near the
+link's traffic with a location hint would shorten it.

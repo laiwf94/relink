@@ -1,10 +1,13 @@
 //! The edge redirect, written against two small traits so it runs (and is
 //! tested) natively as well as inside the Worker.
 //!
-//! A request is answered at the edge when KV has the link and the link has
-//! no click limit. Everything else goes to the origin unchanged: unknown
-//! codes (KV may simply not have caught up), KV errors, and max-click links,
-//! whose limit only the origin's lease counter can enforce.
+//! A request is answered at the edge when KV has the link. Everything else
+//! goes to the origin unchanged: unknown codes (KV may simply not have
+//! caught up) and KV errors. A click-limited link is admitted by its
+//! counter (`crate::counter`, a Durable Object spending leases from the
+//! origin's store) when the Worker has one, and is answered at the edge
+//! like any other; without counters, or when its counter cannot admit the
+//! click, it goes to the origin, whose own leases enforce the limit.
 //!
 //! Custom domains: a request whose `Host` could be a custom domain (see
 //! `relink_core::host::custom_host`) looks for `link:<host>/<code>` first.
@@ -44,10 +47,13 @@ use relink_core::host::{custom_host, host_part};
 use relink_core::model::Link;
 use relink_core::rules::{Decision, Settings, Visit, evaluate};
 use relink_core::site::{
-    DomainSettings, EXPIRED_TEXT, HTML, NOT_FOUND_TEXT, PAGE_CSP, PageKind, Target, page, target,
+    DomainSettings, EXPIRED_TEXT, HTML, LIMIT_TEXT, NOT_FOUND_TEXT, PAGE_CSP, PageKind, Target,
+    page, target,
 };
 use relink_core::visitor::fingerprint;
 use relink_core::wire::{ClickBatch, EdgeDomain, WireClick, domain_kv_key, host_kv_key, kv_key};
+
+use crate::counter::Admit;
 
 /// A KV read failed or the origin could not be reached.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +68,27 @@ pub trait Kv {
 pub trait Origin {
     /// Answers the redirect for `req` at the origin, without following it.
     fn redirect(&self, req: &EdgeRequest) -> impl Future<Output = Result<EdgeResponse, EdgeError>>;
+}
+
+/// Admission for click-limited links (`crate::counter`).
+pub trait Counters {
+    /// Whether limited links are admitted here at all. Without counters
+    /// every request for a limited link goes to the origin.
+    fn enabled(&self) -> bool;
+    /// Takes one click for `link`, which has a `max_clicks`.
+    fn admit(&self, link: &Link) -> impl Future<Output = Admit>;
+}
+
+/// No counters: limited links are the origin's.
+pub struct NoCounters;
+
+impl Counters for NoCounters {
+    fn enabled(&self) -> bool {
+        false
+    }
+    async fn admit(&self, _: &Link) -> Admit {
+        Admit::Unavailable
+    }
 }
 
 /// What the edge knows about a request.
@@ -174,12 +201,24 @@ pub async fn handle<K: Kv, O: Origin>(
     default_host: &str,
     req: &EdgeRequest,
 ) -> Outcome {
+    handle_counted(kv, origin, &NoCounters, settings, default_host, req).await
+}
+
+/// [`handle`], with click-limited links admitted by `counters`.
+pub async fn handle_counted<K: Kv, O: Origin, C: Counters>(
+    kv: &K,
+    origin: &O,
+    counters: &C,
+    settings: &Settings<'_>,
+    default_host: &str,
+    req: &EdgeRequest,
+) -> Outcome {
     // A password or consent: only the origin can check it.
     if req.form.is_some() {
         return from_origin(origin, req).await;
     }
     let Some(host) = custom_host(req.host.as_deref(), default_host) else {
-        return default_domain(kv, origin, settings, req).await;
+        return default_domain(kv, origin, counters, settings, req).await;
     };
     let host = host.to_ascii_lowercase();
     // A plain code is looked up as sent first: on a custom domain that is
@@ -191,7 +230,7 @@ pub async fn handle<K: Kv, O: Origin>(
         match read(kv, &domain_kv_key(&host, code)).await {
             Read::Found(link) => {
                 let pages = Pages::Unread(&host);
-                return serve(kv, origin, settings, req, &link, pages).await;
+                return serve(kv, origin, counters, settings, req, &link, pages).await;
             }
             Read::Failed => return from_origin(origin, req).await,
             Read::Missing => {}
@@ -199,7 +238,7 @@ pub async fn handle<K: Kv, O: Origin>(
     }
     let domain = match read_domain(kv, &host).await {
         // Not a custom domain: the default domain's link.
-        Ok(None) => return default_domain(kv, origin, settings, req).await,
+        Ok(None) => return default_domain(kv, origin, counters, settings, req).await,
         Ok(Some(d)) => d,
         // KV failed or the record would not parse: only the origin knows.
         Err(()) => return from_origin(origin, req).await,
@@ -221,14 +260,14 @@ pub async fn handle<K: Kv, O: Origin>(
         Target::Code(code) => match read(kv, &domain_kv_key(&host, &code)).await {
             Read::Found(link) => {
                 let pages = Pages::Known(&host, site);
-                serve(kv, origin, settings, req, &link, pages).await
+                serve(kv, origin, counters, settings, req, &link, pages).await
             }
             Read::Missing | Read::Failed => from_origin(origin, req).await,
         },
         Target::Preview(code) => match read(kv, &domain_kv_key(&host, &code)).await {
             Read::Found(link) => {
                 let pages = Pages::Known(&host, site);
-                serve_preview(kv, origin, settings, req, &link, pages).await
+                serve_preview(kv, origin, counters, settings, req, &link, pages).await
             }
             Read::Missing | Read::Failed => from_origin(origin, req).await,
         },
@@ -236,9 +275,10 @@ pub async fn handle<K: Kv, O: Origin>(
 }
 
 /// A request for the default domain, which has no settings.
-async fn default_domain<K: Kv, O: Origin>(
+async fn default_domain<K: Kv, O: Origin, C: Counters>(
     kv: &K,
     origin: &O,
+    counters: &C,
     settings: &Settings<'_>,
     req: &EdgeRequest,
 ) -> Outcome {
@@ -247,7 +287,7 @@ async fn default_domain<K: Kv, O: Origin>(
     {
         return match read(kv, &kv_key(code)).await {
             Read::Found(link) => {
-                serve_preview(kv, origin, settings, req, &link, Pages::Default).await
+                serve_preview(kv, origin, counters, settings, req, &link, Pages::Default).await
             }
             Read::Missing | Read::Failed => from_origin(origin, req).await,
         };
@@ -256,7 +296,9 @@ async fn default_domain<K: Kv, O: Origin>(
         return edge(EdgeResponse::text(404, NOT_FOUND_TEXT), None);
     }
     match read(kv, &kv_key(&req.code)).await {
-        Read::Found(link) => serve(kv, origin, settings, req, &link, Pages::Default).await,
+        Read::Found(link) => {
+            serve(kv, origin, counters, settings, req, &link, Pages::Default).await
+        }
         Read::Missing | Read::Failed => from_origin(origin, req).await,
     }
 }
@@ -282,21 +324,22 @@ async fn read_domain<K: Kv>(kv: &K, host: &str) -> Result<Option<EdgeDomain>, ()
 }
 
 /// Answers with a link found in KV.
-async fn serve<K: Kv, O: Origin>(
+async fn serve<K: Kv, O: Origin, C: Counters>(
     kv: &K,
     origin: &O,
+    counters: &C,
     settings: &Settings<'_>,
     req: &EdgeRequest,
     link: &Link,
     pages: Pages<'_>,
 ) -> Outcome {
-    if link.max_clicks.is_some() || link.is_protected() {
+    if (link.max_clicks.is_some() && !counters.enabled()) || link.is_protected() {
         return from_origin(origin, req).await;
     }
     let cookies: Vec<&[u8]> = req.cookies.iter().map(Vec::as_slice).collect();
     let visit = visit(req, &cookies);
     let decision = evaluate(link, &visit, settings);
-    stopped(kv, origin, settings, req, link, pages, decision).await
+    stopped(kv, origin, counters, settings, req, link, pages, decision).await
 }
 
 /// The facts the decisions read: targeting rules were compiled when the
@@ -317,9 +360,10 @@ fn visit<'a>(req: &'a EdgeRequest, cookies: &'a [&'a [u8]]) -> Visit<'a> {
 
 /// `/{code}+` for a link found in KV: its preview, or the page the link
 /// itself would answer with.
-async fn serve_preview<K: Kv, O: Origin>(
+async fn serve_preview<K: Kv, O: Origin, C: Counters>(
     kv: &K,
     origin: &O,
+    counters: &C,
     settings: &Settings<'_>,
     req: &EdgeRequest,
     link: &Link,
@@ -332,7 +376,7 @@ async fn serve_preview<K: Kv, O: Origin>(
     let path = req.code.strip_suffix('+').unwrap_or(&req.code);
     match preview(link, path, &visit(req, &cookies), settings) {
         Ok(html) => edge(gate_response(200, html), None),
-        Err(decision) => stopped(kv, origin, settings, req, link, pages, decision).await,
+        Err(decision) => stopped(kv, origin, counters, settings, req, link, pages, decision).await,
     }
 }
 
@@ -352,9 +396,13 @@ pub fn gate_response(status: u16, html: String) -> EdgeResponse {
 }
 
 /// Answers `decision` for a link found in KV.
-async fn stopped<K: Kv, O: Origin>(
+// The three ends it may answer from (KV, the origin, the counter) and the
+// request's own facts; bundling them would only rename the list.
+#[allow(clippy::too_many_arguments)]
+async fn stopped<K: Kv, O: Origin, C: Counters>(
     kv: &K,
     origin: &O,
+    counters: &C,
     settings: &Settings<'_>,
     req: &EdgeRequest,
     link: &Link,
@@ -379,10 +427,19 @@ async fn stopped<K: Kv, O: Origin>(
         }
         // A rule's answer is no-store (`cacheable` is false), like every
         // answer from a link with rules.
-        // Unreachable while limited links are proxied, but if one ever got
-        // here the origin is the only place that can admit it.
-        Decision::Redirect(r) if r.needs_admission => return from_origin(origin, req).await,
         Decision::Redirect(r) => {
+            // A click-limited link takes a click from its counter first, as
+            // the origin takes one from its lease. A counter that cannot
+            // say leaves the click to the origin.
+            if r.needs_admission {
+                match counters.admit(link).await {
+                    Admit::Yes => {}
+                    Admit::LimitReached => {
+                        return limit_page(kv, origin, req, pages).await;
+                    }
+                    Admit::Unavailable => return from_origin(origin, req).await,
+                }
+            }
             let cache = r.cacheable.then_some(EDGE_MAX_AGE);
             // A link that tracks conversions gets a click id, as at the
             // origin, under the same key.
@@ -391,13 +448,36 @@ async fn stopped<K: Kv, O: Origin>(
             return edge(response, Some(click_for(link, req)));
         }
     };
+    pages_answer(kv, origin, req, pages, kind, EXPIRED_TEXT).await
+}
+
+/// The 410 page of a link at its click limit, worded as the origin words it.
+async fn limit_page<K: Kv, O: Origin>(
+    kv: &K,
+    origin: &O,
+    req: &EdgeRequest,
+    pages: Pages<'_>,
+) -> Outcome {
+    pages_answer(kv, origin, req, pages, PageKind::Gone, LIMIT_TEXT).await
+}
+
+/// A 404 or 410 page for a link found in KV, from wherever its pages come.
+async fn pages_answer<K: Kv, O: Origin>(
+    kv: &K,
+    origin: &O,
+    req: &EdgeRequest,
+    pages: Pages<'_>,
+    kind: PageKind,
+    gone_text: &str,
+) -> Outcome {
+    let page = |site, host| edge(error_page_text(kind, site, host, req, gone_text), None);
     match pages {
-        Pages::Default => edge(error_page(kind, None, "", req), None),
-        Pages::Known(host, site) => edge(error_page(kind, Some(site), host, req), None),
+        Pages::Default => page(None, ""),
+        Pages::Known(host, site) => page(Some(site), host),
         Pages::Unread(host) => match read_domain(kv, host).await {
-            Ok(Some(d)) => edge(error_page(kind, Some(&d.settings), host, req), None),
+            Ok(Some(d)) => page(Some(&d.settings), host),
             // A link on a domain KV no longer has: built-in pages.
-            Ok(None) => edge(error_page(kind, None, host, req), None),
+            Ok(None) => page(None, host),
             Err(()) => from_origin(origin, req).await,
         },
     }
@@ -432,7 +512,18 @@ fn error_page(
     host: &str,
     req: &EdgeRequest,
 ) -> EdgeResponse {
-    let p = page(kind, site, host, &req.code, EXPIRED_TEXT);
+    error_page_text(kind, site, host, req, EXPIRED_TEXT)
+}
+
+/// [`error_page`], with `gone_text` as the built-in 410 page's text.
+fn error_page_text(
+    kind: PageKind,
+    site: Option<&DomainSettings>,
+    host: &str,
+    req: &EdgeRequest,
+    gone_text: &str,
+) -> EdgeResponse {
+    let p = page(kind, site, host, &req.code, gone_text);
     let mut headers = vec![
         ("content-type".to_owned(), p.content_type.to_owned()),
         ("cache-control".to_owned(), "no-store".to_owned()),
@@ -763,6 +854,7 @@ mod tests {
     use relink_core::abtest::Signer;
     use relink_core::model::{Destination, GeoMode, GeoRule};
     use relink_core::site::PLAIN;
+    use std::cell::RefCell;
 
     const SIGNER: Signer = Signer::new([5; 32]);
     const SETTINGS: Settings = Settings {
@@ -1008,6 +1100,150 @@ mod tests {
         origin.down.set(true);
         let out = run(handle(&empty, &origin, &SETTINGS, DEFAULT, &req("unknown")));
         assert_eq!(out.response.status, 502);
+    }
+
+    /// Counters that answer from a script, recording which links asked.
+    struct Scripted {
+        answers: RefCell<Vec<Admit>>,
+        asked: RefCell<Vec<i64>>,
+    }
+
+    impl Scripted {
+        fn new(answers: &[Admit]) -> Scripted {
+            let mut answers = answers.to_vec();
+            answers.reverse();
+            Scripted {
+                answers: RefCell::new(answers),
+                asked: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Counters for Scripted {
+        fn enabled(&self) -> bool {
+            true
+        }
+        async fn admit(&self, link: &Link) -> Admit {
+            self.asked.borrow_mut().push(link.id);
+            self.answers.borrow_mut().pop().expect("unscripted admit")
+        }
+    }
+
+    #[test]
+    fn limited_links_are_admitted_by_their_counter() {
+        let origin = FakeOrigin::default();
+        let mut limited = link("limited");
+        limited.max_clicks = Some(10);
+        let kv = MemoryKv::with(&limited);
+        let counters = Scripted::new(&[Admit::Yes, Admit::LimitReached, Admit::Unavailable]);
+        let get = |code: &str| {
+            run(handle_counted(
+                &kv,
+                &origin,
+                &counters,
+                &SETTINGS,
+                DEFAULT,
+                &req(code),
+            ))
+        };
+
+        // Admitted: redirected at the edge, with a click, never cached.
+        let out = get("limited");
+        assert_eq!(out.served, Served::Edge);
+        assert_eq!(out.response.status, 301);
+        assert_eq!(
+            out.response.header("location"),
+            Some("https://example.com/landing")
+        );
+        assert_eq!(out.response.header("cache-control"), Some("no-store"));
+        assert_eq!(out.click.as_ref().map(|c| c.link_id), Some(11));
+
+        // At the limit: the origin's 410, worded as the origin words it.
+        let out = get("limited");
+        assert_eq!(out.served, Served::Edge);
+        assert_eq!(out.response.status, 410);
+        assert_eq!(out.response.body, LIMIT_TEXT);
+        assert!(out.click.is_none());
+
+        // The counter cannot say: the origin decides.
+        assert_eq!(get("limited").served, Served::Origin);
+        assert_eq!(origin.calls.get(), 1);
+        assert_eq!(*counters.asked.borrow(), [11, 11, 11]);
+
+        // A preview takes no click, and neither does a disabled link.
+        assert_eq!(get("limited+").response.status, 200);
+        let mut off = limited.clone();
+        off.enabled = false;
+        let kv = MemoryKv::with(&off);
+        let out = run(handle_counted(
+            &kv,
+            &origin,
+            &counters,
+            &SETTINGS,
+            DEFAULT,
+            &req("limited"),
+        ));
+        assert_eq!((out.served, out.response.status), (Served::Edge, 404));
+        assert_eq!(counters.asked.borrow().len(), 3);
+    }
+
+    #[test]
+    fn a_limited_link_on_probation_takes_its_click_first() {
+        let origin = FakeOrigin::default();
+        let now = req("probe").now_ms;
+        let mut l = link("probe");
+        l.max_clicks = Some(3);
+        l.probation_until_ms = Some(now + 1);
+        let kv = MemoryKv::with(&l);
+        let counters = Scripted::new(&[Admit::Yes, Admit::LimitReached]);
+        let get = || {
+            run(handle_counted(
+                &kv,
+                &origin,
+                &counters,
+                &SETTINGS,
+                DEFAULT,
+                &req("probe"),
+            ))
+        };
+        let out = get();
+        assert_eq!(out.response.status, PROBATION_STATUS);
+        assert!(out.click.is_some());
+        let out = get();
+        assert_eq!(
+            (out.response.status, out.response.body.as_str()),
+            (410, LIMIT_TEXT)
+        );
+    }
+
+    #[test]
+    fn a_limited_link_on_a_domain_gets_the_domain_gone_page() {
+        let origin = FakeOrigin::default();
+        let mut l = link("limited");
+        l.max_clicks = Some(3);
+        let kv = MemoryKv::default();
+        put(&kv, domain_kv_key(HOST, "limited"), &l);
+        let site = DomainSettings {
+            gone_page: Some("<p>all gone</p>".into()),
+            ..DomainSettings::default()
+        };
+        kv.values.borrow_mut().insert(
+            host_kv_key(HOST),
+            serde_json::to_string(&EdgeDomain::publish(3, site)).unwrap(),
+        );
+        let counters = Scripted::new(&[Admit::LimitReached]);
+        let out = run(handle_counted(
+            &kv,
+            &origin,
+            &counters,
+            &SETTINGS,
+            DEFAULT,
+            &on(HOST, "limited"),
+        ));
+        assert_eq!(out.served, Served::Edge);
+        assert_eq!(out.response.status, 410);
+        assert_eq!(out.response.body, "<p>all gone</p>");
+        assert_eq!(origin.calls.get(), 0);
     }
 
     #[test]

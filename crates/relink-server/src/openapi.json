@@ -941,6 +941,40 @@
         }
       }
     },
+    "/v1/edge/leases": {
+      "post": {
+        "summary": "Reserve a click lease for an edge counter",
+        "operationId": "edgeLease",
+        "description": "Only present when RELINK_EDGE_TOKEN is set; 404 otherwise. The edge's per-link click counter reserves a block of clicks by the same rule as the origin's own leases: min(max_lease, RELINK_LEASE_MAX, max(1, remaining / 8), remaining). 0 means the link is at its limit, has no limit or does not exist. 503 when the database cannot be reached.",
+        "security": [{ "edgeToken": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/LeaseRequest" } } } },
+        "responses": {
+          "200": { "description": "The clicks granted.", "content": { "application/json": { "schema": { "type": "object", "additionalProperties": false, "required": ["granted"], "properties": { "granted": { "type": "integer", "minimum": 0 } } } } } },
+          "400": { "$ref": "#/components/responses/Error" },
+          "401": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" },
+          "415": { "$ref": "#/components/responses/Error" },
+          "503": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/v1/edge/leases/release": {
+      "post": {
+        "summary": "Hand back an edge counter's unspent clicks",
+        "operationId": "edgeLeaseRelease",
+        "description": "Only present when RELINK_EDGE_TOKEN is set; 404 otherwise. Sent when a link's limit changed under a counter or its lease sat idle.",
+        "security": [{ "edgeToken": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/LeaseRelease" } } } },
+        "responses": {
+          "204": { "description": "Returned." },
+          "400": { "$ref": "#/components/responses/Error" },
+          "401": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" },
+          "415": { "$ref": "#/components/responses/Error" },
+          "503": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
     "/v1/abuse/challenge": {
       "get": {
         "summary": "A proof-of-work challenge for an abuse report",
@@ -1780,6 +1814,24 @@
               }
             }
           }
+        }
+      },
+      "LeaseRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["link_id", "max_lease"],
+        "properties": {
+          "link_id": { "type": "integer", "minimum": 1 },
+          "max_lease": { "type": "integer", "minimum": 1 }
+        }
+      },
+      "LeaseRelease": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["link_id", "clicks"],
+        "properties": {
+          "link_id": { "type": "integer", "minimum": 1 },
+          "clicks": { "type": "integer", "minimum": 1 }
         }
       },
       "Bucket": {

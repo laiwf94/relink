@@ -153,9 +153,14 @@ database write.
 
 The edge is a Cloudflare Worker that reads the link from Workers KV and applies
 the same `relink-core` rules, so a visitor's A/B variant survives moving
-between edge and origin. Links with a click limit, links KV does not have yet,
-and KV errors go to the origin. Links on custom domains are served at the edge
-too, keyed by host and code, with the same routing by `Host` as the origin.
+between edge and origin. A link with a click limit is served at the edge too:
+one Durable Object per link spends click leases it reserves from the origin's
+store by the origin's own rule, so the edge and every origin instance together
+never exceed the limit, and its balance is stored before each click it admits,
+so it survives eviction. Links KV does not have yet, KV errors, and limited
+links whose counter cannot answer go to the origin. Links on custom domains are
+served at the edge too, keyed by host and code, with the same routing by `Host`
+as the origin.
 Edge clicks are batched per isolate and posted to the origin in the
 background.
 
@@ -408,6 +413,7 @@ $ curl -s localhost:8080/v1/domains/go.example.com -H "Authorization: Bearer $KE
 | `GET /v1/invites/{token}` | The invitation link: what accepting would give, for a signed-in person. |
 | `POST /v1/invites/{token}/accept` | Join the workspace, if you are the person invited. |
 | `POST /v1/edge/clicks` | Click batches from the Worker, authenticated with `RELINK_EDGE_TOKEN`. Absent unless that is set. |
+| `POST /v1/edge/leases`, `POST /v1/edge/leases/release` | Click leases for the Worker's per-link counters, reserved and returned by the same rule and store as the origin's own; same token. |
 | `GET /v1/abuse/challenge` | Public: a proof-of-work challenge for one report, valid ten minutes. |
 | `POST /v1/abuse/reports` | Public: report a short `url` as `phishing`, `malware`, `spam` or `other`, with an optional `comment` and `contact`, and the `challenge` and a `nonce` such that SHA-256 of `challenge:nonce` starts with the challenge's `bits` zero bits. |
 | `GET /v1/moderation/cases?status=` | The moderation queue (`open` by default, or `taken_down`, `dismissed`, `restored`), oldest first, with each link's URLs and the reports by category. Needs `RELINK_MODERATION_TOKEN`; absent unless that is set. |

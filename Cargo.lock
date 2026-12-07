@@ -1696,6 +1696,7 @@ dependencies = [
  "relink-server",
  "serde_json",
  "tokio",
+ "wasm-bindgen",
  "worker",
 ]
 

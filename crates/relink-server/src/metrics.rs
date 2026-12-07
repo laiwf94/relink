@@ -355,6 +355,10 @@ pub struct Metrics {
     pub edge_hostnames_added: Counter,
     pub edge_hostnames_removed: Counter,
     pub edge_clicks: Counter,
+    /// Clicks granted to the edge's click counters in leases.
+    pub edge_leased_clicks: Counter,
+    /// Unspent clicks the edge's counters handed back.
+    pub edge_returned_clicks: Counter,
     /// Certificates issued or renewed through ACME.
     pub certificates_issued: Counter,
     /// ACME orders that did not end in a certificate.
@@ -491,6 +495,8 @@ impl Default for Metrics {
             edge_hostnames_added: Counter::default(),
             edge_hostnames_removed: Counter::default(),
             edge_clicks: Counter::default(),
+            edge_leased_clicks: Counter::default(),
+            edge_returned_clicks: Counter::default(),
             certificates_issued: Counter::default(),
             certificate_failures: Counter::default(),
             acme_challenges_served: Counter::default(),
@@ -673,7 +679,7 @@ impl Metrics {
             .iter()
             .map(|k| (k.as_str(), self.quota_exceeded_count(*k))),
         );
-        let counters: [(&str, &str, u64); 80] = [
+        let counters: [(&str, &str, u64); 82] = [
             (
                 "relink_kv_writes_total",
                 "Link and domain records written to Workers KV.",
@@ -708,6 +714,16 @@ impl Metrics {
                 "relink_edge_clicks_total",
                 "Clicks reported by the edge worker.",
                 self.edge_clicks.get(),
+            ),
+            (
+                "relink_edge_leased_clicks_total",
+                "Clicks granted in leases to the edge's per-link click counters.",
+                self.edge_leased_clicks.get(),
+            ),
+            (
+                "relink_edge_returned_clicks_total",
+                "Unspent clicks the edge's click counters handed back.",
+                self.edge_returned_clicks.get(),
             ),
             (
                 "relink_certificates_issued_total",

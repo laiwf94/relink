@@ -466,8 +466,9 @@ fn json_file(body: String) -> Response {
         .into_response()
 }
 
-/// Text of the built-in 410 page for a link at its click limit.
-pub const LIMIT_TEXT: &str = "this link has reached its click limit\n";
+/// Text of the built-in 410 page for a link at its click limit, the same
+/// at the edge.
+pub use relink_core::site::LIMIT_TEXT;
 
 /// A redirect response. Without a `Cache-Control` value it is `no-store`.
 fn location(
