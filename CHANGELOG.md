@@ -60,6 +60,14 @@ Added:
   lists anything. Counted in `relink_reputation_rechecked_total`,
   `relink_reputation_recheck_takedowns_total` and
   `relink_reputation_recheck_sweeps_total`.
+- **Holding links for review** (`src/abuse.rs`, migration 0032). A link
+  written, imported, patched or scheduled with a URL that looks like a
+  protected brand, or whose redirect chain reaches one, stays written and
+  is held: its open moderation case, opened if it has none, lists each
+  such URL with its field, hop, signal, brand, label and score, and keeps
+  the highest score. A URL is held once per link, so a dismissed case is
+  not reopened by the same URL. Counted in `relink_lookalike_held_total`
+  and `relink_lookalike_hold_failed_total`.
 - **Velocity limits and probation** (`src/velocity.rs`, migration 0029).
   `RELINK_VELOCITY_LINKS_PER_HOUR` caps any workspace's links an hour and
   `RELINK_PROBATION_LINKS_PER_HOUR` a workspace younger than

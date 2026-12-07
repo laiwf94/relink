@@ -23,6 +23,11 @@
 //! the same page. A workspace sees the takedown on its link and in its audit
 //! log, and cannot lift it: Postgres refuses the change from a tenant
 //! transaction (migration 0028).
+//!
+//! A link written with a URL that looks like a protected brand, or whose
+//! redirect chain leads to one, is held for review ([`hold`]): it stays
+//! written and keeps redirecting, and its open case, opened if it has none,
+//! shows each suspicious URL with its signal and score (migration 0032).
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -48,7 +53,7 @@ use crate::api::{
 use crate::audit::{self, Action, Actor, Change};
 use crate::metrics::DbOp;
 use crate::model::AbuseCategory;
-use crate::reputation;
+use crate::reputation::{self, Flags};
 use crate::resolver::Local;
 use crate::server::App;
 use crate::store::{Db, DbError, StoredLink, api_columns, columns};
@@ -118,6 +123,8 @@ pub const MAX_MODERATOR: usize = 64;
 pub const MAX_NOTE: usize = 2000;
 /// Reports shown with one case, newest first.
 pub const CASE_REPORTS: i64 = 100;
+/// Signals shown with one case, highest score first.
+pub const CASE_SIGNALS: i64 = 20;
 /// Client addresses the report limiter tracks at once.
 pub const MAX_REPORTERS_TRACKED: usize = 100_000;
 
@@ -614,6 +621,120 @@ fn db_error(app: &App, e: &DbError) {
 }
 
 // ---------------------------------------------------------------------------
+// Holding links for review
+
+/// Holds link `link_id` for review because of `flags`, the URLs that looked
+/// like a protected brand when it was screened: each URL it was not held
+/// for before becomes a signal on its open case, opened if it has none.
+/// The link is left as it is. A URL already held, even in a case a
+/// moderator has since dismissed, is not held again, so rewriting a link
+/// with the same URLs, or re-screening it, opens nothing. Returns the case
+/// when a signal was added; `None` when there was none to add or the link
+/// is gone or taken down.
+pub(crate) async fn hold(db: &Db, link_id: i64, flags: &Flags) -> Result<Option<i64>, DbError> {
+    if flags.is_empty() {
+        return Ok(None);
+    }
+    let mut fields = Vec::new();
+    let mut urls = Vec::new();
+    let mut hops = Vec::new();
+    let mut signals = Vec::new();
+    let mut brands = Vec::new();
+    let mut labels = Vec::new();
+    let mut scores = Vec::new();
+    for f in flags.iter() {
+        fields.push(f.field.as_str());
+        urls.push(f.url.as_str());
+        hops.push(i16::from(f.hop));
+        signals.push(f.finding.signal.as_str());
+        brands.push(f.finding.brand.as_deref());
+        labels.push(f.finding.label.as_str());
+        scores.push(i16::from(f.finding.score));
+    }
+    db.timed(async {
+        let mut tx = db.begin().await?;
+        // The case first, as a decision locks it first, then the link.
+        let case_id: Option<i64> = sqlx::query_scalar(
+            "INSERT INTO moderation_cases (link_id) \
+             SELECT id FROM links WHERE id = $1 AND takedown_reason IS NULL \
+             ON CONFLICT (link_id) WHERE status = 'open' DO UPDATE SET link_id = EXCLUDED.link_id \
+             RETURNING id",
+        )
+        .bind(link_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(case_id) = case_id else {
+            return Ok(None);
+        };
+        let added = sqlx::query(
+            "INSERT INTO moderation_signals \
+                    (case_id, link_id, kind, field, url, hop, signal, brand, label, score) \
+             SELECT $1, $2, 'lookalike', f, u, h, s, b, l, sc \
+               FROM unnest($3::text[], $4::text[], $5::int2[], $6::text[], $7::text[], \
+                           $8::text[], $9::int2[]) AS t(f, u, h, s, b, l, sc) \
+             ON CONFLICT (link_id, kind, url, signal) DO NOTHING",
+        )
+        .bind(case_id)
+        .bind(link_id)
+        .bind(&fields)
+        .bind(&urls)
+        .bind(&hops)
+        .bind(&signals)
+        .bind(&brands)
+        .bind(&labels)
+        .bind(&scores)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if added == 0 {
+            // Every URL was held before; a case opened just now goes too.
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        sqlx::query(
+            "UPDATE moderation_cases SET flagged_at = now(), \
+                    signals = (SELECT count(*) FROM moderation_signals WHERE case_id = $1), \
+                    score = (SELECT max(score) FROM moderation_signals WHERE case_id = $1) \
+              WHERE id = $1",
+        )
+        .bind(case_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Some(case_id))
+    })
+    .await
+}
+
+/// Holds each of `links` for review because of `flags` ([`hold`]), once
+/// they are written. A hold that fails is counted and logged; the links
+/// are written either way.
+pub(crate) async fn hold_links(app: &App, links: &[i64], flags: &Flags) {
+    if flags.is_empty() {
+        return;
+    }
+    for &link in links {
+        match hold(&app.db, link, flags).await {
+            Ok(Some(case)) => {
+                app.metrics.lookalike_held.inc();
+                tracing::info!(
+                    case,
+                    link,
+                    urls = flags.iter().count(),
+                    "link held for review: it looks like a protected brand"
+                );
+            }
+            Ok(None) => {}
+            Err(e) => {
+                db_error(app, &e);
+                app.metrics.lookalike_hold_failed.inc();
+                tracing::warn!(link, error = %e, "a lookalike link could not be held for review");
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Decisions
 
 /// Takes the link of open case `case_id` down for `reason`, as `by`.
@@ -832,9 +953,34 @@ pub struct CaseView {
     pub decided_by: Option<String>,
     pub reason: Option<AbuseCategory>,
     pub note: Option<String>,
+    /// Suspicious URLs the link was held for, and the highest score among
+    /// them (`None` without any).
+    pub signal_count: i32,
+    pub score: Option<u8>,
+    pub flagged_at: Option<DateTime<Utc>>,
+    /// The [`CASE_SIGNALS`] highest-scoring of them.
+    pub signals: Vec<SignalView>,
     /// The newest reports, on `GET /v1/moderation/cases/{id}` only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recent_reports: Option<Vec<ReportView>>,
+}
+
+/// One URL a link was held for.
+#[derive(Debug, Serialize)]
+pub struct SignalView {
+    /// `lookalike`.
+    pub kind: String,
+    /// The field whose URL, or whose redirect chain, it is.
+    pub field: String,
+    pub url: String,
+    /// Hops along the field's chain: 0 for the field's own URL.
+    pub hop: u8,
+    /// `homograph`, `name`, `typo`, `embedded` or `mixed_script`.
+    pub signal: String,
+    pub brand: Option<String>,
+    pub label: String,
+    pub score: u8,
+    pub created_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Serialize)]
@@ -848,7 +994,8 @@ pub struct ReportView {
 }
 
 const CASE_COLUMNS: &str = "id, link_id, status, reporters, phishing, malware, spam, other, \
-                            opened_at, reported_at, decided_at, decided_by, reason, note";
+                            opened_at, reported_at, decided_at, decided_by, reason, note, \
+                            signals, score, flagged_at";
 
 fn category(raw: Option<String>) -> Result<Option<AbuseCategory>, sqlx::Error> {
     raw.map(|r| {
@@ -893,6 +1040,12 @@ fn case_view(row: &PgRow, link: &StoredLink, base_url: &str) -> Result<CaseView,
         decided_by: row.try_get("decided_by")?,
         reason: category(row.try_get("reason")?)?,
         note: row.try_get("note")?,
+        signal_count: row.try_get("signals")?,
+        score: row
+            .try_get::<Option<i16>, _>("score")?
+            .map(|s| u8::try_from(s).unwrap_or(u8::MAX)),
+        flagged_at: row.try_get("flagged_at")?,
+        signals: Vec::new(),
         recent_reports: None,
     })
 }
@@ -919,7 +1072,8 @@ async fn views(db: &Db, rows: &[PgRow]) -> Result<Vec<CaseView>, DbError> {
         .map(|r| db.row_to_link(r))
         .collect::<Result<Vec<_>, _>>()
         .map_err(DbError::from)?;
-    rows.iter()
+    let mut views: Vec<CaseView> = rows
+        .iter()
         .zip(&ids)
         .map(|(row, id)| {
             let link = links
@@ -928,7 +1082,57 @@ async fn views(db: &Db, rows: &[PgRow]) -> Result<Vec<CaseView>, DbError> {
                 .ok_or_else(|| DbError::Other(format!("link {id} of a case is gone")))?;
             case_view(row, link, db.base_url()).map_err(DbError::from)
         })
-        .collect()
+        .collect::<Result<_, DbError>>()?;
+    let held: Vec<i64> = views
+        .iter()
+        .filter(|v| v.signal_count > 0)
+        .map(|v| v.id)
+        .collect();
+    if held.is_empty() {
+        return Ok(views);
+    }
+    let signals = db
+        .timed(
+            sqlx::query(
+                "SELECT s.* FROM unnest($1::bigint[]) AS c(id) CROSS JOIN LATERAL \
+                   (SELECT case_id, kind, field, url, hop, signal, brand, label, score, created_at \
+                      FROM moderation_signals WHERE case_id = c.id \
+                     ORDER BY score DESC, id LIMIT $2) AS s",
+            )
+            .bind(&held)
+            .bind(CASE_SIGNALS)
+            .fetch_all(db.pool()),
+        )
+        .await?;
+    for r in &signals {
+        let (case_id, signal) = signal_view(r).map_err(DbError::from)?;
+        if let Some(v) = views.iter_mut().find(|v| v.id == case_id) {
+            v.signals.push(signal);
+        }
+    }
+    Ok(views)
+}
+
+/// One row of `moderation_signals`, with its case.
+fn signal_view(r: &PgRow) -> Result<(i64, SignalView), sqlx::Error> {
+    let small = |c: &str| -> Result<u8, sqlx::Error> {
+        let v: i16 = r.try_get(c)?;
+        u8::try_from(v).map_err(|_| sqlx::Error::Decode(format!("{c} out of range").into()))
+    };
+    Ok((
+        r.try_get("case_id")?,
+        SignalView {
+            kind: r.try_get("kind")?,
+            field: r.try_get("field")?,
+            url: r.try_get("url")?,
+            hop: small("hop")?,
+            signal: r.try_get("signal")?,
+            brand: r.try_get("brand")?,
+            label: r.try_get("label")?,
+            score: small("score")?,
+            created_at: r.try_get("created_at")?,
+        },
+    ))
 }
 
 /// `GET /v1/moderation/cases` query.

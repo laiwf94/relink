@@ -1391,7 +1391,7 @@
       },
       "Case": {
         "type": "object",
-        "required": ["id", "status", "link", "reporters", "reports", "opened_at", "reported_at", "decided_at", "decided_by", "reason", "note"],
+        "required": ["id", "status", "link", "reporters", "reports", "opened_at", "reported_at", "decided_at", "decided_by", "reason", "note", "signal_count", "score", "flagged_at", "signals"],
         "properties": {
           "id": { "type": "integer" },
           "status": { "enum": ["open", "taken_down", "dismissed", "restored"] },
@@ -1418,6 +1418,28 @@
           "decided_by": { "type": ["string", "null"], "description": "The moderator, or blocklist:FEED for an automatic takedown." },
           "reason": { "oneOf": [{ "$ref": "#/components/schemas/AbuseCategory" }, { "type": "null" }] },
           "note": { "type": ["string", "null"] },
+          "signal_count": { "type": "integer", "description": "Suspicious URLs the link was held for review for." },
+          "score": { "type": ["integer", "null"], "minimum": 1, "maximum": 100, "description": "The highest score among the signals." },
+          "flagged_at": { "type": ["string", "null"], "format": "date-time", "description": "When the last signal was added." },
+          "signals": {
+            "type": "array",
+            "description": "The 20 highest-scoring URLs the link was held for: its own URLs, or URLs its redirect chains lead to, that look like a protected brand.",
+            "items": {
+              "type": "object",
+              "required": ["kind", "field", "url", "hop", "signal", "brand", "label", "score", "created_at"],
+              "properties": {
+                "kind": { "enum": ["lookalike"] },
+                "field": { "type": "string", "description": "The field whose URL, or whose chain, it is." },
+                "url": { "type": "string" },
+                "hop": { "type": "integer", "minimum": 0, "maximum": 5, "description": "Hops along the field's chain; 0 for its own URL." },
+                "signal": { "enum": ["homograph", "name", "typo", "embedded", "mixed_script"] },
+                "brand": { "type": ["string", "null"] },
+                "label": { "type": "string" },
+                "score": { "type": "integer", "minimum": 1, "maximum": 100 },
+                "created_at": { "type": "string", "format": "date-time" }
+              }
+            }
+          },
           "recent_reports": {
             "type": "array",
             "description": "On GET /v1/moderation/cases/{id} only.",

@@ -2680,8 +2680,8 @@ Hangul is not mixed. Fifty is the flag: everything above is suspicious.
 URL is scored too. A flagged host is counted in
 `relink_lookalike_flagged_total` and logged with the field, label, brand,
 signal and score, and the link is still written: a lookalike is evidence
-for a moderator, not proof. The moderation queue now exists ("Reports and
-takedowns"); opening a case in it for a flagged host is the next step. Scoring costs about 47 µs for a host of two
+for a moderator, not proof, so the link is held for review instead ("Holding
+links for review"). Scoring costs about 47 µs for a host of two
 ordinary labels against 256 brand domains and about 9 µs for a homograph,
 once per URL when a link is written and never per click (`cargo bench --
 lookalike`).
@@ -2720,7 +2720,8 @@ known. Hops past the bounds are counted in `relink_chain_cut_total`.
 **Scores.** Every hop is looked up in the feeds and scored for lookalikes.
 A listed hop refuses the write with 422 `destination_blocked`, naming the
 field whose chain reached it, how many hops on, the feed and the
-expression. A lookalike hop is counted and logged with its hop number.
+expression. A lookalike hop is counted and logged with its hop number,
+and holds the link for review like a lookalike of its own.
 
 **Settings.** `RELINK_CHAIN_FOLLOW` is `all` (the default), `links` to
 follow only links on this deployment, which asks nobody, or `off`. A
@@ -2767,11 +2768,34 @@ which happens when the link was written before the feed listed it, the
 report takes it down at once, recorded as decided by `blocklist:<feed>`
 with the expression in the note; any other report waits for a moderator.
 
+**Holding links for review.** A link written with a URL that looks like
+a protected brand, or whose redirect chain reaches one at any hop, is
+written and keeps redirecting, and is held: once its write commits, its
+open case (opened if it has none) gets a row in `moderation_signals`
+(migration 0032) for each such URL, with the field whose URL or chain it
+is, the hop, the signal, brand, label and score. The case counts its
+signals and keeps the highest score, so the queue shows a held link next
+to reported ones, and a report on a held link joins its case. Creating,
+importing, patching (one link or in bulk) and scheduling hold alike; a
+schedule holds the link when it is made, as it is screened then. Signals
+are unique per link, URL and signal: writing the same URL again, or
+re-screening it, adds nothing, and a URL whose case a moderator dismissed
+never holds that link again, while a new suspicious URL opens a new case.
+A link that is down is not held. The hold takes the case's row lock
+before the link's, the order a decision takes them in, so the two cannot
+deadlock. It runs after the write because tenant transactions cannot see
+moderation; a hold that fails is logged and counted in
+`relink_lookalike_hold_failed_total`, and the link stays written. Holds
+that add a signal are counted in `relink_lookalike_held_total`. One
+screening holds at most 32 URLs, as many as it visits; a case shows its
+20 highest-scoring.
+
 **Moderation.** The moderation API exists only with
 `RELINK_MODERATION_TOKEN` (32 characters or more, compared in constant
 time), held by the operator's moderators rather than any workspace: it
 lists cases by status, oldest first, with each link's code, workspace and
-every URL it can send a visitor to; shows a case's newest 100 reports;
+every URL it can send a visitor to, and the signals it is held for;
+shows a case's newest 100 reports;
 and decides. A case that is `open` can be taken down (with a reason) or
 dismissed; one that is `taken_down` can be restored. `POST
 /v1/moderation/takedowns` takes down a link nobody reported, through its

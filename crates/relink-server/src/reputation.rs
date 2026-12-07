@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use axum::http::header;
-use relink_core::lookalike::BrandList;
+use relink_core::lookalike::{BrandList, Finding};
 use relink_core::site::{self, Target};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
@@ -875,14 +875,54 @@ async fn load_prefixes(db: &Db) -> Result<PrefixSet, DbError> {
 /// Refuses the request if any of `urls` (a field name and its URL), or any
 /// URL their redirect chains lead to, is on a feed. Each URL is checked
 /// once, and the link's own URLs before any chain is followed. Every URL is
-/// also scored for lookalikes.
-pub(crate) async fn screen(app: &App, urls: &[(String, &str)]) -> Result<(), ApiError> {
-    match find_listed(app, urls, Purpose::Write).await {
-        Ok(None) => Ok(()),
+/// also scored for lookalikes: the ones flagged are returned, so that the
+/// link, once it is written, is held for review ([`crate::abuse::hold`]).
+pub(crate) async fn screen(app: &App, urls: &[(String, &str)]) -> Result<Flags, ApiError> {
+    let mut flags = Flags::default();
+    match find_listed(app, urls, Purpose::Write, &mut flags).await {
+        Ok(None) => Ok(flags),
         Ok(Some(l)) => Err(blocked(&l.field, l.hop.as_ref(), &l.hit)),
         Err(e) => {
             app.metrics.db_error(DbOp::Reputation);
             Err(e.into())
+        }
+    }
+}
+
+/// The most URLs of one screening held for review: as many as one
+/// screening visits.
+pub(crate) const MAX_FLAGS: usize = 32;
+
+/// A URL that looks like a protected brand, found when a link was screened:
+/// one of its own URLs, or one its redirect chains lead to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Flag {
+    /// The field whose URL, or whose chain, it is.
+    pub field: String,
+    /// The URL scored.
+    pub url: String,
+    /// Hops from the field's own URL: 0 for that URL.
+    pub hop: u8,
+    pub finding: Finding,
+}
+
+/// The URLs one screening flagged, each once, at most [`MAX_FLAGS`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Flags(Vec<Flag>);
+
+impl Flags {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, Flag> {
+        self.0.iter()
+    }
+
+    /// Adds `flag` unless its URL is already flagged or the list is full.
+    fn push(&mut self, flag: Flag) {
+        if self.0.len() < MAX_FLAGS && !self.0.iter().any(|f| f.url == flag.url) {
+            self.0.push(flag);
         }
     }
 }
@@ -936,6 +976,7 @@ async fn find_listed(
     app: &App,
     urls: &[(String, &str)],
     purpose: Purpose,
+    flags: &mut Flags,
 ) -> Result<Option<Listed>, DbError> {
     let mut starts: Vec<&str> = Vec::with_capacity(urls.len());
     for (field, url) in urls {
@@ -943,7 +984,7 @@ async fn find_listed(
             continue;
         }
         starts.push(url);
-        if let Some(hit) = check_hop(app, field, url, 0, purpose).await? {
+        if let Some(hit) = check_hop(app, field, url, 0, purpose, flags).await? {
             return Ok(Some(Listed {
                 field: field.clone(),
                 hop: None,
@@ -972,7 +1013,7 @@ async fn find_listed(
             break Ok(None);
         }
         let chain = walk.chain();
-        match check_level(app, urls, chain, walk.level(), purpose).await {
+        match check_level(app, urls, chain, walk.level(), purpose, flags).await {
             Ok(None) => {}
             found => break found,
         }
@@ -990,6 +1031,7 @@ async fn check_level(
     chain: &Chain,
     level: std::ops::Range<usize>,
     purpose: Purpose,
+    flags: &mut Flags,
 ) -> Result<Option<Listed>, DbError> {
     for i in level {
         let hop = &chain.hops[i];
@@ -1002,7 +1044,7 @@ async fn check_level(
             .iter()
             .find(|(_, u)| u == start)
             .map_or("url", |(f, _)| f.as_str());
-        if let Some(hit) = check_hop(app, field, &hop.url, hop.depth, purpose).await? {
+        if let Some(hit) = check_hop(app, field, &hop.url, hop.depth, purpose, flags).await? {
             return Ok(Some(Listed {
                 field: field.to_owned(),
                 hop: Some(hop.clone()),
@@ -1014,17 +1056,20 @@ async fn check_level(
 }
 
 /// Looks one URL of a chain up in the feeds and, when a link is written,
-/// scores it for lookalikes.
+/// scores it for lookalikes, adding it to `flags` if it is one.
 async fn check_hop(
     app: &App,
     field: &str,
     url: &str,
     hop: u8,
     purpose: Purpose,
+    flags: &mut Flags,
 ) -> Result<Option<Hit>, DbError> {
     app.metrics.reputation_checks.inc();
-    if purpose == Purpose::Write {
-        flag_lookalike(app, field, url, hop);
+    if purpose == Purpose::Write
+        && let Some(flag) = flag_lookalike(app, field, url, hop)
+    {
+        flags.push(flag);
     }
     let hit = app.reputation.check(&app.db, url).await?;
     if let (Some(hit), Purpose::Write) = (&hit, purpose) {
@@ -1087,15 +1132,13 @@ pub(crate) fn locate(app: &App, url: &Url) -> Local {
 }
 
 /// Scores the host of `url` against the configured brands and counts and
-/// logs a lookalike (relink_core::lookalike). The link is still written;
-/// a flagged host is evidence for review, not proof of abuse.
-fn flag_lookalike(app: &App, field: &str, url: &str, hop: u8) {
+/// logs a lookalike (relink_core::lookalike). The link is still written,
+/// and held for review: a flagged host is evidence, not proof of abuse.
+fn flag_lookalike(app: &App, field: &str, url: &str, hop: u8) -> Option<Flag> {
     let brands = &app.cfg.reputation.brands;
-    let Ok(parsed) = Url::parse(url) else { return };
+    let parsed = Url::parse(url).ok()?;
     let host = parsed.host_str().unwrap_or_default();
-    let Some(finding) = brands.assess(host).filter(|f| f.flagged()) else {
-        return;
-    };
+    let finding = brands.assess(host).filter(|f| f.flagged())?;
     app.metrics.lookalike_flagged.inc();
     tracing::info!(
         field,
@@ -1107,6 +1150,12 @@ fn flag_lookalike(app: &App, field: &str, url: &str, hop: u8) {
         score = finding.score,
         "destination looks like a protected brand"
     );
+    Some(Flag {
+        field: field.to_owned(),
+        url: url.to_owned(),
+        hop,
+        finding,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1959,7 +2008,8 @@ async fn recheck(app: Arc<App>, reason: AbuseCategory, link: StoredLink) -> Resu
         Some(&link.rules),
         link.app.as_ref(),
     );
-    let Some(listed) = find_listed(app, &urls, Purpose::Recheck).await? else {
+    let Some(listed) = find_listed(app, &urls, Purpose::Recheck, &mut Flags::default()).await?
+    else {
         return Ok(false);
     };
     let url = urls
@@ -2010,6 +2060,45 @@ fn describe(e: reqwest::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn flag(url: &str, score: u8) -> Flag {
+        Flag {
+            field: "url".into(),
+            url: url.into(),
+            hop: 0,
+            finding: Finding {
+                score,
+                signal: relink_core::lookalike::Signal::Homograph,
+                brand: Some("paypal".into()),
+                label: "paypa1".into(),
+            },
+        }
+    }
+
+    #[test]
+    fn flags_keep_each_url_once_and_at_most_a_screening_s_worth() {
+        let mut flags = Flags::default();
+        assert!(flags.is_empty());
+        flags.push(flag("https://paypa1.com/", 90));
+        // The same URL reached again, say by another field's chain.
+        flags.push(flag("https://paypa1.com/", 80));
+        flags.push(flag("https://paypa1.com/other", 90));
+        let urls: Vec<_> = flags
+            .iter()
+            .map(|f| (f.url.as_str(), f.finding.score))
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                ("https://paypa1.com/", 90),
+                ("https://paypa1.com/other", 90)
+            ]
+        );
+        for i in 0..100 {
+            flags.push(flag(&format!("https://paypa1.com/{i}"), 90));
+        }
+        assert_eq!(flags.iter().count(), MAX_FLAGS);
+    }
 
     fn canon(s: &str) -> String {
         let c = canonicalize(s).unwrap_or_else(|| panic!("{s} did not canonicalise"));

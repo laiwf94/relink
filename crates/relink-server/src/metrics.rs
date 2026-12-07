@@ -428,6 +428,8 @@ pub struct Metrics {
     pub reputation_recheck_takedowns: Counter,
     pub reputation_recheck_sweeps: Counter,
     pub lookalike_flagged: Counter,
+    pub lookalike_held: Counter,
+    pub lookalike_hold_failed: Counter,
     /// Links refused by a workspace's hourly limit (src/velocity.rs), and
     /// of them those under the stricter limit of probation.
     pub velocity_exceeded: Counter,
@@ -528,6 +530,8 @@ impl Default for Metrics {
             reputation_recheck_takedowns: Counter::default(),
             reputation_recheck_sweeps: Counter::default(),
             lookalike_flagged: Counter::default(),
+            lookalike_held: Counter::default(),
+            lookalike_hold_failed: Counter::default(),
             velocity_exceeded: Counter::default(),
             velocity_exceeded_probation: Counter::default(),
             abuse_challenges: Counter::default(),
@@ -669,7 +673,7 @@ impl Metrics {
             .iter()
             .map(|k| (k.as_str(), self.quota_exceeded_count(*k))),
         );
-        let counters: [(&str, &str, u64); 78] = [
+        let counters: [(&str, &str, u64); 80] = [
             (
                 "relink_kv_writes_total",
                 "Link and domain records written to Workers KV.",
@@ -829,6 +833,16 @@ impl Metrics {
                 "relink_lookalike_flagged_total",
                 "Link URLs written whose host looks like a protected brand's.",
                 self.lookalike_flagged.get(),
+            ),
+            (
+                "relink_lookalike_held_total",
+                "Links held for review: a URL of theirs, or one their redirect chains lead to, newly flagged as a lookalike was added to their open moderation case.",
+                self.lookalike_held.get(),
+            ),
+            (
+                "relink_lookalike_hold_failed_total",
+                "Lookalike links written but not held for review because the database failed.",
+                self.lookalike_hold_failed.get(),
             ),
             (
                 "relink_velocity_exceeded_total",

@@ -5,7 +5,8 @@
 //!   loaded by the other, refusing a destination it lists at either
 //! - a feed change reaching both instances, after which a redirect chain
 //!   through a link here to a newly listed URL is refused, naming the hop
-//! - a lookalike of a protected brand written but counted
+//! - a lookalike of a protected brand written, counted and held for review
+//!   in a moderation case naming its signal and score
 //! - a new workspace's links shown on the probation page at the origin and
 //!   the edge, its hourly limit shared across instances, until the operator
 //!   trusts it
@@ -361,7 +362,9 @@ async fn a_deployment_screens_scores_and_takes_down_links_at_every_instance_and_
     // Links already written still redirect until someone reports them.
     assert_eq!(status_at(&base_b, "stage").await, 302);
 
-    // 3. A lookalike of a protected brand is written, and counted.
+    // 3. A lookalike of a protected brand is written, counted, and held for
+    // review: a case in the queue, read at the other instance, shows its
+    // signal and score, and the link still redirects.
     let before = metric(
         &metrics_at(&admin_b).await,
         "relink_lookalike_flagged_total",
@@ -381,6 +384,23 @@ async fn a_deployment_screens_scores_and_takes_down_links_at_every_instance_and_
         ),
         before + 1.0
     );
+    let (s, queue) = call(
+        &base_a,
+        Method::GET,
+        "/v1/moderation/cases",
+        MODERATION,
+        None,
+    )
+    .await;
+    assert_eq!(s, 200, "{queue}");
+    let held = queue["cases"].as_array().unwrap();
+    assert_eq!(held.len(), 1, "{queue}");
+    assert_eq!(held[0]["link"]["code"], "look");
+    assert_eq!(held[0]["reporters"], 0);
+    assert_eq!(held[0]["score"], 90);
+    assert_eq!(held[0]["signals"][0]["signal"], "homograph");
+    assert_eq!(held[0]["signals"][0]["url"], "https://paypa1.com/signin");
+    assert_eq!(status_at(&base_a, "look").await, 302);
 
     // 4. Alice's new workspace: probation at the origin and the edge, and
     // a limit of three links an hour counted across both instances.
@@ -519,17 +539,20 @@ async fn a_deployment_screens_scores_and_takes_down_links_at_every_instance_and_
     )
     .await;
     assert_eq!(s, 200, "{queue}");
+    // The lookalike's held case, and the reported link's.
     let cases = queue["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 1, "{queue}");
-    assert_eq!(cases[0]["link"]["code"], "promo");
-    assert_eq!(cases[0]["reporters"], 2);
-    assert_eq!(cases[0]["reports"]["spam"], 2);
+    assert_eq!(cases.len(), 2, "{queue}");
+    assert_eq!(cases[0]["link"]["code"], "look");
+    assert_eq!(cases[1]["link"]["code"], "promo");
+    assert_eq!(cases[1]["reporters"], 2);
+    assert_eq!(cases[1]["reports"]["spam"], 2);
+    assert_eq!(cases[1]["signal_count"], 0);
     // Alice's key, Bob's key or no token: the queue is the operator's.
     for key in [h.alice.as_str(), h.bob.as_str(), ""] {
         let (s, _) = call(&base_a, Method::GET, "/v1/moderation/cases", key, None).await;
         assert_eq!(s, 401);
     }
-    let id = cases[0]["id"].as_i64().unwrap();
+    let id = cases[1]["id"].as_i64().unwrap();
     let started = Instant::now();
     let (s, decided) = call(
         &base_b,

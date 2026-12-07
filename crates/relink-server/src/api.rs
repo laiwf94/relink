@@ -38,7 +38,7 @@ use crate::code::validate_alias;
 use crate::destination::normalize;
 use crate::live::{self, Refused};
 use crate::model::{Destination, GeoMode, GeoRule};
-use crate::reputation;
+use crate::reputation::{self, Flags};
 use crate::server::App;
 use crate::session;
 use crate::store::{
@@ -1073,13 +1073,15 @@ fn validate_folder(folder: &str) -> Result<String, ApiError> {
     store::normalize_folder(folder).map_err(|e| ApiError::invalid(format!("folder: {e}")))
 }
 
-/// Validates a create request into the link it makes, created by `owner`.
-/// Shared by `POST /v1/links` and bulk imports (src/jobs.rs).
+/// Validates a create request into the link it makes, created by `owner`,
+/// and the URLs that hold it for review once it is written
+/// ([`crate::abuse::hold_links`]). Shared by `POST /v1/links` and bulk
+/// imports (src/jobs.rs).
 pub(crate) async fn validate_create(
     app: &App,
     owner: String,
     req: CreateLink,
-) -> Result<NewLink, ApiError> {
+) -> Result<(NewLink, Flags), ApiError> {
     // Expanded by the caller (crate::templates); what is left was never
     // expanded.
     if req.template.is_some() {
@@ -1119,7 +1121,7 @@ pub(crate) async fn validate_create(
         .transpose()?
         .unwrap_or_default();
     let folder = req.folder.as_deref().map(validate_folder).transpose()?;
-    reputation::screen(
+    let flags = reputation::screen(
         app,
         &link_urls(
             Some(&destinations),
@@ -1135,7 +1137,7 @@ pub(crate) async fn validate_create(
             .apply(&Protection::default()),
         None => Protection::default(),
     };
-    Ok(NewLink {
+    let new = NewLink {
         owner,
         alias: req.alias,
         destinations,
@@ -1153,7 +1155,8 @@ pub(crate) async fn validate_create(
         tags,
         folder,
         domain: domain_param(req.domain),
-    })
+    };
+    Ok((new, flags))
 }
 
 pub async fn create_link(
@@ -1162,7 +1165,7 @@ pub async fn create_link(
     StrictJson(mut req): StrictJson<CreateLink>,
 ) -> Result<Response, ApiError> {
     crate::templates::expand(&ws.tenant(&app.db), &mut req).await?;
-    let new = validate_create(&app, ws.principal.owner.clone(), req).await?;
+    let (new, flags) = validate_create(&app, ws.principal.owner.clone(), req).await?;
     let link = ws
         .tenant(&app.db)
         .insert_link(&new, app.cfg.code_length)
@@ -1177,6 +1180,7 @@ pub async fn create_link(
     app.resolver
         .invalidate(&link_key(link.domain_id, &link.code));
     tracing::info!(code = %link.code, "link created");
+    crate::abuse::hold_links(&app, &[link.id], &flags).await;
     let mut resp = json(
         StatusCode::CREATED,
         &LinkView::new(&link, &app.cfg.public_base_url),
@@ -1269,10 +1273,14 @@ pub async fn get_link(
     ))
 }
 
-/// Validates a change request into the patch it makes; a request that
-/// changes nothing is refused. Shared by `PATCH /v1/links/{code}` and bulk
-/// patches (src/jobs.rs).
-pub(crate) async fn validate_patch(app: &App, req: PatchLink) -> Result<LinkPatch, ApiError> {
+/// Validates a change request into the patch it makes, and the URLs that
+/// hold the links it changes for review ([`crate::abuse::hold_links`]); a
+/// request that changes nothing is refused. Shared by
+/// `PATCH /v1/links/{code}` and bulk patches (src/jobs.rs).
+pub(crate) async fn validate_patch(
+    app: &App,
+    req: PatchLink,
+) -> Result<(LinkPatch, Flags), ApiError> {
     let mut patch = LinkPatch {
         destinations: validate_destinations(app, req.url, req.destinations, false)?,
         redirect_status: req.redirect_type.map(validate_status).transpose()?,
@@ -1320,7 +1328,7 @@ pub(crate) async fn validate_patch(app: &App, req: PatchLink) -> Result<LinkPatc
             .map(|f| f.as_deref().map(validate_folder).transpose())
             .transpose()?,
     };
-    reputation::screen(
+    let flags = reputation::screen(
         app,
         &link_urls(
             patch.destinations.as_deref(),
@@ -1356,7 +1364,7 @@ pub(crate) async fn validate_patch(app: &App, req: PatchLink) -> Result<LinkPatc
     if empty {
         return Err(ApiError::invalid("the request changes nothing"));
     }
-    Ok(patch)
+    Ok((patch, flags))
 }
 
 pub async fn update_link(
@@ -1366,7 +1374,7 @@ pub async fn update_link(
     StrictQuery(q): StrictQuery<DomainQuery>,
     StrictJson(req): StrictJson<PatchLink>,
 ) -> Result<Response, ApiError> {
-    let patch = validate_patch(&app, req).await?;
+    let (patch, flags) = validate_patch(&app, req).await?;
     let domain = domain_param(q.domain);
     let link = ws
         .tenant(&app.db)
@@ -1376,6 +1384,7 @@ pub async fn update_link(
         .invalidate(&link_key(link.domain_id, &link.code));
     app.limiter.invalidate(link.id).await;
     tracing::info!(code = %link.code, "link updated");
+    crate::abuse::hold_links(&app, &[link.id], &flags).await;
     Ok(json(
         StatusCode::OK,
         &LinkView::new(&link, &app.cfg.public_base_url),

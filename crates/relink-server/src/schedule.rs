@@ -388,15 +388,16 @@ impl Tenant<'_> {
             .await?
     }
 
-    /// Schedules `change` for the link with `code` on `domain` at `run_at`.
-    /// `Precondition` if the link already has [`MAX_PENDING`] pending.
+    /// Schedules `change` for the link with `code` on `domain` at `run_at`,
+    /// returning the schedule and the link's ID. `Precondition` if the link
+    /// already has [`MAX_PENDING`] pending.
     pub async fn create_schedule(
         &self,
         code: &str,
         domain: Option<&str>,
         run_at: DateTime<Utc>,
         change: &ScheduledChange,
-    ) -> Result<Schedule, DbError> {
+    ) -> Result<(Schedule, i64), DbError> {
         self.db()
             .timed(async {
                 let mut tx = self.begin().await?;
@@ -436,7 +437,7 @@ impl Tenant<'_> {
                 };
                 audit::record(&mut tx, self.actor(), change).await?;
                 tx.commit().await?;
-                Ok(Ok(schedule))
+                Ok(Ok((schedule, id)))
             })
             .await?
     }
@@ -874,19 +875,21 @@ pub async fn create_schedule(
             "a schedule must change url, destinations or enabled",
         ));
     }
-    // Screened when the change is scheduled, like a direct change.
-    crate::reputation::screen(
+    // Screened when the change is scheduled, like a direct change, and the
+    // link held for review now if its scheduled URLs look like a brand's.
+    let flags = crate::reputation::screen(
         &app,
         &api::link_urls(change.destinations.as_deref(), None, None, None),
     )
     .await?;
     let domain = api::domain_param(q.domain);
-    let schedule = ws
+    let (schedule, link_id) = ws
         .tenant(&app.db)
         .create_schedule(&code, domain.as_deref(), req.run_at, &change)
         .await?;
     tracing::info!(code = %code, schedule = schedule.id, run_at = %schedule.run_at,
         "change scheduled");
+    crate::abuse::hold_links(&app, &[link_id], &flags).await;
     Ok(json(StatusCode::CREATED, &schedule))
 }
 

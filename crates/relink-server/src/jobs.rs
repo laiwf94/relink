@@ -62,6 +62,7 @@ use crate::api::{
 use crate::audit::{self, Action, Actor, Change, Via};
 use crate::config::JobConfig;
 use crate::metrics::DbOp;
+use crate::reputation::Flags;
 use crate::server::App;
 use crate::store::{Db, DbError, NewLink, StoredLink, api_columns, columns, link_key};
 use crate::templates::TemplateSpec;
@@ -1279,6 +1280,15 @@ pub enum Step {
     Lost,
 }
 
+/// A step's outcome inside its transaction: what it did, the links it
+/// changed (by ID, when the limiter must hear of it, and by key), and the
+/// links to hold for review once it commits, with the URLs that hold them.
+type Stepped = (Step, Vec<(Option<i64>, String)>, Vec<(Vec<i64>, Flags)>);
+
+/// An import row checked: the link to write and the URLs that hold it for
+/// review, or why the row is refused.
+type Validated = Result<(NewLink, Flags), RowError>;
+
 /// Why a step failed.
 #[derive(Debug)]
 enum StepError {
@@ -1542,7 +1552,7 @@ impl JobWorker {
             Kind::Export => self.export_step(&mut tx, claim, &job).await?,
             Kind::Patch => self.patch_step(&tenant, &mut tx, claim, &job).await?,
         };
-        let (step, changed) = step;
+        let (step, changed, held) = step;
         if let Step::Finished(state) = step {
             sqlx::query(
                 "UPDATE jobs SET state = $2, finished_at = now(), lease_token = NULL, \
@@ -1583,6 +1593,11 @@ impl JobWorker {
                 self.app.limiter.invalidate(id).await;
             }
         }
+        // Written now, so links that look like a protected brand are held
+        // for review, as `POST /v1/links` and `PATCH` hold them.
+        for (links, flags) in &held {
+            crate::abuse::hold_links(&self.app, links, flags).await;
+        }
         Ok(step)
     }
 
@@ -1596,7 +1611,7 @@ impl JobWorker {
         tx: &mut Transaction<'static, Postgres>,
         claim: Claim,
         job: &Locked,
-    ) -> Result<(Step, Vec<(Option<i64>, String)>), StepError> {
+    ) -> Result<Stepped, StepError> {
         let format = job
             .format
             .ok_or_else(|| StepError::Fatal("an import needs a format".into()))?;
@@ -1609,7 +1624,7 @@ impl JobWorker {
         .fetch_optional(&mut **tx)
         .await?;
         let Some((first_row, data)) = chunk else {
-            return Ok((Step::Finished("succeeded"), Vec::new()));
+            return Ok((Step::Finished("succeeded"), Vec::new(), Vec::new()));
         };
         let columns: Vec<String> = match format {
             Format::Csv => serde_json::from_value(job.params["columns"].clone())
@@ -1620,6 +1635,7 @@ impl JobWorker {
         let records = chunk_records(&data, format);
         let mut errors: Vec<RowError> = Vec::new();
         let mut created = Vec::new();
+        let mut held = Vec::new();
         // The templates rows name, each read once per chunk.
         let mut templates: HashMap<String, Option<TemplateSpec>> = HashMap::new();
         // Parsed and expanded in order, in the transaction...
@@ -1662,7 +1678,7 @@ impl JobWorker {
         // ...validated and screened [`SCREEN_CONCURRENCY`] at a time, still
         // in row order...
         let app = &self.app;
-        let validated: Vec<(i64, Result<NewLink, RowError>)> = futures_util::stream::iter(requests)
+        let validated: Vec<(i64, Validated)> = futures_util::stream::iter(requests)
             .map(|(row, req)| {
                 let owner = owner.clone();
                 async move {
@@ -1689,7 +1705,7 @@ impl JobWorker {
                 code: code.into(),
                 message,
             };
-            let new = match new {
+            let (new, flags) = match new {
                 Ok(n) => n,
                 Err(e) => {
                     errors.push(e);
@@ -1706,6 +1722,9 @@ impl JobWorker {
                 match tenant.insert_in(tx, &new, &code).await? {
                     Ok(link) => {
                         created.push((None, link_key(link.domain_id, &link.code)));
+                        if !flags.is_empty() {
+                            held.push((vec![link.id], flags));
+                        }
                         break;
                     }
                     Err(DbError::Conflict) if attempt < tries => {}
@@ -1739,7 +1758,7 @@ impl JobWorker {
         .bind(bad)
         .execute(&mut **tx)
         .await?;
-        Ok((Step::Progress(records.len()), created))
+        Ok((Step::Progress(records.len()), created, held))
     }
 
     /// Writes the next page of links as one output chunk.
@@ -1748,7 +1767,7 @@ impl JobWorker {
         tx: &mut Transaction<'static, Postgres>,
         claim: Claim,
         job: &Locked,
-    ) -> Result<(Step, Vec<(Option<i64>, String)>), StepError> {
+    ) -> Result<Stepped, StepError> {
         let format = job
             .format
             .ok_or_else(|| StepError::Fatal("an export needs a format".into()))?;
@@ -1768,7 +1787,7 @@ impl JobWorker {
         .fetch_all(&mut **tx)
         .await?;
         if rows.is_empty() && job.output_chunks > 0 {
-            return Ok((Step::Finished("succeeded"), Vec::new()));
+            return Ok((Step::Finished("succeeded"), Vec::new(), Vec::new()));
         }
         let mut data = Vec::new();
         if job.output_chunks == 0 && format == Format::Csv {
@@ -1811,9 +1830,9 @@ impl JobWorker {
         .await?;
         if rows.is_empty() {
             // An empty export: its file is the header alone.
-            return Ok((Step::Finished("succeeded"), Vec::new()));
+            return Ok((Step::Finished("succeeded"), Vec::new(), Vec::new()));
         }
-        Ok((Step::Progress(n), Vec::new()))
+        Ok((Step::Progress(n), Vec::new(), Vec::new()))
     }
 
     /// Applies the patch to the next page of links, each as one
@@ -1824,14 +1843,14 @@ impl JobWorker {
         tx: &mut Transaction<'static, Postgres>,
         claim: Claim,
         job: &Locked,
-    ) -> Result<(Step, Vec<(Option<i64>, String)>), StepError> {
+    ) -> Result<Stepped, StepError> {
         let target: PatchTarget = serde_json::from_value(job.params["target"].clone())
             .map_err(|_| StepError::Fatal("the patch has no target".into()))?;
         let req: PatchLink = serde_json::from_value(job.params["patch"].clone())
             .map_err(|e| StepError::Fatal(format!("patch: {e}")))?;
         // Checked again: a time in the future when the job was made may
         // have passed.
-        let patch = validate_patch(&self.app, req)
+        let (patch, flags) = validate_patch(&self.app, req)
             .await
             .map_err(|e| StepError::Fatal(format!("patch: {}", e.message)))?;
         let rows = sqlx::query(concat!(
@@ -1850,7 +1869,7 @@ impl JobWorker {
         .fetch_all(&mut **tx)
         .await?;
         if rows.is_empty() {
-            return Ok((Step::Finished("succeeded"), Vec::new()));
+            return Ok((Step::Finished("succeeded"), Vec::new(), Vec::new()));
         }
         let mut changed = Vec::with_capacity(rows.len());
         let mut last = job.cursor;
@@ -1869,7 +1888,12 @@ impl JobWorker {
         .bind(n)
         .execute(&mut **tx)
         .await?;
-        Ok((Step::Progress(rows.len()), changed))
+        let held = if flags.is_empty() {
+            Vec::new()
+        } else {
+            vec![(changed.iter().filter_map(|(id, _)| *id).collect(), flags)]
+        };
+        Ok((Step::Progress(rows.len()), changed, held))
     }
 
     /// Runs until `stop` turns true: a round after another while there are

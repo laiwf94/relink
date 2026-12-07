@@ -800,3 +800,361 @@ async fn reports_are_limited_per_address_and_moderation_is_off_without_a_token()
     assert_eq!(status, 404);
     h.shutdown().await;
 }
+
+async fn held(h: &Harness) -> f64 {
+    metric(&h.metrics().await, "relink_lookalike_held_total")
+}
+
+/// The open cases, by their links' codes.
+async fn open_cases(h: &Harness) -> Vec<Value> {
+    let (status, list) = moderate(h, Method::GET, "/v1/moderation/cases", None).await;
+    assert_eq!(status, 200, "{list}");
+    list["cases"].as_array().unwrap().clone()
+}
+
+fn case_of<'a>(cases: &'a [Value], code: &str) -> Option<&'a Value> {
+    cases.iter().find(|c| c["link"]["code"] == code)
+}
+
+/// Each signal's field, URL, hop, signal, brand and score, in the case's
+/// order: highest score first.
+fn signals(case: &Value) -> Vec<(String, String, u64, String, String, u64)> {
+    case["signals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            assert_eq!(s["kind"], "lookalike");
+            (
+                s["field"].as_str().unwrap().to_owned(),
+                s["url"].as_str().unwrap().to_owned(),
+                s["hop"].as_u64().unwrap(),
+                s["signal"].as_str().unwrap().to_owned(),
+                s["brand"].as_str().unwrap_or_default().to_owned(),
+                s["score"].as_u64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn sig(
+    field: &str,
+    url: &str,
+    hop: u64,
+    signal: &str,
+    brand: &str,
+    score: u64,
+) -> (String, String, u64, String, String, u64) {
+    (
+        field.into(),
+        url.into(),
+        hop,
+        signal.into(),
+        brand.into(),
+        score,
+    )
+}
+
+#[tokio::test]
+async fn lookalikes_and_chains_to_them_are_held_for_review_and_left_written() {
+    let Some((h, _kv)) = start(&[
+        ("RELINK_LOOKALIKE_BRANDS", "paypal.com"),
+        ("RELINK_PUBLIC_BASE_URL", "https://s.example.com"),
+        // Only links here are followed: nothing in this test leaves the
+        // machine.
+        ("RELINK_CHAIN_FOLLOW", "links"),
+    ])
+    .await
+    else {
+        return;
+    };
+    let visit = |code: &'static str| h.visit(code, &[("host", "s.example.com")]);
+
+    // A clean link opens nothing.
+    h.create(json!({"alias": "clean", "url": "https://shop.example.net/"}))
+        .await;
+    assert!(open_cases(&h).await.is_empty());
+    assert_eq!(held(&h).await, 0.0);
+
+    // A homograph in ASCII is written, redirects, and is held: one open
+    // case with no reports, showing the URL's signal and score.
+    let link = h
+        .create(json!({"alias": "spoof", "url": "https://paypa1.com/login"}))
+        .await;
+    assert_eq!(link["takedown"], Value::Null);
+    let resp = visit("spoof").await;
+    assert_eq!(resp.status(), 302);
+    assert_eq!(resp.headers()["location"], "https://paypa1.com/login");
+    let cases = open_cases(&h).await;
+    assert_eq!(cases.len(), 1, "{cases:?}");
+    let case = &cases[0];
+    assert_eq!(case["link"]["code"], "spoof");
+    assert_eq!(case["status"], "open");
+    assert_eq!(case["reporters"], 0);
+    assert_eq!(case["signal_count"], 1);
+    assert_eq!(case["score"], 90);
+    assert!(case["flagged_at"].is_string(), "{case}");
+    assert_eq!(case["signals"][0]["label"], "paypa1");
+    assert_eq!(
+        signals(case),
+        [sig(
+            "destinations[0].url",
+            "https://paypa1.com/login",
+            0,
+            "homograph",
+            "paypal",
+            90
+        )]
+    );
+    assert_eq!(held(&h).await, 1.0);
+    let spoof_case = case["id"].as_i64().unwrap();
+
+    // Writing the same URL again adds nothing; a new suspicious URL joins
+    // the open case, which keeps its highest score.
+    let (s, b) = h
+        .api(
+            Method::PATCH,
+            "/v1/links/spoof",
+            &h.alice,
+            Some(json!({"url": "https://paypa1.com/login", "redirect_type": 301})),
+        )
+        .await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(held(&h).await, 1.0);
+    let (s, b) = h
+        .api(
+            Method::PATCH,
+            "/v1/links/spoof",
+            &h.alice,
+            Some(json!({"fallback_url": "https://paypal-login.example.net/"})),
+        )
+        .await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(visit("spoof").await.status(), 301);
+    let cases = open_cases(&h).await;
+    assert_eq!(cases.len(), 1);
+    assert_eq!(cases[0]["id"], spoof_case);
+    assert_eq!(cases[0]["signal_count"], 2);
+    assert_eq!(cases[0]["score"], 90);
+    assert_eq!(
+        signals(&cases[0]),
+        [
+            sig(
+                "destinations[0].url",
+                "https://paypa1.com/login",
+                0,
+                "homograph",
+                "paypal",
+                90
+            ),
+            sig(
+                "fallback_url",
+                "https://paypal-login.example.net/",
+                0,
+                "embedded",
+                "paypal",
+                65
+            ),
+        ]
+    );
+    assert_eq!(held(&h).await, 2.0);
+
+    // A report joins the held case.
+    let short = link["short_url"].as_str().unwrap().to_owned();
+    let (s, b) = report(&h, "198.51.100.7", &short, "phishing", json!({})).await;
+    assert_eq!(s, 202, "{b}");
+    let (_, detail) = moderate(
+        &h,
+        Method::GET,
+        &format!("/v1/moderation/cases/{spoof_case}"),
+        None,
+    )
+    .await;
+    assert_eq!(detail["reporters"], 1);
+    assert_eq!(detail["signal_count"], 2);
+    assert_eq!(detail["recent_reports"].as_array().unwrap().len(), 1);
+
+    // A clean URL that leads, through a link here, to the lookalike holds
+    // its own link, naming the hop.
+    h.create(json!({"alias": "door", "url": "https://s.example.com/spoof"}))
+        .await;
+    assert_eq!(visit("door").await.status(), 302);
+    let cases = open_cases(&h).await;
+    let door = case_of(&cases, "door").expect("door is held");
+    assert_eq!(door["reporters"], 0);
+    assert_eq!(door["score"], 90);
+    assert_eq!(
+        signals(door),
+        [
+            sig(
+                "destinations[0].url",
+                "https://paypa1.com/login",
+                1,
+                "homograph",
+                "paypal",
+                90
+            ),
+            sig(
+                "destinations[0].url",
+                "https://paypal-login.example.net/",
+                1,
+                "embedded",
+                "paypal",
+                65
+            ),
+        ]
+    );
+    assert_eq!(held(&h).await, 3.0);
+
+    // Once a moderator dismissed the case, the same URLs never hold the
+    // link again; a new one opens a new case.
+    let (s, b) = moderate(
+        &h,
+        Method::POST,
+        &format!("/v1/moderation/cases/{spoof_case}/dismiss"),
+        Some(json!({"moderator": "mod", "note": "the brand's own campaign"})),
+    )
+    .await;
+    assert_eq!(s, 200, "{b}");
+    let (s, b) = h
+        .api(
+            Method::PATCH,
+            "/v1/links/spoof",
+            &h.alice,
+            Some(json!({"url": "https://paypa1.com/login", "fallback_url": "https://paypal-login.example.net/"})),
+        )
+        .await;
+    assert_eq!(s, 200, "{b}");
+    assert!(case_of(&open_cases(&h).await, "spoof").is_none());
+    let (s, b) = h
+        .api(
+            Method::PATCH,
+            "/v1/links/spoof",
+            &h.alice,
+            Some(json!({"url": "https://p\u{430}ypal.com/"})),
+        )
+        .await;
+    assert_eq!(s, 200, "{b}");
+    let cases = open_cases(&h).await;
+    let again = case_of(&cases, "spoof").expect("spoof is held again");
+    assert_ne!(again["id"], spoof_case);
+    assert_eq!(again["signal_count"], 1);
+    assert_eq!(
+        signals(again),
+        [sig(
+            "destinations[0].url",
+            "https://xn--pypal-4ve.com/",
+            0,
+            "homograph",
+            "paypal",
+            95
+        )]
+    );
+
+    // Bulk imports, bulk patches and schedules hold what they write.
+    let resp = h
+        .http
+        .post(format!("{}/v1/jobs/import", h.base))
+        .bearer_auth(&h.alice)
+        .header("content-type", "text/csv")
+        .body("code,url\nimported,https://paypall.com/\nfine,https://shop.example.net/i\n")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 202);
+    h.create(json!({"alias": "bulk", "url": "https://shop.example.net/b"}))
+        .await;
+    let (s, b) = h
+        .api(
+            Method::POST,
+            "/v1/jobs/patch",
+            &h.alice,
+            Some(json!({"filter": {"codes": ["bulk"]},
+                        "patch": {"url": "https://paypal.co/"}})),
+        )
+        .await;
+    assert_eq!(s, 202, "{b}");
+    h.create(json!({"alias": "later", "url": "https://shop.example.net/l"}))
+        .await;
+    let (s, b) = h
+        .api(
+            Method::POST,
+            "/v1/links/later/schedules",
+            &h.alice,
+            Some(
+                json!({"run_at": (chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339(),
+                        "url": "https://mypaypalaccount.example.net/"}),
+            ),
+        )
+        .await;
+    assert_eq!(s, 201, "{b}");
+    assert!(
+        eventually(Duration::from_secs(10), || async {
+            let cases = open_cases(&h).await;
+            ["imported", "bulk"]
+                .iter()
+                .all(|c| case_of(&cases, c).is_some())
+        })
+        .await,
+        "the import and the patch were never held"
+    );
+    let cases = open_cases(&h).await;
+    for (code, url, signal, score) in [
+        ("imported", "https://paypall.com/", "typo", 75),
+        ("bulk", "https://paypal.co/", "name", 80),
+        (
+            "later",
+            "https://mypaypalaccount.example.net/",
+            "embedded",
+            60,
+        ),
+    ] {
+        let case = case_of(&cases, code).unwrap_or_else(|| panic!("{code} is not held"));
+        assert_eq!(
+            signals(case),
+            [sig("destinations[0].url", url, 0, signal, "paypal", score)],
+            "{code}"
+        );
+    }
+    assert!(case_of(&cases, "fine").is_none());
+    assert!(case_of(&cases, "clean").is_none());
+    assert_eq!(held(&h).await, 7.0);
+    assert_eq!(
+        metric(&h.metrics().await, "relink_lookalike_hold_failed_total"),
+        0.0
+    );
+
+    // A link that is down is not held: its case is decided.
+    let later = case_of(&cases, "later").unwrap()["id"].as_i64().unwrap();
+    let (s, b) = moderate(
+        &h,
+        Method::POST,
+        &format!("/v1/moderation/cases/{later}/takedown"),
+        Some(json!({"moderator": "mod", "reason": "phishing"})),
+    )
+    .await;
+    assert_eq!(s, 200, "{b}");
+    let (s, b) = h
+        .api(
+            Method::PATCH,
+            "/v1/links/later",
+            &h.alice,
+            Some(json!({"fallback_url": "https://paypal-help.example.net/"})),
+        )
+        .await;
+    assert_eq!(s, 200, "{b}");
+    assert!(case_of(&open_cases(&h).await, "later").is_none());
+    assert_eq!(held(&h).await, 7.0);
+
+    // Signals, like cases, are the operator's: no workspace reads them.
+    let mut tx = h.store.pool().begin().await.unwrap();
+    sqlx::query("SET LOCAL ROLE relink_tenant")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let denied = sqlx::query("SELECT 1 FROM moderation_signals")
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap_err();
+    assert!(denied.to_string().contains("permission denied"), "{denied}");
+}
