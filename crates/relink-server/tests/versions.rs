@@ -721,16 +721,40 @@ async fn a_schedule_due_during_an_outage_is_applied_when_the_database_returns() 
         "the link was never created: {link}"
     );
     let code = link["code"].as_str().unwrap();
-    let (status, s) = schedule(
-        &h,
-        code,
-        json!({"run_at": in_secs(1), "url": "https://example.com/after"}),
-    )
-    .await;
-    assert_eq!(status, 201);
+    let pool = direct(&h).await;
+    // The schedule may need another connection, which can also take longer
+    // than the deadline to open (#104). A request that timed out may still
+    // have committed, so it is retried only while no schedule is pending.
+    let mut s = Value::Null;
+    for _ in 0..50 {
+        let (status, body) = schedule(
+            &h,
+            code,
+            json!({"run_at": in_secs(1), "url": "https://example.com/after"}),
+        )
+        .await;
+        assert!(matches!(status, 201 | 503), "{status}: {body}");
+        if status == 201 {
+            s = body;
+            break;
+        }
+        let pending: Option<i64> = sqlx::query_scalar(
+            "SELECT s.id FROM link_schedules s JOIN links l ON l.id = s.link_id \
+              WHERE l.code = $1 AND s.state = 'pending'",
+        )
+        .bind(code)
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        if let Some(id) = pending {
+            s = json!({ "id": id });
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(s["id"].is_i64(), "the schedule was never created");
     h.proxy.cut();
     tokio::time::sleep(Duration::from_millis(2000)).await;
-    let pool = direct(&h).await;
     let state: String = sqlx::query_scalar("SELECT state FROM link_schedules WHERE id = $1")
         .bind(s["id"].as_i64().unwrap())
         .fetch_one(&pool)
