@@ -24,23 +24,32 @@
 //! by the one-read path reads the record only when it needs a page. The
 //! decisions are the same functions the origin calls.
 //!
-//! Protected links (`relink_core::gate`) are never published to KV, and
-//! one found there anyway goes to the origin, which alone holds the
-//! password hash. The form their interstitial posts goes to the origin
-//! unread. `/{code}+` previews a link from KV like a redirect would
-//! answer it, without a click.
+//! Rules, app targets for phones and the probation page are decided by
+//! `relink_core::rules::evaluate`, the function the origin calls, on the
+//! record as published (its rules arrive compiled).
+//!
+//! Protected links (`relink_core::gate`) arrive with the tag their grants
+//! are signed over in place of the password hash. A visitor without a
+//! valid grant cookie gets the link's interstitial from here, as the
+//! origin would show it, and one who holds a grant is redirected here like
+//! any other visitor. The form the interstitial posts goes to the origin
+//! unread: only it holds the hash, counts attempts and issues grants. A
+//! protected record without a tag goes to the origin. `/{code}+` previews
+//! a link from KV like a redirect would answer it, without a click.
 
 use std::cell::RefCell;
 use std::future::Future;
 use std::net::IpAddr;
 use std::rc::Rc;
 
+use relink_core::abtest::find_cookie;
 use relink_core::classify::{UNKNOWN_COUNTRY, device_class, referrer_host};
 use relink_core::code::is_plausible_code;
 use relink_core::conversion;
 use relink_core::deeplink::{APP_FILE_CACHE, JSON, app_file_at};
 use relink_core::gate::{
-    GATE_CSP, PROBATION_STATUS, TAKEDOWN_STATUS, preview, probation_page, takedown_page,
+    GATE_CSP, PROBATION_STATUS, TAKEDOWN_STATUS, gate_page, grant_cookie_name, preview,
+    probation_page, takedown_page,
 };
 use relink_core::hex;
 use relink_core::host::{custom_host, host_part};
@@ -333,7 +342,7 @@ async fn serve<K: Kv, O: Origin, C: Counters>(
     link: &Link,
     pages: Pages<'_>,
 ) -> Outcome {
-    if (link.max_clicks.is_some() && !counters.enabled()) || link.is_protected() {
+    if (link.max_clicks.is_some() && !counters.enabled()) || !gate_known(link) {
         return from_origin(origin, req).await;
     }
     let cookies: Vec<&[u8]> = req.cookies.iter().map(Vec::as_slice).collect();
@@ -369,7 +378,7 @@ async fn serve_preview<K: Kv, O: Origin, C: Counters>(
     link: &Link,
     pages: Pages<'_>,
 ) -> Outcome {
-    if link.is_protected() {
+    if !gate_known(link) {
         return from_origin(origin, req).await;
     }
     let cookies: Vec<&[u8]> = req.cookies.iter().map(Vec::as_slice).collect();
@@ -378,6 +387,25 @@ async fn serve_preview<K: Kv, O: Origin, C: Counters>(
         Ok(html) => edge(gate_response(200, html), None),
         Err(decision) => stopped(kv, origin, counters, settings, req, link, pages, decision).await,
     }
+}
+
+/// Whether the edge can answer `link`'s protection, if it has one: only
+/// with the tag the origin publishes, or it could never accept the grant
+/// the origin issues.
+fn gate_known(link: &Link) -> bool {
+    !link.is_protected() || link.protection.published_tag().is_some()
+}
+
+/// Whether the visitor holds an unexpired grant for `link` as it is
+/// protected now, checked as the origin checks it.
+fn granted(link: &Link, req: &EdgeRequest, settings: &Settings<'_>) -> bool {
+    let name = grant_cookie_name(&link.code);
+    let cookies = req.cookies.iter().map(Vec::as_slice);
+    find_cookie(cookies, &name).is_some_and(|v| {
+        settings
+            .signer
+            .verify_grant(link.id, &link.protection, v, req.now_ms.div_euclid(1000))
+    })
 }
 
 /// An interstitial or preview page.
@@ -428,6 +456,13 @@ async fn stopped<K: Kv, O: Origin, C: Counters>(
         // A rule's answer is no-store (`cacheable` is false), like every
         // answer from a link with rules.
         Decision::Redirect(r) => {
+            // A protected link asks first, as at the origin: no click, no
+            // A/B cookie and nothing taken from its counter until the
+            // visitor holds a grant. Disabled, expired and geo-blocked
+            // links answered above as they would without protection.
+            if link.is_protected() && !granted(link, req, settings) {
+                return edge(gate_response(200, gate_page(&link.protection, None)), None);
+            }
             // A click-limited link takes a click from its counter first, as
             // the origin takes one from its lease. A counter that cannot
             // say leaves the click to the origin.
@@ -2019,20 +2054,183 @@ mod tests {
         assert_eq!(out.served, Served::Origin);
     }
 
+    /// `link` protected by `password` (its hash) and `consent`, with its
+    /// copy as the origin publishes it.
+    fn guarded(code: &str, password: Option<&str>, consent: Option<&str>) -> (Link, Link) {
+        let mut l = link(code);
+        l.protection.password = password.is_some();
+        l.protection.max_attempts = password.map(|_| 3);
+        l.protection.consent = consent.map(str::to_owned);
+        l.protection.password_hash =
+            password.map(|p| format!("$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ${p}"));
+        let mut edge = l.clone();
+        edge.protection = l.protection.published();
+        (l, edge)
+    }
+
+    /// `req`, sending the grant cookie the origin issues for `origin_copy`
+    /// until `expires` (unix seconds).
+    fn holding(mut r: EdgeRequest, origin_copy: &Link, expires: i64) -> EdgeRequest {
+        let value = SIGNER.grant(origin_copy.id, &origin_copy.protection, expires);
+        let name = grant_cookie_name(&origin_copy.code);
+        r.cookies
+            .push(format!("theme=dark; {name}={value}").into_bytes());
+        r
+    }
+
     #[test]
-    fn protected_links_and_their_forms_go_to_the_origin() {
-        let mut locked = link("locked");
-        locked.protection.password = true;
-        locked.protection.max_attempts = Some(3);
+    fn protected_links_ask_at_the_edge_and_redirect_with_a_grant() {
+        let (locked, locked_edge) = guarded("locked", Some("hunter22"), None);
+        let (asks, asks_edge) = guarded("asks", None, Some("Over 18? <b>"));
+        let kv = MemoryKv::with(&locked_edge);
+        put(&kv, kv_key("asks"), &asks_edge);
+        put(&kv, domain_kv_key(HOST, "asks"), &asks_edge);
+        mark_domain(&kv, HOST);
+        let origin = FakeOrigin::default();
+        let now_secs = req("x").now_ms.div_euclid(1000);
+
+        // Without a grant: the interstitial, from here, with no click.
+        for (r, p) in [
+            (req("locked"), &locked),
+            (req("asks"), &asks),
+            (on(HOST, "asks"), &asks),
+        ] {
+            let out = run(handle(&kv, &origin, &SETTINGS, DEFAULT, &r));
+            assert_eq!((out.served, out.response.status), (Served::Edge, 200));
+            assert!(out.click.is_none());
+            assert_eq!(out.response.header("location"), None);
+            assert_eq!(out.response.header("set-cookie"), None);
+            assert_eq!(out.response.header("cache-control"), Some("no-store"));
+            assert_eq!(
+                out.response.header("content-security-policy"),
+                Some(GATE_CSP)
+            );
+            // The page the origin shows: its own copy renders the same.
+            assert_eq!(out.response.body, gate_page(&p.protection, None));
+        }
+        let page = run(handle(&kv, &origin, &SETTINGS, DEFAULT, &req("locked")));
+        assert!(page.response.body.contains("type=\"password\""));
+        let page = run(handle(&kv, &origin, &SETTINGS, DEFAULT, &req("asks")));
+        assert!(page.response.body.contains("Over 18? &lt;b&gt;"));
+        assert!(!page.response.body.contains("example.com/landing"));
+
+        // With the grant the origin issued: the redirect, from here, with
+        // its click, on the default domain and on its own.
+        for (r, p) in [
+            (req("locked"), &locked),
+            (req("asks"), &asks),
+            (on(HOST, "asks"), &asks),
+        ] {
+            let out = run(handle(
+                &kv,
+                &origin,
+                &SETTINGS,
+                DEFAULT,
+                &holding(r, p, now_secs + 60),
+            ));
+            assert_eq!((out.served, out.response.status), (Served::Edge, 301));
+            assert_eq!(
+                out.response.header("location"),
+                Some("https://example.com/landing")
+            );
+            assert!(out.click.is_some());
+        }
+        // An expired grant, one for another link and one signed over an
+        // older password ask again.
+        let expired = holding(req("locked"), &locked, now_secs);
+        let (_, other) = guarded("other", Some("hunter22"), None);
+        let mut misnamed = holding(req("locked"), &other, now_secs + 60);
+        misnamed.cookies = vec![
+            format!(
+                "{}={}",
+                grant_cookie_name("locked"),
+                SIGNER.grant(12, &locked.protection, now_secs + 60)
+            )
+            .into_bytes(),
+        ];
+        let (old, _) = guarded("locked", Some("old words"), None);
+        let stale = holding(req("locked"), &old, now_secs + 60);
+        let forged = {
+            let mut r = req("locked");
+            r.cookies = vec![b"rl.locked=99999999999.00112233445566778899aabbccddeeff".to_vec()];
+            r
+        };
+        for r in [expired, misnamed, stale, forged] {
+            let out = run(handle(&kv, &origin, &SETTINGS, DEFAULT, &r));
+            assert_eq!((out.served, out.response.status), (Served::Edge, 200));
+            assert!(out.click.is_none());
+        }
+
+        // Its preview says it is protected and never where it goes.
+        for r in [req("locked+"), on(HOST, "asks+")] {
+            let out = run(handle(&kv, &origin, &SETTINGS, DEFAULT, &r));
+            assert_eq!((out.served, out.response.status), (Served::Edge, 200));
+            assert!(
+                out.response.body.contains("protected"),
+                "{}",
+                out.response.body
+            );
+            assert!(!out.response.body.contains("example.com/landing"));
+        }
+
+        // Disabled and expired links answer as they would without it.
+        let mut off = locked_edge.clone();
+        off.enabled = false;
+        put(&kv, kv_key("locked"), &off);
+        let out = run(handle(&kv, &origin, &SETTINGS, DEFAULT, &req("locked")));
+        assert_eq!((out.served, out.response.status), (Served::Edge, 404));
+        assert_eq!(origin.calls.get(), 0);
+    }
+
+    #[test]
+    fn a_granted_visit_to_a_limited_protected_link_takes_a_click() {
+        use std::cell::Cell;
+        struct Count(Cell<usize>, Admit);
+        impl Counters for Count {
+            fn enabled(&self) -> bool {
+                true
+            }
+            async fn admit(&self, _: &Link) -> Admit {
+                self.0.set(self.0.get() + 1);
+                self.1
+            }
+        }
+        let (mut l, mut edge_copy) = guarded("few", None, Some("Sure?"));
+        l.max_clicks = Some(5);
+        edge_copy.max_clicks = Some(5);
+        let kv = MemoryKv::with(&edge_copy);
+        let origin = FakeOrigin::default();
+        let now_secs = req("x").now_ms.div_euclid(1000);
+        let counters = Count(Cell::new(0), Admit::Yes);
+        let ask = |r: &EdgeRequest, c: &Count| {
+            run(handle_counted(&kv, &origin, c, &SETTINGS, DEFAULT, r))
+        };
+        // The page takes nothing from the counter.
+        let out = ask(&req("few"), &counters);
+        assert_eq!((out.response.status, counters.0.get()), (200, 0));
+        let granted = holding(req("few"), &l, now_secs + 60);
+        let out = ask(&granted, &counters);
+        assert_eq!((out.response.status, counters.0.get()), (301, 1));
+        let spent = Count(Cell::new(0), Admit::LimitReached);
+        let out = ask(&granted, &spent);
+        assert_eq!((out.response.status, out.served), (410, Served::Edge));
+        assert!(out.click.is_none());
+        assert_eq!(origin.calls.get(), 0);
+    }
+
+    #[test]
+    fn protected_records_without_a_tag_and_forms_go_to_the_origin() {
+        // A protected record without the tag grants are signed over (one
+        // written before the origin published it) cannot accept the
+        // origin's grant, so the origin answers it.
+        let (locked, _) = guarded("locked", Some("hunter22"), None);
         let kv = MemoryKv::with(&locked);
-        let mut asks = link("asks");
-        asks.protection.consent = Some("Over 18?".into());
+        let (_, mut asks) = guarded("asks", None, Some("Over 18?"));
+        asks.protection.published_tag = Some("not hex".into());
         put(&kv, kv_key("asks"), &asks);
         put(&kv, domain_kv_key(HOST, "asks"), &asks);
         mark_domain(&kv, HOST);
         let origin = FakeOrigin::default();
-        // Never published by the server, but an edge that finds one in KV
-        // still never redirects past it, nor previews it.
         for (r, n) in [
             (req("locked"), 1),
             (req("asks"), 2),

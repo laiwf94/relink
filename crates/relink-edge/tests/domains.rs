@@ -383,7 +383,7 @@ impl MemoryKv {
             };
             // What the KV sync publishes: the tombstone of a link that
             // was taken down.
-            let record = edge_record(l).expect("generated links are not protected");
+            let record = edge_record(l);
             kv.insert(key, serde_json::to_string(&record).unwrap());
         }
         MemoryKv(kv)

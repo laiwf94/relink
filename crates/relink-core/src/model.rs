@@ -145,16 +145,11 @@ pub struct Link {
     #[serde(default, skip_serializing_if = "AppTargets::is_empty")]
     pub app: AppTargets,
     /// A password or consent page in front of the redirect
-    /// ([`crate::gate`]). Serialised without the password hash; the server
-    /// never publishes a protected link to the edge at all, and an edge
-    /// that finds one sends it to the origin. Omitted when there is none,
-    /// so the Worker only checks that it is there
-    /// ([`Protection::present`]) and its parser stays out of the bundle.
+    /// ([`crate::gate`]). Serialised without the password hash: the edge is
+    /// sent [`Protection::published`], which carries the tag grants are
+    /// signed over instead, so it can show the page and check a grant but
+    /// never a password. Omitted when there is none.
     #[serde(default, skip_serializing_if = "Protection::is_empty")]
-    #[cfg_attr(
-        target_arch = "wasm32",
-        serde(deserialize_with = "Protection::present")
-    )]
     pub protection: Protection,
     /// Days after a click that a conversion is attributed to it, when the
     /// link tracks conversions ([`crate::conversion`]): every redirect

@@ -477,9 +477,8 @@ impl KvSync {
     async fn link_json(&self, code: &str, domain: Option<i64>) -> Result<Option<String>, KvError> {
         let key = link_key(domain, code);
         match self.db.link_by_key(&key).await {
-            Ok(Some(stored)) => edge_record(&stored)
-                .map(|link| serde_json::to_string(&link))
-                .transpose()
+            Ok(Some(stored)) => serde_json::to_string(&edge_record(&stored))
+                .map(Some)
                 .map_err(|e| KvError(format!("encoding {key}: {e}"))),
             Ok(None) => Ok(None),
             Err(e) => Err(KvError(format!("reading {key}: {e}"))),
@@ -612,15 +611,17 @@ impl KvSync {
 /// What the edge is sent for `link`, if anything. A link that was taken
 /// down is sent as its tombstone, protected or not: the edge answers it
 /// with the warning page and the destination never reaches KV. A protected
-/// link is not sent at all: only the origin can check its password, and an
-/// edge deployed before protection existed would redirect without asking,
-/// so its key is deleted and the edge sends its visitors to the origin.
-pub fn edge_record(link: &Link) -> Option<Link> {
+/// link is sent with [`Protection::published`] in place of its protection:
+/// no password hash, but the tag its grants are signed over, so the edge
+/// shows its page and redirects visitors who hold a grant. The form, and
+/// so the password, still go to the origin.
+pub fn edge_record(link: &Link) -> Link {
     if link.takedown.is_some() {
-        return Some(link.tombstone());
+        return link.tombstone();
     }
+    let mut out = link.clone();
     if link.is_protected() {
-        return None;
+        out.protection = link.protection.published();
     }
-    Some(link.clone())
+    out
 }

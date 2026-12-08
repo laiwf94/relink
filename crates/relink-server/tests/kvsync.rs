@@ -587,7 +587,7 @@ async fn outbox_entries_queued_before_the_migration_keep_working() {
 }
 
 #[tokio::test]
-async fn protected_links_are_never_published() {
+async fn protected_links_are_published_without_their_hash() {
     let Some(admin) = admin_url() else { return };
     let (addr, kv) = fake_kv().await;
     let base = format!("http://{addr}/client/v4");
@@ -602,13 +602,6 @@ async fn protected_links_are_never_published() {
         ],
     )
     .await;
-    let drained = || async {
-        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM kv_outbox")
-            .fetch_one(h.store.pool())
-            .await
-            .unwrap();
-        n == 0
-    };
     h.create(json!({"url": "https://example.com/open", "alias": "open-door"}))
         .await;
     h.create(
@@ -616,16 +609,25 @@ async fn protected_links_are_never_published() {
                     "protection": {"password": "sesame!"}}),
     )
     .await;
-    assert!(
-        eventually(Duration::from_secs(5), || async {
-            record(&kv, "open-door").is_some() && drained().await
-        })
-        .await
-    );
-    assert!(record(&kv, "shut-door").is_none());
+    let published = |code: &'static str, want: Box<dyn Fn(&Link) -> bool>| {
+        let kv = &kv;
+        async move {
+            eventually(Duration::from_secs(5), || async {
+                record(kv, code).is_some_and(|l| want(&l))
+            })
+            .await
+        }
+    };
+    assert!(published("open-door", Box::new(|l| !l.is_protected())).await);
+    // A protected link reaches the edge with what its page shows and the
+    // tag its grants are signed over: enough to ask, never to check a
+    // password.
+    assert!(published("shut-door", Box::new(|l| l.protection.password)).await);
+    let shut = record(&kv, "shut-door").unwrap();
+    assert_eq!(shut.protection.max_attempts, Some(10));
+    assert!(shut.protection.password_hash.is_none());
+    let first_tag = shut.protection.published_tag().expect("a tag");
 
-    // Protecting a published link takes it off the edge; unprotecting it
-    // puts it back.
     let set = |code: &'static str, body: Value| {
         let h = &h;
         async move {
@@ -640,21 +642,43 @@ async fn protected_links_are_never_published() {
             assert_eq!(status, 200, "{b}");
         }
     };
+    // Protecting a published link republishes it with its protection; a
+    // new password publishes a new tag, so grants for the old one stop
+    // working at the edge too; unprotecting it publishes it bare.
     set("open-door", json!({"protection": {"consent": "Sure?"}})).await;
     assert!(
-        eventually(Duration::from_secs(5), || async {
-            record(&kv, "open-door").is_none()
-        })
+        published(
+            "open-door",
+            Box::new(|l| {
+                l.protection.consent.as_deref() == Some("Sure?")
+                    && !l.protection.password
+                    && l.protection.published_tag().is_some()
+            })
+        )
         .await,
-        "a protected link must leave KV"
+        "a protected link must reach KV with its consent text and tag"
+    );
+    set(
+        "shut-door",
+        json!({"protection": {"password": "other words"}}),
+    )
+    .await;
+    assert!(
+        published(
+            "shut-door",
+            Box::new(move |l| l.protection.published_tag().is_some_and(|t| t != first_tag))
+        )
+        .await,
+        "a new password must publish a new tag"
     );
     set("shut-door", json!({"protection": null})).await;
     assert!(
-        eventually(Duration::from_secs(5), || async {
-            record(&kv, "shut-door").is_some()
-        })
+        published(
+            "shut-door",
+            Box::new(|l| !l.is_protected() && l.protection.published_tag.is_none())
+        )
         .await,
-        "an unprotected link must reach KV"
+        "an unprotected link must reach KV without protection"
     );
     let text = kv
         .values
@@ -664,7 +688,7 @@ async fn protected_links_are_never_published() {
         .cloned()
         .collect::<String>();
     assert!(
-        !text.contains("argon2") && !text.contains("protection"),
+        !text.contains("argon2") && !text.contains("sesame"),
         "{text}"
     );
     h.shutdown().await;

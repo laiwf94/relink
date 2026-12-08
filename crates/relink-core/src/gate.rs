@@ -5,8 +5,10 @@
 //! form that posts back to the link's own path; once the origin accepts
 //! it, it sets a grant cookie ([`Signer::grant`]) and sends the visitor
 //! back to the same path, which now redirects as usual. Only the origin
-//! holds the password hash, so only the origin answers a protected link:
-//! the server never publishes one to the edge.
+//! holds the password hash, so only the origin takes the form. The edge is
+//! sent the link with its [`Protection::tag`] in place of the hash
+//! ([`Protection::published`]): enough to show the page and to check a
+//! grant cookie, so a visitor who holds one is redirected at the edge.
 //!
 //! `/{code}+` is the link's preview page ([`crate::site::Target::Preview`]):
 //! where the link goes, without going there, so a visitor can check a
@@ -71,6 +73,12 @@ pub struct Protection {
     /// The password's argon2id hash in PHC form. Never serialised.
     #[serde(skip)]
     pub password_hash: Option<String>,
+    /// [`Protection::tag`] in hex, on the copy the edge is sent
+    /// ([`Protection::published`]) and nowhere else: the edge has no hash
+    /// to compute it from. It names no password: the hash it digests
+    /// carries the salt, which never leaves the origin.
+    #[serde(default, rename = "tag", skip_serializing_if = "Option::is_none")]
+    pub published_tag: Option<String>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -89,15 +97,20 @@ impl Protection {
         self.is_none() && self.max_attempts.is_none()
     }
 
-    /// Reads a record's `protection` only as far as knowing it is there,
-    /// which is all an edge needs: a protection that asks for something.
-    /// A record never carries an empty one (it is omitted instead).
-    pub fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Protection, D::Error> {
-        serde::de::IgnoredAny::deserialize(d)?;
-        Ok(Protection {
-            password: true,
-            ..Protection::default()
-        })
+    /// The copy the edge is sent: what the page shows and the tag grants
+    /// are signed over, without the hash.
+    pub fn published(&self) -> Protection {
+        Protection {
+            password_hash: None,
+            published_tag: Some(hex::encode(&self.tag())),
+            ..self.clone()
+        }
+    }
+
+    /// The tag of the copy the edge was sent, if it is one.
+    pub fn published_tag(&self) -> Option<[u8; TAG_LEN]> {
+        let t = hex::decode(self.published_tag.as_deref()?)?;
+        t.try_into().ok()
     }
 
     /// The attempt limit in force: the link's own or the default.
@@ -115,8 +128,14 @@ impl Protection {
     }
 
     /// A digest of what the visitor agreed to: changing the password or
-    /// the consent text changes it, and so revokes every grant.
+    /// the consent text changes it, and so revokes every grant. On the
+    /// edge's copy, the one the origin published with it.
     pub fn tag(&self) -> [u8; TAG_LEN] {
+        if self.password_hash.is_none()
+            && let Some(t) = self.published_tag()
+        {
+            return t;
+        }
         let mut h = Sha256::new();
         h.update(b"relink-protection\0");
         match &self.password_hash {
@@ -659,6 +678,55 @@ mod tests {
             max_attempts: password.map(|_| 5),
             consent: consent.map(str::to_owned),
             password_hash: password.map(|p| format!("$argon2id$v=19$m=8,t=1,p=1$c2FsdHNhbHQ${p}")),
+            published_tag: None,
+        }
+    }
+
+    #[test]
+    fn the_published_copy_checks_grants_without_the_hash() {
+        let signer = Signer::new([9; 32]);
+        for p in [
+            protected(Some("x"), None),
+            protected(None, Some("Over 18?")),
+            protected(Some("y"), Some("Agree?")),
+        ] {
+            let edge = p.published();
+            assert!(edge.password_hash.is_none());
+            assert_eq!(edge.published_tag(), Some(p.tag()));
+            assert_eq!(
+                (edge.password, edge.max_attempts, &edge.consent),
+                (p.password, p.max_attempts, &p.consent)
+            );
+            // Through JSON, as KV holds it: the tag, never the hash.
+            let json = serde_json::to_string(&edge).unwrap();
+            assert!(!json.contains("argon2"), "{json}");
+            assert!(json.contains(&format!("\"tag\":\"{}\"", hex::encode(&p.tag()))));
+            let read: Protection = serde_json::from_str(&json).unwrap();
+            assert_eq!(read, edge);
+            // A grant the origin issues is accepted by the edge's copy, and
+            // the other way round; an expired one by neither.
+            let grant = signer.grant(7, &p, 1_000);
+            assert!(signer.verify_grant(7, &read, &grant, 999));
+            assert!(!signer.verify_grant(7, &read, &grant, 1_000));
+            assert!(!signer.verify_grant(8, &read, &grant, 999));
+            assert!(signer.verify_grant(7, &p, &signer.grant(7, &read, 1_000), 999));
+            // A changed password or consent text revokes it at the edge too.
+            let mut changed = p.clone();
+            changed.consent = Some("Something else".into());
+            assert!(!signer.verify_grant(7, &changed.published(), &grant, 999));
+        }
+        // The origin's own copy, with its hash, never takes a tag it is
+        // handed: the hash decides.
+        let mut p = protected(Some("x"), None);
+        p.published_tag = Some(hex::encode(&[0; TAG_LEN]));
+        assert_eq!(p.tag(), protected(Some("x"), None).tag());
+        // A tag that is not 16 bytes of hex is no tag.
+        for bad in ["", "zz", "00", &"0".repeat(TAG_LEN * 2 + 2)] {
+            let edge = Protection {
+                published_tag: Some(bad.to_owned()),
+                ..protected(None, Some("c"))
+            };
+            assert_eq!(edge.published_tag(), None, "{bad}");
         }
     }
 
@@ -691,9 +759,6 @@ mod tests {
         );
         let back: Protection = serde_json::from_str(&json).unwrap();
         assert!(back.password_hash.is_none());
-        // What the Worker reads: only that one is there.
-        let mut de = serde_json::Deserializer::from_str(r#"{"consent":"x"}"#);
-        assert!(!Protection::present(&mut de).unwrap().is_none());
         assert_eq!(serde_json::to_string(&Protection::default()).unwrap(), "{}");
         let odd: Protection = serde_json::from_str(r#"{"max_attempts":5}"#).unwrap();
         assert!(odd.is_none() && !odd.is_empty());

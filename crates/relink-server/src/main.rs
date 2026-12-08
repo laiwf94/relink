@@ -322,10 +322,9 @@ async fn kv_record(code: &str) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("no link with code {code:?}"))?;
-    // What the KV sync would publish: nothing for a protected link, the
-    // tombstone for one that was taken down.
-    let record = relink_server::kvsync::edge_record(&stored.link)
-        .ok_or_else(|| format!("link {code:?} is protected and is not published to the edge"))?;
+    // What the KV sync would publish: the tombstone for a link that was
+    // taken down, a protected link without its password hash.
+    let record = relink_server::kvsync::edge_record(&stored.link);
     let json = serde_json::to_string(&record).map_err(|e| e.to_string())?;
     println!("{json}");
     Ok(())

@@ -1121,18 +1121,32 @@ or geo-blocked link answers its usual 404, 410 or 451, and a protected
 link's preview says only that it is protected. Only GET previews; a POST
 to one is 405.
 
-**At the edge.** A protected link is never published to KV: the KV sync
-deletes its key, so the edge sends its visitors to the origin, the only
-place that holds the hash. That also keeps a Worker deployed before this
-change from redirecting past a password it does not know about. A
-protected record found in KV anyway goes to the origin too, and the
-Worker reads its `protection` only as far as knowing it is there
-(`Protection::present`), which keeps the field's parser out of the
-bundle. The Worker forwards a POST, only as a form of at most 4 KiB, to
-the origin unread, with the visitor's facts as for a GET. Previews of
-links in KV are rendered at the edge by the same `gate::preview` the
-origin calls. The bundle went from 241,476 to 246,885 bytes gzipped,
-mostly the preview page and the form forwarding.
+**At the edge.** A protected link is published to KV with
+`Protection::published` in place of its protection: whether it asks for a
+password, its attempt limit and consent text, and, as `tag`, the
+`Protection::tag` its grants are signed over. The password hash is never
+serialised. The tag is a digest of the hash, whose salt never leaves the
+origin, so it cannot be used to test guesses; it changes with the
+password or the consent text, as grants do. With it the edge answers the
+link the way the origin does, through the same `relink-core` code: the
+link is evaluated first, so a disabled, expired or geo-blocked one
+answers as it would without protection; a visitor without a valid grant
+cookie gets `gate::gate_page`, the same bytes and headers as the origin's,
+with no click, no A/B cookie and nothing taken from a click counter; and a
+visitor whose `rl.<code>` cookie `Signer::verify_grant` accepts (the
+Worker's `COOKIE_KEY` is the origin's `RELINK_COOKIE_KEY`) is redirected at
+the edge, by the link's rules and app targets, with a click, exactly as a
+link without protection. The Worker forwards a POST, only as a form of at
+most 4 KiB, to the origin unread, with the visitor's facts as for a GET:
+only the origin holds the hash, counts wrong guesses across instances and
+issues grants. A protected record without a well-formed tag goes to the
+origin, since the edge could never accept the grant the origin issues for
+it. Previews of links in KV, protected ones included, are rendered at the
+edge by the same `gate::preview` the origin calls.
+
+Until week 7 a protected link was not published at all, which also kept
+a Worker older than protected links (week 3), which would not know the
+field, from redirecting past it. Upgrade such a Worker before the origin.
 
 **Metrics.** `relink_redirects_total` counts `gate` (a page shown),
 `gate_accepted`, `gate_rejected` (a wrong password or missing consent),
@@ -1243,8 +1257,8 @@ for geo-blocked visitors, taking a click from the link's counter first when
 it has a click limit ("Click limits at the edge" below). It forwards to the
 origin, without following redirects, when the record is missing (KV may not
 have caught up with a new link), when KV fails, and for a limited link whose
-counter cannot admit the click. Protected links are never in KV (only the tombstone of one
-that was taken down, "Reports and takedowns"), and a POST (a protected
+counter cannot admit the click. A protected link's page is shown, and a
+visitor holding its grant redirected, at the edge, and a POST (a protected
 link's form) is forwarded unread ("Protected links" above). The country and
 region come from Cloudflare's `cf` object,
 which clients cannot set; the visitor's address from `CF-Connecting-IP`. They

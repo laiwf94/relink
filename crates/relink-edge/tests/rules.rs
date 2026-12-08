@@ -9,6 +9,10 @@
 //! answer to that same origin with the headers the Worker sends. The two
 //! answers must be the same response, and neither may let a cache keep an
 //! answer from a link with rules.
+//!
+//! Protected links are compared the same way: their interstitial, and the
+//! redirect a visitor holding the origin's grant cookie gets, must be the
+//! same at both, and the edge must answer them itself.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -19,6 +23,7 @@ use axum::response::Response;
 use proptest::prelude::*;
 use relink_core::abtest::Signer;
 use relink_core::deeplink::AppLink;
+use relink_core::gate::{gate_page, grant_cookie_name};
 use relink_core::model::{Destination, Link};
 use relink_core::rules::Settings;
 use relink_core::rules_v2::{Condition, QueryMatch, Rule, RuleSet, TimeWindow};
@@ -28,6 +33,7 @@ use relink_edge::logic::{
     origin_path,
 };
 use relink_server::config::Config;
+use relink_server::kvsync::edge_record;
 use relink_server::limiter::{LeaseStore, StoreUnavailable};
 use relink_server::metrics::{Metrics, Outcome};
 use relink_server::resolver::LinkSource;
@@ -263,11 +269,15 @@ fn origin(links: &[Link]) -> Arc<App> {
 struct MemoryKv(HashMap<String, String>);
 
 impl MemoryKv {
+    /// KV holding `links` as the origin publishes them.
     fn of(links: &[Link]) -> MemoryKv {
         MemoryKv(
             links
                 .iter()
-                .map(|l| (kv_key(&l.code), serde_json::to_string(l).unwrap()))
+                .map(|l| {
+                    let json = serde_json::to_string(&edge_record(l)).unwrap();
+                    (kv_key(&l.code), json)
+                })
                 .collect(),
         )
     }
@@ -330,6 +340,9 @@ async fn answer(resp: Response) -> EdgeResponse {
         "cache-control",
         "retry-after",
         "content-type",
+        "content-security-policy",
+        "x-content-type-options",
+        "referrer-policy",
     ] {
         if let Some(v) = resp.headers().get(name) {
             headers.push((name.to_owned(), v.to_str().unwrap().to_owned()));
@@ -387,7 +400,19 @@ async fn both(
     code: &str,
     v: &Visitor,
 ) -> (EdgeResponse, EdgeResponse, Served, Outcome) {
+    both_with(app, kv, code, v, None).await
+}
+
+/// [`both`], with the visitor sending `cookie` (a `Cookie` header value).
+async fn both_with(
+    app: &Arc<App>,
+    kv: &MemoryKv,
+    code: &str,
+    v: &Visitor,
+    cookie: Option<&str>,
+) -> (EdgeResponse, EdgeResponse, Served, Outcome) {
     let mut headers = HeaderMap::new();
+    set(&mut headers, "cookie", cookie.map(str::as_bytes));
     headers.insert(header::HOST, HeaderValue::from_static(DEFAULT_HOST));
     set(&mut headers, "user-agent", v.user_agent.map(str::as_bytes));
     set(&mut headers, "referer", v.referer.map(str::as_bytes));
@@ -403,7 +428,8 @@ async fn both(
     let at_origin = answer(resp).await;
 
     let signer = signer();
-    let req = edge_request(code, v);
+    let mut req = edge_request(code, v);
+    req.cookies = cookie.map(|c| c.as_bytes().to_vec()).into_iter().collect();
     let out = handle(
         kv,
         &Behind(app.clone()),
@@ -652,6 +678,98 @@ async fn app_targets_send_phones_at_both() {
     );
     let (_, e, _, _) = both(&app, &kv, "link2", &ua(0)).await;
     assert_eq!(e.header("location"), Some("https://dest.example/2"));
+}
+
+fn sorted(mut r: EdgeResponse) -> EdgeResponse {
+    r.headers.sort();
+    r
+}
+
+/// `l` behind a password and a consent text, as the origin stores it: with
+/// the hash, which the edge is never sent.
+fn protect(mut l: Link, password: bool, consent: Option<&str>) -> Link {
+    l.protection.password = password;
+    l.protection.max_attempts = password.then_some(10);
+    l.protection.consent = consent.map(str::to_owned);
+    l.protection.password_hash =
+        password.then(|| format!("$argon2id$v=19$m=19456,t=2,p=1$c2FsdC17fQ${}", l.id));
+    l
+}
+
+/// Protected links ask at the edge exactly as at the origin, and a visitor
+/// holding the grant the origin issued is redirected at the edge, by the
+/// link's rules and app targets, exactly as at the origin. A grant that
+/// expired, or was issued before the password changed, asks again.
+#[tokio::test]
+async fn protected_links_ask_and_admit_alike_at_both() {
+    let rule: Vec<Rule> =
+        serde_json::from_str(r#"[{"if": {"language": ["de"]}, "url": "https://example.com/de"}]"#)
+            .unwrap();
+    let links = [
+        protect(link(0, Vec::new(), false), true, None),
+        protect(
+            link(1, rule.clone(), false),
+            false,
+            Some("Over 18 & over <21>?"),
+        ),
+        protect(with_app(2, rule, false, APPS[3]), true, Some("Agree?")),
+    ];
+    let app = origin(&links);
+    let kv = MemoryKv::of(&links);
+    let record = serde_json::to_string(&edge_record(&links[2])).unwrap();
+    assert!(
+        !record.contains("argon2") && record.contains("\"tag\""),
+        "{record}"
+    );
+    let visitors = [
+        Visitor::default(),
+        Visitor {
+            user_agent: Some(UAS[0]),
+            accept_language: Some(LANGUAGES[1]),
+            ..Visitor::default()
+        },
+        Visitor {
+            user_agent: Some(UAS[2]),
+            country: Some("BR"),
+            ..Visitor::default()
+        },
+        Visitor {
+            user_agent: Some(UAS[3]),
+            query: Some(QUERIES[0]),
+            ..Visitor::default()
+        },
+    ];
+    let signer = signer();
+    let now = now_ms().div_euclid(1000);
+    for l in &links {
+        let name = grant_cookie_name(&l.code);
+        let grant = signer.grant(l.id, &l.protection, now + 3600);
+        let expired = signer.grant(l.id, &l.protection, now - 1);
+        let before = protect(l.clone(), true, Some("an older text"));
+        let stale = signer.grant(l.id, &before.protection, now + 3600);
+        for v in &visitors {
+            for cookie in [
+                None,
+                Some(format!("{name}={expired}")),
+                Some(format!("{name}={stale}")),
+            ] {
+                let (o, e, served, outcome) =
+                    both_with(&app, &kv, &l.code, v, cookie.as_deref()).await;
+                assert_eq!(outcome, Outcome::Gate, "{} {v:?} {cookie:?}", l.code);
+                assert_eq!(served, Served::Edge, "{} {v:?} {cookie:?}", l.code);
+                assert_eq!(sorted(o), sorted(e.clone()), "{} {v:?} {cookie:?}", l.code);
+                assert_eq!(e.status, 200);
+                assert_eq!(e.body, gate_page(&l.protection, None));
+                assert_eq!(e.header("location"), None);
+            }
+            let cookie = format!("other=1; {name}={grant}");
+            let (o, e, served, outcome) = both_with(&app, &kv, &l.code, v, Some(&cookie)).await;
+            assert_ne!(outcome, Outcome::Gate, "{} {v:?}", l.code);
+            assert_eq!(served, Served::Edge, "{} {v:?}", l.code);
+            assert_eq!(e.status, 302, "{} {v:?}: {e:?}", l.code);
+            assert_eq!(without_cache(o), without_cache(e), "{} {v:?}", l.code);
+        }
+    }
 }
 
 /// The origin believes the region header only from a trusted proxy, as it

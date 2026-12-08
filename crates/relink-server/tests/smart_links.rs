@@ -10,9 +10,11 @@
 //! the origin and never lets a cache keep it. The link's destination is
 //! changed, swapped by a schedule that both instances' schedulers race to
 //! apply, and rolled back, and the edge follows each version. A second link
-//! is protected by a password and a consent page: the edge never holds it,
-//! wrong guesses are limited across instances, and the grant cookie lets the
-//! visitor through at the origin and at the edge alike. Previews at
+//! is protected by a password and a consent page: the edge is sent it
+//! without the password hash and shows its page itself, the form goes to
+//! the origin, wrong guesses are limited across instances, and the grant
+//! cookie lets the visitor through at the origin and, without asking it, at
+//! the edge alike. Previews at
 //! `/{code}+` show where a link goes, and every change is in the
 //! workspace's audit chain, which the binary verifies.
 
@@ -685,8 +687,9 @@ async fn a_launch_link_routed_versioned_and_protected_at_origin_and_edge() {
     assert_eq!(sources, ["rollback", "schedule", "update", "create"]);
     assert_eq!(history["versions"][0]["restored_from"], 1);
 
-    // 4. A protected link: a password and a consent page. The edge never
-    // holds it, so the origin answers it there too.
+    // 4. A protected link: a password and a consent page. The edge holds
+    // it without the hash and asks for both itself; the form goes to the
+    // origin.
     let vault = api(
         &h,
         Method::POST,
@@ -705,24 +708,21 @@ async fn a_launch_link_routed_versioned_and_protected_at_origin_and_edge() {
         json!({"password": true, "max_attempts": 3,
                "consent": "This kit is under embargo until launch."})
     );
-    // Wait until a later link is published, so the sync has been past it.
-    api(
-        &h,
-        Method::POST,
-        "/v1/links",
-        Some(json!({"url": "https://launch.example.org/faq", "alias": "faq", "domain": HOST})),
-    )
-    .await;
+    let press_kit = domain_kv_key(HOST, "press-kit");
     assert!(
         eventually(Duration::from_secs(5), || async {
-            kv.keys().contains(&domain_kv_key(HOST, "faq"))
+            kv.keys().contains(&press_kit)
         })
         .await
     );
-    assert!(!kv.keys().contains(&domain_kv_key(HOST, "press-kit")));
+    let record = kv.values.lock().unwrap()[&press_kit].clone();
+    assert!(
+        record.contains("\"tag\":") && !record.contains("argon2") && !record.contains("until 9"),
+        "{record}"
+    );
     let nobody = Visitor::ua(FIREFOX);
     let (edge, by) = at_edge(&edge_kv, &behind, "press-kit", &nobody, None).await;
-    assert_eq!(by, Served::Origin);
+    assert_eq!(by, Served::Edge);
     assert_eq!(edge.status, 200);
     assert!(edge.body.contains("type=\"password\"") && edge.body.contains("embargo"));
     assert!(!edge.body.contains("launch.example.org/press-kit"));
@@ -768,10 +768,14 @@ async fn a_launch_link_routed_versioned_and_protected_at_origin_and_edge() {
         cookie: Some(&grant),
         ..nobody.clone()
     };
-    let (edge, _) = at_edge(&edge_kv, &behind, "press-kit", &granted, None).await;
+    let (edge, by) = at_edge(&edge_kv, &behind, "press-kit", &granted, None).await;
     assert_eq!(
-        (edge.status, edge.location()),
-        (302, Some("https://launch.example.org/press-kit"))
+        (edge.status, edge.location(), by),
+        (
+            302,
+            Some("https://launch.example.org/press-kit"),
+            Served::Edge
+        )
     );
     for base in &bases {
         let (origin, _) = at_origin(&http, base, "press-kit", &granted, None).await;
@@ -808,9 +812,11 @@ async fn a_launch_link_routed_versioned_and_protected_at_origin_and_edge() {
     .await;
     assert_eq!(locked.status, 429);
     assert!(locked.header("retry-after").is_some());
-    // A visitor who already has a grant is not locked out.
+    // A visitor who already has a grant is not locked out, at either.
     let (origin, _) = at_origin(&http, &bases[1], "press-kit", &granted, None).await;
     assert_eq!(origin.status, 302);
+    let (edge, by) = at_edge(&edge_kv, &behind, "press-kit", &granted, None).await;
+    assert_eq!((edge.status, by), (302, Served::Edge));
 
     // 5. Previews: where a link goes, without a click, at the origin and
     // rendered from KV at the edge; a protected link says only that.
@@ -824,7 +830,8 @@ async fn a_launch_link_routed_versioned_and_protected_at_origin_and_edge() {
     assert_eq!(edge.header("cache-control"), Some("no-store"));
     let (origin, _) = at_origin(&http, &bases[0], "launch+", &firefox, None).await;
     assert_eq!(origin, edge);
-    let (edge, _) = at_edge(&edge_kv, &behind, "press-kit+", &firefox, None).await;
+    let (edge, by) = at_edge(&edge_kv, &behind, "press-kit+", &firefox, None).await;
+    assert_eq!(by, Served::Edge);
     assert!(edge.body.contains("is protected"));
     assert!(!edge.body.contains("launch.example.org/press-kit"));
     let (origin, _) = at_origin(&http, &bases[1], "press-kit+", &firefox, None).await;
@@ -847,7 +854,6 @@ async fn a_launch_link_routed_versioned_and_protected_at_origin_and_edge() {
             "schedule.create",
             "schedule.apply",
             "link.rollback",
-            "link.create",
             "link.create",
         ]
     );

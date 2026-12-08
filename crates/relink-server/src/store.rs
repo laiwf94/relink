@@ -1367,6 +1367,7 @@ impl Db {
                 .and_then(|n| u32::try_from(n).ok()),
             consent: row.try_get("consent")?,
             password_hash,
+            published_tag: None,
         };
         let link = Link {
             id: row.try_get("id")?,

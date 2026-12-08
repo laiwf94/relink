@@ -13,8 +13,8 @@
 //!
 //! Max clicks are the one rule this cannot decide alone, because it needs a
 //! shared counter. [`Redirect::needs_admission`] tells the caller to take a
-//! click from its limiter before redirecting; the edge sends such links to
-//! the origin instead.
+//! click from its limiter before redirecting; the edge takes it from the
+//! link's counter (`relink-edge`'s `counter.rs`).
 
 use crate::abtest::{Signer, choose, cookie_name, find_cookie};
 use crate::conversion::Target;
