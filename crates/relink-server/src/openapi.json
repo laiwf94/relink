@@ -928,16 +928,17 @@
       "post": {
         "summary": "Clicks served by the edge worker",
         "operationId": "edgeClicks",
-        "description": "Only present when RELINK_EDGE_TOKEN is set; 404 otherwise. Clicks are validated as strictly as on the origin and queued with them.",
+        "description": "Only present when RELINK_EDGE_TOKEN is set; 404 otherwise. Clicks are validated as strictly as on the origin and queued with them. A batch with an id is counted once: sent again with the same id it is answered 202 with accepted 0 and duplicate true. Ids are remembered for four days.",
         "security": [{ "edgeToken": [] }],
         "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ClickBatch" } } } },
         "responses": {
-          "202": { "description": "Queued.", "content": { "application/json": { "schema": { "type": "object", "required": ["accepted"], "properties": { "accepted": { "type": "integer" } } } } } },
+          "202": { "description": "Queued, or already counted.", "content": { "application/json": { "schema": { "type": "object", "required": ["accepted"], "properties": { "accepted": { "type": "integer" }, "duplicate": { "type": "boolean", "description": "Present and true when the batch id was already counted." } } } } } },
           "400": { "$ref": "#/components/responses/Error" },
           "401": { "$ref": "#/components/responses/Error" },
           "404": { "$ref": "#/components/responses/Error" },
           "413": { "$ref": "#/components/responses/Error" },
-          "415": { "$ref": "#/components/responses/Error" }
+          "415": { "$ref": "#/components/responses/Error" },
+          "503": { "$ref": "#/components/responses/Error" }
         }
       }
     },
@@ -1797,6 +1798,7 @@
         "additionalProperties": false,
         "required": ["clicks"],
         "properties": {
+          "id": { "type": "string", "pattern": "^[0-9a-f]{32}$", "description": "Names the batch for a sender that may send it more than once; its clicks are counted once." },
           "clicks": {
             "type": "array",
             "maxItems": 1000,

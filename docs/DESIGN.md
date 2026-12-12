@@ -1485,15 +1485,74 @@ to 277,455 bytes); most of it is the runtime's Durable Object bindings.
 ### Clicks from the edge
 
 The Worker computes the same fingerprint as the origin (`relink-core`'s
-`visitor::fingerprint`) and batches clicks per isolate. The first click into
-an empty batch schedules a send five seconds later through `ctx.wait_until`;
-fifty clicks send immediately. The origin's `POST /v1/edge/clicks` checks a
-shared token in constant time, validates every field as strictly as its own,
-and feeds the same click queue. Delivery is at most once: an isolate evicted
-before sending, or a failed POST, loses that batch, at most fifty clicks or
-five seconds of one isolate's traffic. Counting edge clicks exactly would need
-a durable queue between edge and origin; for analytics, a small bounded loss
-is the better trade.
+`visitor::fingerprint`). Each click it serves is one message on the `CLICKS`
+queue (Cloudflare Queues; `crates/relink-edge/src/ingest.rs`), sent through
+`ctx.wait_until`, which keeps the isolate alive until the queue has stored
+it. An isolate evicted a moment after answering has already handed its
+clicks over, so a click is lost only if the queue refuses it, and then it is
+posted to the origin directly, once.
+
+The same Worker consumes the queue. The queue hands it up to 100 messages,
+or what has arrived after 5 seconds, and `ingest::deliver` posts them to the
+origin's `POST /v1/edge/clicks` as one batch whose id is
+`wire::batch_id` of their message ids (the first 16 bytes of a SHA-256 over
+the sorted ids), so the same messages make the same id in any order. The
+origin checks a shared token in constant time and validates every click as
+strictly as its own, the whole batch before anything else, so a refused
+batch counts nothing. It then inserts the id into `edge_click_batches`
+(migration 0033) with `ON CONFLICT DO NOTHING`, and only the request whose
+insert lands queues the clicks; one that finds the id answers 202 with
+`"duplicate": true` and counts `relink_edge_duplicate_batches_total`. An
+insert the database cannot make is 503, and the batch is sent again later.
+Ids are deleted after four days by the maintenance loop: the origin accepts
+clicks from yesterday to tomorrow (UTC) only, so an older batch is refused
+whatever the table says.
+
+The queue delivers at least once, so the consumer decides per message:
+
+- 202, new or duplicate: acknowledged.
+- The origin unreachable, an answer lost, or a 5xx: the same batch, under
+  the same id, is posted again after half a second and after one more
+  second. A batch the origin counted but whose answer was lost is therefore
+  recognised on the next attempt, nearly always within the same delivery.
+- Still failing, or 401, 404 or 413 (which will not pass in a second): the
+  messages are retried by the queue after 60 seconds, up to 100 times, and
+  then go to the dead-letter queue `relink-clicks-dlq`, from which they can
+  be replayed while their clicks are inside the origin's window.
+- 400: some click is refused, which counts nothing. Each click is then sent
+  alone under its own message's id, so one click the origin will never take
+  (held in the queue past its window) cannot hold back the others; those
+  refused alone are acknowledged and dropped, as are bodies that are not
+  clicks.
+
+The one way a click can be counted twice: the origin counts a batch, every
+attempt within that delivery loses its answer, and the queue redelivers the
+messages grouped with others, under a new id. That needs the origin to be
+reachable for one request and then unreachable for three over 1.5 seconds,
+at the moment of that batch. Closing it entirely would mean remembering
+every click's message id instead of one id per batch of up to 100, a
+hundred times the rows, for a window that narrow.
+
+Without the `CLICKS` binding the Worker falls back to batching clicks per
+isolate and posting them directly: the first click into an empty batch
+schedules a send five seconds later, fifty send at once, and a batch lost
+to eviction or a failed POST is gone (at most fifty clicks or five seconds
+of one isolate's traffic).
+
+`crates/relink-edge/src/ingest.rs` tests the consumer against a fake origin
+that counts by id: a lost answer recognised on the next attempt, answers
+lost every time retried by the queue and counted once when redelivered in
+another order, which failures are attempted again at once and which are
+left to the queue, a refused click not holding back the others, bodies that
+are not clicks, a message repeated within a delivery, and groups larger
+than a batch. `crates/relink-server/tests/edge_clicks.rs` drives 1,500
+queued clicks into two origin instances on one database through a queue
+that delivers groups of random size from random positions (so retried
+messages return among others), with every fourth answer lost after the
+origin replied and the database cut for four deliveries: each link's
+clicks and unique visitors are counted exactly, the two messages that can
+never be delivered are dropped, and the instances' `relink_edge_clicks_total`
+sum to 1,500.
 
 ## Analytics
 

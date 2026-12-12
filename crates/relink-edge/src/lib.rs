@@ -3,6 +3,7 @@
 //! cannot answer to the origin.
 
 pub mod counter;
+pub mod ingest;
 pub mod logic;
 
 #[cfg(target_arch = "wasm32")]

@@ -57,6 +57,12 @@ macro_rules! api_columns {
 pub(crate) use api_columns;
 
 /// Embedded migrations from `migrations/`.
+/// Days an edge click batch id is remembered. The origin accepts clicks
+/// from yesterday to tomorrow (UTC) only, so a batch sent again after more
+/// than two days is refused whether or not its id is known; four leaves a
+/// margin for clocks.
+pub const EDGE_BATCH_RETENTION_DAYS: i64 = 4;
+
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 /// The role a tenant transaction runs as. Row-level security policies
@@ -1694,6 +1700,34 @@ impl Db {
                 .fetch_one(&self.pool),
         )
         .await
+    }
+
+    /// Records that the edge click batch `id` has been counted. `false`
+    /// when it already was: its clicks must not be queued again.
+    pub async fn claim_edge_batch(&self, id: &[u8; 16]) -> Result<bool, DbError> {
+        self.timed(
+            sqlx::query("INSERT INTO edge_click_batches (id) VALUES ($1) ON CONFLICT DO NOTHING")
+                .bind(&id[..])
+                .execute(&self.pool),
+        )
+        .await
+        .map(|r| r.rows_affected() == 1)
+    }
+
+    /// Forgets edge click batch ids older than [`EDGE_BATCH_RETENTION_DAYS`]:
+    /// a batch that old holds clicks the origin refuses anyway. Returns how
+    /// many.
+    pub async fn purge_edge_batches(&self) -> Result<u64, DbError> {
+        self.timed(
+            sqlx::query(
+                "DELETE FROM edge_click_batches \
+                 WHERE received_at < now() - $1::bigint * interval '1 day'",
+            )
+            .bind(EDGE_BATCH_RETENTION_DAYS)
+            .execute(&self.pool),
+        )
+        .await
+        .map(|r| r.rows_affected())
     }
 
     /// Returns unspent clicks from a lease.

@@ -24,6 +24,29 @@ class_name = "ClickCounterObject"
 tag = "v1"
 new_sqlite_classes = ["ClickCounterObject"]
 
+# Clicks served here go to the origin through a queue (src/ingest.rs): each
+# click is one message, sent before the request finishes, and this Worker
+# consumes the queue, posting each group to POST /v1/edge/clicks as one
+# batch whose id the origin counts once. Create it with `wrangler queues
+# create relink-clicks` (and relink-clicks-dlq). Without the producer
+# binding, isolates batch clicks and post them directly, at most once.
+[[queues.producers]]
+binding = "CLICKS"
+queue = "relink-clicks"
+
+[[queues.consumers]]
+queue = "relink-clicks"
+max_batch_size = 100
+max_batch_timeout = 5
+# Failed messages come back after 60 seconds (RETRY_DELAY_SECONDS in
+# src/worker.rs), so 100 retries ride out an origin outage of over an hour
+# and a half. A message that fails every time (a longer outage, or a token
+# mismatch) goes to the dead-letter queue, which a consumer can replay
+# while its clicks are inside the origin's window (yesterday to tomorrow,
+# UTC).
+max_retries = 100
+dead_letter_queue = "relink-clicks-dlq"
+
 [vars]
 ORIGIN_URL = "http://127.0.0.1:8080"
 # The host of RELINK_PUBLIC_BASE_URL. Requests for any other host are first

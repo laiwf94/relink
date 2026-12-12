@@ -811,6 +811,7 @@ impl ClickBatcher {
             return None;
         }
         Some(ClickBatch {
+            id: None,
             clicks: std::mem::take(&mut self.pending),
         })
     }

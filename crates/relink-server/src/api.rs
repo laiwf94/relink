@@ -27,7 +27,7 @@ use relink_core::deeplink::{self, AppLink};
 use relink_core::gate::{self, Protection};
 use relink_core::lease::{LeaseGrant, LeaseRelease, LeaseRequest};
 use relink_core::rules_v2::{self, Rule, RuleSet};
-use relink_core::wire::{ClickBatch, MAX_BATCH, WireClick};
+use relink_core::wire::{ClickBatch, MAX_BATCH, WireClick, parse_batch_id};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
@@ -1642,6 +1642,13 @@ pub fn click_from_wire(w: &WireClick, now_ms: i64) -> Result<ClickEvent, String>
     })
 }
 
+/// `POST /v1/edge/clicks`: clicks served at the edge. The whole batch is
+/// validated first, so a refused batch counts nothing. A batch with an id
+/// is then claimed in `edge_click_batches`, and only the request that
+/// claims it queues its clicks: the edge's queue delivers at least once,
+/// and a batch sent again is answered 202 with `duplicate`, so the sender
+/// stops, without being counted twice. A claim the database cannot make is
+/// 503, which the sender retries.
 pub async fn edge_clicks(
     State(app): State<Arc<App>>,
     _: EdgeAuthed,
@@ -1652,6 +1659,13 @@ pub async fn edge_clicks(
             "at most {MAX_BATCH} clicks per batch"
         )));
     }
+    let id = match &batch.id {
+        None => None,
+        Some(id) => Some(
+            parse_batch_id(id)
+                .ok_or_else(|| ApiError::invalid("id must be 32 lowercase hex characters"))?,
+        ),
+    };
     let now = now_ms();
     let events = batch
         .clicks
@@ -1661,6 +1675,20 @@ pub async fn edge_clicks(
             click_from_wire(c, now).map_err(|e| ApiError::invalid(format!("clicks[{i}]: {e}")))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    if let Some(id) = id {
+        let claimed = app.db.claim_edge_batch(&id).await.map_err(|e| {
+            app.metrics.db_error(crate::metrics::DbOp::Api);
+            tracing::warn!(error = %e, "could not record an edge click batch");
+            ApiError::unavailable()
+        })?;
+        if !claimed {
+            app.metrics.edge_duplicate_batches.inc();
+            return Ok(json(
+                StatusCode::ACCEPTED,
+                &serde_json::json!({ "accepted": 0, "duplicate": true }),
+            ));
+        }
+    }
     let accepted = events.len();
     for ev in events {
         app.click(ev);

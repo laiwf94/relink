@@ -500,6 +500,108 @@ async fn edge_clicks_endpoint() {
         })
         .await
     );
+
+    // A batch with an id is counted once, however often it is sent.
+    let id = relink_core::wire::batch_id(&["m1", "m2", "m3"]);
+    let named = json!({"id": id, "clicks": [click(&"cc".repeat(16)), click(&"dd".repeat(16)),
+                                           click(&"ee".repeat(16))]});
+    for bad in ["", "AB", &"A".repeat(32), &"0".repeat(31), &"g".repeat(32)] {
+        let mut b = named.clone();
+        b["id"] = json!(bad);
+        let (status, body) = post(EDGE_TOKEN, b).await;
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (400, Some("invalid_argument")),
+            "{bad:?}"
+        );
+    }
+    // A batch refused for one bad click claims nothing: fixed, it counts.
+    let mut refused = named.clone();
+    refused["clicks"][2]["fingerprint"] = json!("zz");
+    assert_eq!(post(EDGE_TOKEN, refused).await.0, 400);
+    let (status, body) = post(EDGE_TOKEN, named.clone()).await;
+    assert_eq!((status, body["accepted"].as_i64()), (202, Some(3)));
+    assert_eq!(body.get("duplicate"), None);
+    for _ in 0..2 {
+        let (status, body) = post(EDGE_TOKEN, named.clone()).await;
+        assert_eq!(
+            (
+                status,
+                body["accepted"].as_i64(),
+                body["duplicate"].as_bool()
+            ),
+            (202, Some(0), Some(true))
+        );
+    }
+    // A different batch id counts again, even for the same clicks.
+    let mut other = named.clone();
+    other["id"] = json!(relink_core::wire::batch_id(&["m4"]));
+    assert_eq!(post(EDGE_TOKEN, other).await.0, 202);
+    assert!(
+        eventually(Duration::from_secs(5), || async {
+            let (_, s) = h.api(Method::GET, &path, &h.alice, None).await;
+            s["total_clicks"] == 8
+        })
+        .await
+    );
+    let m = h.metrics().await;
+    assert_eq!(metric(&m, "relink_edge_clicks_total"), 8.0);
+    assert_eq!(metric(&m, "relink_edge_duplicate_batches_total"), 2.0);
+    let ids: i64 = sqlx::query_scalar("SELECT count(*) FROM edge_click_batches")
+        .fetch_one(h.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(ids, 2);
+
+    // Ids older than the retention are forgotten; newer ones are kept.
+    sqlx::query(
+        "UPDATE edge_click_batches SET received_at = now() - interval '5 days' \
+         WHERE id = decode($1, 'hex')",
+    )
+    .bind(&id)
+    .execute(h.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(h.store.purge_edge_batches().await.unwrap(), 1);
+    assert_eq!(h.store.purge_edge_batches().await.unwrap(), 0);
+    let left: Vec<Vec<u8>> = sqlx::query_scalar("SELECT id FROM edge_click_batches")
+        .fetch_all(h.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        left,
+        [relink_core::wire::parse_batch_id(&relink_core::wire::batch_id(&["m4"])).unwrap()]
+    );
+
+    // Without the database the batch cannot be claimed: 503, so the edge
+    // sends it again, and nothing was counted meanwhile.
+    h.proxy.cut();
+    let mut later = named.clone();
+    later["id"] = json!(relink_core::wire::batch_id(&["m5"]));
+    let (status, body) = post(EDGE_TOKEN, later.clone()).await;
+    assert_eq!(
+        (status, body["error"]["code"].as_str()),
+        (503, Some("unavailable"))
+    );
+    h.proxy.restore();
+    // The pool may need a moment to reconnect; the edge would send the
+    // batch again, as here.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let answer = loop {
+        let (status, body) = post(EDGE_TOKEN, later.clone()).await;
+        if status != 503 || std::time::Instant::now() > deadline {
+            break (status, body["accepted"].as_i64());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(answer, (202, Some(3)));
+    assert!(
+        eventually(Duration::from_secs(10), || async {
+            let (_, s) = h.api(Method::GET, &path, &h.alice, None).await;
+            s["total_clicks"] == 11
+        })
+        .await
+    );
     h.shutdown().await;
 
     // Without a token configured the endpoint does not exist.

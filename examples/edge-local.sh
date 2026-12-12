@@ -96,8 +96,9 @@ echo "   origin          -> $(follow "$ORIGIN/guide")"
 publish guide
 echo "   edge (after KV) -> $(follow "$EDGE/guide" -H 'Cache-Control: no-cache')"
 
-echo "== 5. Clicks served at the edge reach the origin in a batch"
-sleep 6
+echo "== 5. Clicks served at the edge reach the origin through the click queue"
+# The queue hands its consumer a group after at most 5 s (wrangler.toml).
+sleep 8
 api GET /v1/links/pricing/stats | python3 -c 'import sys, json; s = json.load(sys.stdin); print("   pricing total_clicks:", s["total_clicks"])'
 curl -sS "http://127.0.0.1:$((ORIGIN_PORT + 1))/metrics" | grep -E '^relink_edge_clicks_total' | sed 's/^/   /'
 

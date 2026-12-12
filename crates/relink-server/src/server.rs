@@ -840,6 +840,14 @@ async fn maintain(app: Arc<App>, mut stop: watch::Receiver<bool>) {
                 tracing::warn!(error = %e, "click rollup maintenance failed");
             }
         }
+        match app.db.purge_edge_batches().await {
+            Ok(0) => {}
+            Ok(n) => tracing::debug!(ids = n, "old edge click batch ids forgotten"),
+            Err(e) => {
+                app.metrics.db_error(DbOp::Maintenance);
+                tracing::warn!(error = %e, "edge click batch clean-up failed");
+            }
+        }
         if let Err(e) = app.db.purge_expired_sessions().await {
             app.metrics.db_error(DbOp::Maintenance);
             tracing::warn!(error = %e, "session clean-up failed");

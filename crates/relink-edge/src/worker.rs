@@ -9,21 +9,29 @@ use relink_core::classify::country;
 use relink_core::hex;
 use relink_core::model::Link;
 use relink_core::rules::Settings;
-use relink_core::wire::ClickBatch;
+use relink_core::wire::{ClickBatch, WireClick};
 use worker::{
-    Context, Delay, Env, Fetch, Headers, KvStore, Method, ObjectNamespace, Request, RequestInit,
-    RequestRedirect, Response, Result, console_warn, event, js_sys, wasm_bindgen::JsValue,
+    Context, Delay, Env, Fetch, Headers, KvStore, MessageBatch, MessageExt, Method,
+    ObjectNamespace, Queue, QueueContentType, QueueRetryOptionsBuilder, RawMessageBuilder, Request,
+    RequestInit, RequestRedirect, Response, Result, console_log, console_warn, event, js_sys,
+    wasm_bindgen::JsValue,
 };
 
 use crate::counter::{Admit, admit_path, status_admit};
+use crate::ingest::{self, ClickSink, Queued, Verdict};
 use crate::logic::{
     self, ClickBatcher, Counters, EdgeError, EdgeRequest, EdgeResponse, Kv, Origin, Push,
     REGION_HEADER, forwarded_host, origin_path,
 };
 
-/// Clicks per batch, and the longest a click waits in an idle isolate.
+/// Clicks per batch, and the longest a click waits in an idle isolate,
+/// when the Worker has no `CLICKS` queue and posts to the origin itself.
 const BATCH_MAX: usize = 50;
 const BATCH_AGE: Duration = Duration::from_secs(5);
+
+/// How long the queue waits before delivering a failed message again
+/// (`max_retries` in wrangler.toml bounds how often).
+const RETRY_DELAY_SECONDS: u32 = 60;
 
 /// The only body the edge forwards: a protected link's form.
 const FORM_TYPE: &str = "application/x-www-form-urlencoded";
@@ -186,26 +194,104 @@ fn random_u64() -> u64 {
     (hi << 32) | lo
 }
 
-async fn send_clicks(origin: String, token: String, batch: ClickBatch) {
-    let Ok(body) = serde_json::to_string(&batch) else {
-        return;
-    };
+/// Posts a batch to the origin's `POST /v1/edge/clicks`.
+async fn post_clicks(origin: &str, token: &str, batch: &ClickBatch) -> Result<(u16, String)> {
+    let body = serde_json::to_string(batch)?;
     let headers = Headers::new();
-    let _ = headers.set("authorization", &format!("Bearer {token}"));
-    let _ = headers.set("content-type", "application/json");
+    headers.set("authorization", &format!("Bearer {token}"))?;
+    headers.set("content-type", "application/json")?;
     let mut init = RequestInit::new();
     init.with_method(Method::Post)
         .with_headers(headers)
         .with_body(Some(JsValue::from_str(&body)));
-    let sent = match Request::new_with_init(&format!("{origin}/v1/edge/clicks"), &init) {
-        Ok(r) => Fetch::Request(r).send().await.map(|r| r.status_code()),
-        Err(e) => Err(e),
-    };
-    match sent {
-        Ok(202) => {}
-        Ok(status) => console_warn!("click batch of {} refused: {status}", batch.clicks.len()),
+    let request = Request::new_with_init(&format!("{origin}/v1/edge/clicks"), &init)?;
+    let mut resp = Fetch::Request(request).send().await?;
+    let text = resp.text().await.unwrap_or_default();
+    Ok((resp.status_code(), text))
+}
+
+/// Without a queue: one attempt, and the batch is lost if it fails.
+async fn send_clicks(origin: String, token: String, batch: ClickBatch) {
+    match post_clicks(&origin, &token, &batch).await {
+        Ok((202, _)) => {}
+        Ok((status, _)) => {
+            console_warn!("click batch of {} refused: {status}", batch.clicks.len())
+        }
         Err(e) => console_warn!("click batch of {} lost: {e}", batch.clicks.len()),
     }
+}
+
+/// Sends one click to the `CLICKS` queue. The request's `wait_until` keeps
+/// the isolate alive until the queue has stored it; if the queue refuses
+/// it, it is posted to the origin directly, once.
+async fn enqueue_click(queue: Queue, origin: String, token: String, click: WireClick) {
+    let message = RawMessageBuilder::new(JsValue::from_str(&ingest::encode(&click)))
+        .build_with_content_type(QueueContentType::Text);
+    if let Err(e) = queue.send_raw(message).await {
+        console_warn!("click queue refused a click, posting it: {e}");
+        let batch = ClickBatch {
+            id: None,
+            clicks: vec![click],
+        };
+        send_clicks(origin, token, batch).await;
+    }
+}
+
+struct WorkerSink {
+    origin: String,
+    token: String,
+}
+
+impl ClickSink for WorkerSink {
+    async fn post(&self, batch: &ClickBatch) -> std::result::Result<(u16, String), EdgeError> {
+        post_clicks(&self.origin, &self.token, batch)
+            .await
+            .map_err(|e| EdgeError(e.to_string()))
+    }
+
+    async fn pause(&self, attempt: usize) {
+        // 0.5 s, then 1 s.
+        Delay::from(Duration::from_millis(500 << (attempt - 1).min(4))).await;
+    }
+}
+
+/// The `CLICKS` queue's consumer: delivers each group of clicks to the
+/// origin as one batch named by its messages (`crate::ingest`), and has the
+/// queue deliver again whatever did not get through.
+#[event(queue)]
+async fn queue(batch: MessageBatch<String>, env: Env, _ctx: Context) -> Result<()> {
+    let origin = env
+        .var("ORIGIN_URL")?
+        .to_string()
+        .trim_end_matches('/')
+        .to_owned();
+    let token = env.secret("EDGE_TOKEN")?.to_string();
+    let raw: Vec<_> = batch.raw_iter().collect();
+    let messages: Vec<Queued> = raw
+        .iter()
+        .map(|m| Queued {
+            id: m.id(),
+            body: m.body().as_string(),
+        })
+        .collect();
+    let (verdicts, report) = ingest::deliver(&WorkerSink { origin, token }, &messages).await;
+    let retry = QueueRetryOptionsBuilder::new()
+        .with_delay_seconds(RETRY_DELAY_SECONDS)
+        .build();
+    for (m, verdict) in raw.iter().zip(verdicts) {
+        match verdict {
+            Verdict::Ack => m.ack(),
+            Verdict::Retry => m.retry_with_options(&retry),
+        }
+    }
+    console_log!(
+        "clicks delivered: {} accepted, {} already counted, {} dropped, {} to retry",
+        report.accepted,
+        report.duplicates,
+        report.dropped,
+        report.retried
+    );
+    Ok(())
 }
 
 #[event(fetch)]
@@ -307,15 +393,19 @@ async fn fetch(mut req: Request, env: Env, ctx: Context) -> Result<Response> {
 
     if let Some(click) = out.click {
         let token = env.secret("EDGE_TOKEN")?.to_string();
-        match BATCH.with(|b| b.borrow_mut().push(click)) {
-            Push::Flush(batch) => ctx.wait_until(send_clicks(origin_url, token, batch)),
-            Push::Schedule => ctx.wait_until(async move {
-                Delay::from(BATCH_AGE).await;
-                if let Some(batch) = BATCH.with(|b| b.borrow_mut().take()) {
-                    send_clicks(origin_url, token, batch).await;
-                }
-            }),
-            Push::Buffered => {}
+        if let Ok(queue) = env.queue("CLICKS") {
+            ctx.wait_until(enqueue_click(queue, origin_url, token, click));
+        } else {
+            match BATCH.with(|b| b.borrow_mut().push(click)) {
+                Push::Flush(batch) => ctx.wait_until(send_clicks(origin_url, token, batch)),
+                Push::Schedule => ctx.wait_until(async move {
+                    Delay::from(BATCH_AGE).await;
+                    if let Some(batch) = BATCH.with(|b| b.borrow_mut().take()) {
+                        send_clicks(origin_url, token, batch).await;
+                    }
+                }),
+                Push::Buffered => {}
+            }
         }
     }
 

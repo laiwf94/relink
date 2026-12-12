@@ -1,6 +1,7 @@
 //! JSON shapes that cross between the edge worker and the origin.
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::code::is_plausible_code;
 use crate::deeplink::AppFiles;
@@ -126,7 +127,39 @@ pub struct WireClick {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClickBatch {
+    /// 32 lowercase hex characters naming the batch, for a sender that may
+    /// send it more than once: the origin counts the clicks of a batch id
+    /// once, however often it arrives. The queue consumer derives it from
+    /// the queue's message ids ([`batch_id`]); a batch without one is
+    /// always counted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub clicks: Vec<WireClick>,
+}
+
+/// The id of the batch holding the queue messages `message_ids`: the first
+/// 16 bytes of the SHA-256 of the sorted, distinct ids, one per line, in
+/// hex. The same messages make the same id in any order, so a delivery
+/// that is sent again, by a retry in the same invocation or a redelivery
+/// of the same group, is recognised at the origin.
+pub fn batch_id<S: AsRef<str>>(message_ids: &[S]) -> String {
+    let mut ids: Vec<&str> = message_ids.iter().map(AsRef::as_ref).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let mut h = Sha256::new();
+    for id in ids {
+        h.update(id.as_bytes());
+        h.update(b"\n");
+    }
+    crate::hex::encode(&h.finalize()[..16])
+}
+
+/// A batch id as sent: exactly 32 lowercase hex characters.
+pub fn parse_batch_id(id: &str) -> Option<[u8; 16]> {
+    if id.len() != 32 || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    crate::hex::decode(id)?.try_into().ok()
 }
 
 #[cfg(test)]
@@ -136,6 +169,7 @@ mod tests {
     #[test]
     fn batch_round_trips() {
         let b = ClickBatch {
+            id: Some(batch_id(&["m1"])),
             clicks: vec![WireClick {
                 link_id: 1,
                 day: 20_000,
@@ -148,6 +182,43 @@ mod tests {
         let json = serde_json::to_string(&b).unwrap();
         assert_eq!(serde_json::from_str::<ClickBatch>(&json).unwrap(), b);
         assert_eq!(kv_key("abc"), "link:abc");
+        // A batch from a Worker that sends no id still parses, and one
+        // without an id is sent without the field.
+        let old: ClickBatch = serde_json::from_str(r#"{"clicks":[]}"#).unwrap();
+        assert_eq!(old.id, None);
+        assert_eq!(serde_json::to_string(&old).unwrap(), r#"{"clicks":[]}"#);
+    }
+
+    #[test]
+    fn batch_ids_name_the_set_of_messages() {
+        let id = batch_id(&["b", "a", "c"]);
+        assert_eq!(id.len(), 32);
+        assert_eq!(
+            parse_batch_id(&id).map(|b| crate::hex::encode(&b)),
+            Some(id.clone())
+        );
+        // Order and repeats do not matter; membership does.
+        assert_eq!(batch_id(&["c", "a", "b", "a"]), id);
+        assert_ne!(batch_id(&["a", "b"]), id);
+        assert_ne!(batch_id(&["a", "b", "c", "d"]), id);
+        // Ids are separated, so concatenations cannot collide.
+        assert_ne!(batch_id(&["ab", "c"]), batch_id(&["a", "bc"]));
+        assert_eq!(
+            batch_id::<&str>(&[]),
+            "e3b0c44298fc1c149afbf4c8996fb924",
+            "the empty set is the digest of nothing"
+        );
+        for bad in [
+            "",
+            "00",
+            &"0".repeat(31),
+            &"0".repeat(33),
+            &"A".repeat(32),
+            &"g".repeat(32),
+        ] {
+            assert_eq!(parse_batch_id(bad), None, "{bad:?}");
+        }
+        assert_eq!(parse_batch_id(&"0f".repeat(16)), Some([0x0f; 16]));
     }
 
     #[test]
