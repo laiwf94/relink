@@ -162,6 +162,77 @@ pub fn parse_batch_id(id: &str) -> Option<[u8; 16]> {
     crate::hex::decode(id)?.try_into().ok()
 }
 
+/// Every published record starts with its version, `{"rv":<n>,...`: the
+/// number the origin's outbox gave the change it was published for
+/// (`kv_record_version`, a database sequence), so a later change to the
+/// same key always carries a larger one. The edge compares it with the
+/// versions it has been told about through the invalidation channel and
+/// does not trust a record older than the newest it heard of. Readers of
+/// the record ignore the field like any unknown one.
+pub fn versioned(json: &str, version: u64) -> String {
+    match json.strip_prefix('{') {
+        Some(rest) if rest.trim_start().starts_with('}') => format!("{{\"rv\":{version}}}"),
+        Some(rest) => format!("{{\"rv\":{version},{rest}"),
+        // Not an object: nothing the edge would parse, left as it is.
+        None => json.to_owned(),
+    }
+}
+
+/// The version a record was published with ([`versioned`]), 0 for one
+/// published before records carried versions. Only the leading field is
+/// looked at, so this costs a few byte comparisons, not a parse.
+pub fn record_version(text: &str) -> u64 {
+    let Some(rest) = text.strip_prefix("{\"rv\":") else {
+        return 0;
+    };
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    match rest.as_bytes().get(digits) {
+        Some(b',' | b'}') if digits > 0 && digits <= 19 => rest[..digits].parse().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// How long the edge keeps an invalidation: past KV's own propagation
+/// (about 60 s) plus the Worker's colo cache of a read (60 s), with room to
+/// spare. After that KV says what the invalidation said, so it can go.
+pub const INVALIDATION_RETAIN_MS: i64 = 300_000;
+
+/// Most invalidations in one push. The origin sends one per outbox round,
+/// which holds at most 100.
+pub const MAX_INVALIDATIONS: usize = 1_000;
+
+/// A record that changed: its KV key and the version KV holds now (or, for
+/// a deleted key, the version of the delete). On the wire `[key, version]`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Invalidation(pub String, pub u64);
+
+/// `POST /.relink/invalidate` body: what the origin just published.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InvalidationBatch {
+    pub keys: Vec<Invalidation>,
+}
+
+/// The invalidation hub's answer to an isolate asking what changed after
+/// the sequence number it last saw.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InvalidationLog {
+    /// Which numbering `seq` belongs to: a hub that lost its storage starts
+    /// a new one, and an isolate that asks with an old one is sent
+    /// everything the hub holds.
+    pub epoch: u64,
+    /// The number of the newest entry; the isolate asks after it next.
+    pub seq: u64,
+    /// The entries after the one asked for, oldest first.
+    pub entries: Vec<Invalidation>,
+    /// Set when entries the isolate never saw were dropped early (the hub
+    /// holds a bounded number): no record at or below this version may be
+    /// trusted until [`INVALIDATION_RETAIN_MS`] has passed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor: Option<u64>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,5 +376,54 @@ mod tests {
         assert!(json.ends_with(r#"]}}",""]}"#), "{json}");
         assert!(!json.contains(r#""apps""#));
         assert_eq!(serde_json::from_str::<EdgeDomain>(&json).unwrap(), d);
+    }
+    #[test]
+    fn records_lead_with_their_version() {
+        let json = r#"{"id":1,"code":"a"}"#;
+        let v = versioned(json, 42);
+        assert_eq!(v, r#"{"rv":42,"id":1,"code":"a"}"#);
+        assert_eq!(record_version(&v), 42);
+        assert_eq!(versioned("{}", 7), r#"{"rv":7}"#);
+        assert_eq!(record_version(&versioned("{}", 7)), 7);
+        assert_eq!(versioned("[]", 7), "[]");
+        // Records from before versions, and anything odd, are version 0.
+        for old in [
+            json,
+            "",
+            r#"{"rv":}"#,
+            r#"{"rv":-1,"a":1}"#,
+            r#"{"rv":12x}"#,
+            r#"{"rv":99999999999999999999,"a":1}"#,
+            r#"{ "rv":5}"#,
+        ] {
+            assert_eq!(record_version(old), 0, "{old}");
+        }
+        assert_eq!(
+            record_version(&versioned(json, u64::MAX >> 1)),
+            u64::MAX >> 1
+        );
+        // The version is an ignored field to the readers of the record.
+        let domain = EdgeDomain::publish(3, DomainSettings::default());
+        let text = versioned(&serde_json::to_string(&domain).unwrap(), 9);
+        assert_eq!(serde_json::from_str::<EdgeDomain>(&text).unwrap(), domain);
+    }
+
+    #[test]
+    fn invalidations_on_the_wire() {
+        let b = InvalidationBatch {
+            keys: vec![Invalidation("link:abc".into(), 5)],
+        };
+        let json = serde_json::to_string(&b).unwrap();
+        assert_eq!(json, r#"{"keys":[["link:abc",5]]}"#);
+        assert_eq!(serde_json::from_str::<InvalidationBatch>(&json).unwrap(), b);
+        let log = InvalidationLog {
+            epoch: 1,
+            seq: 3,
+            entries: b.keys,
+            floor: None,
+        };
+        let json = serde_json::to_string(&log).unwrap();
+        assert_eq!(json, r#"{"epoch":1,"seq":3,"entries":[["link:abc",5]]}"#);
+        assert_eq!(serde_json::from_str::<InvalidationLog>(&json).unwrap(), log);
     }
 }

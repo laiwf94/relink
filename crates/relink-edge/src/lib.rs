@@ -4,6 +4,7 @@
 
 pub mod counter;
 pub mod ingest;
+pub mod invalidate;
 pub mod logic;
 
 #[cfg(target_arch = "wasm32")]

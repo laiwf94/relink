@@ -2,6 +2,10 @@
 //! decides is in `logic`, which the native tests cover.
 
 use std::cell::RefCell;
+use std::future::Future;
+use std::pin::pin;
+use std::rc::Rc;
+use std::task::Poll;
 use std::time::Duration;
 
 use relink_core::abtest::Signer;
@@ -9,7 +13,7 @@ use relink_core::classify::country;
 use relink_core::hex;
 use relink_core::model::Link;
 use relink_core::rules::Settings;
-use relink_core::wire::{ClickBatch, WireClick};
+use relink_core::wire::{ClickBatch, InvalidationLog, WireClick};
 use worker::{
     Context, Delay, Env, Fetch, Headers, KvStore, MessageBatch, MessageExt, Method,
     ObjectNamespace, Queue, QueueContentType, QueueRetryOptionsBuilder, RawMessageBuilder, Request,
@@ -19,6 +23,10 @@ use worker::{
 
 use crate::counter::{Admit, admit_path, status_admit};
 use crate::ingest::{self, ClickSink, Queued, Verdict};
+use crate::invalidate::{
+    Checked, Due, HubClient, INLINE_WAIT_MS, INVALIDATE_PATH, View, refresh, since_query,
+    token_matches,
+};
 use crate::logic::{
     self, ClickBatcher, Counters, EdgeError, EdgeRequest, EdgeResponse, Kv, Origin, Push,
     REGION_HEADER, forwarded_host, origin_path,
@@ -45,6 +53,65 @@ thread_local! {
     // enough; the batch is shared by the requests an isolate serves.
     static BATCH: RefCell<ClickBatcher> =
         RefCell::new(ClickBatcher::new(BATCH_MAX, BATCH_AGE.as_millis() as u64));
+    // What this isolate has heard from the invalidation hub.
+    static VIEW: Rc<RefCell<View>> = Rc::new(RefCell::new(View::new()));
+}
+
+/// The name of the one `InvalidationHubObject`.
+const HUB_NAME: &str = "hub";
+
+/// The `INVALIDATIONS` Durable Object namespace, holding the one hub
+/// (`crate::invalidate`).
+struct WorkerHub(ObjectNamespace);
+
+impl HubClient for WorkerHub {
+    async fn since(&self, epoch: u64, seq: u64) -> std::result::Result<InvalidationLog, EdgeError> {
+        let err = |e: worker::Error| EdgeError(e.to_string());
+        let stub = self.0.get_by_name(HUB_NAME).map_err(err)?;
+        let url = format!("https://hub/since?{}", since_query(epoch, seq));
+        let mut resp = stub.fetch_with_str(&url).await.map_err(err)?;
+        if resp.status_code() != 200 {
+            return Err(EdgeError(format!("hub answered {}", resp.status_code())));
+        }
+        resp.json().await.map_err(err)
+    }
+}
+
+/// `f`, or `None` if it takes longer than `ms`.
+async fn within<F: Future>(f: F, ms: u64) -> Option<F::Output> {
+    let mut f = pin!(f);
+    let mut timer = pin!(Delay::from(Duration::from_millis(ms)));
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(v) = f.as_mut().poll(cx) {
+            return Poll::Ready(Some(v));
+        }
+        if timer.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+/// `POST /.relink/invalidate` from the origin: hands the batch to the hub.
+async fn invalidate(mut req: Request, env: &Env) -> Result<Response> {
+    let token = env.secret("EDGE_TOKEN")?.to_string();
+    if !token_matches(req.headers().get("authorization")?.as_deref(), &token) {
+        return Response::error("unauthorized\n", 401);
+    }
+    let Ok(ns) = env.durable_object("INVALIDATIONS") else {
+        return Response::error("no invalidation hub\n", 404);
+    };
+    let body = req.text().await?;
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post)
+        .with_body(Some(JsValue::from_str(&body)));
+    let push = Request::new_with_init("https://hub/push", &init)?;
+    let resp = ns.get_by_name(HUB_NAME)?.fetch_with_request(push).await?;
+    match resp.status_code() {
+        200 => Ok(Response::empty()?.with_status(204)),
+        status => Response::error("invalidations not taken\n", status),
+    }
 }
 
 struct WorkerKv(KvStore);
@@ -296,6 +363,12 @@ async fn queue(batch: MessageBatch<String>, env: Env, _ctx: Context) -> Result<(
 
 #[event(fetch)]
 async fn fetch(mut req: Request, env: Env, ctx: Context) -> Result<Response> {
+    if req.path() == INVALIDATE_PATH {
+        return match req.method() {
+            Method::Post => invalidate(req, &env).await,
+            _ => Response::error("method not allowed\n", 405),
+        };
+    }
     // A POST is a protected link's form, passed to the origin as it came.
     let form = match req.method() {
         Method::Get | Method::Head => None,
@@ -377,6 +450,34 @@ async fn fetch(mut req: Request, env: Env, ctx: Context) -> Result<Response> {
         random: random_u64(),
     };
     let kv = WorkerKv(env.kv("LINKS")?);
+    // Records older than an invalidation this isolate heard of go to the
+    // origin; the view is brought up to date first when it is old, and in
+    // the background once a second while the isolate serves.
+    let view = VIEW.with(Rc::clone);
+    if let Ok(ns) = env.durable_object("INVALIDATIONS") {
+        let now = edge_req.now_ms;
+        let due = view.borrow().due(now);
+        match due {
+            Due::No => {}
+            Due::Background => {
+                let (view, hub) = (view.clone(), WorkerHub(ns));
+                ctx.wait_until(async move {
+                    refresh(&view, &hub, now).await;
+                });
+            }
+            Due::Inline => {
+                let hub = WorkerHub(ns);
+                if within(refresh(&view, &hub, now), INLINE_WAIT_MS).await != Some(true) {
+                    console_warn!("invalidation hub did not answer; serving from KV");
+                }
+            }
+        }
+    }
+    let kv = Checked {
+        kv: &kv,
+        view: &view,
+        now_ms: edge_req.now_ms,
+    };
     let origin = WorkerOrigin {
         base: origin_url.clone(),
     };

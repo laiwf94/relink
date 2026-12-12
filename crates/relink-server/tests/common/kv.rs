@@ -17,6 +17,9 @@ use serde_json::{Value, json};
 
 pub const TOKEN: &str = "kv-api-token-for-tests";
 
+/// The edge token the fake Worker's `/.relink/invalidate` expects.
+pub const EDGE_TOKEN: &str = "edge-token-for-tests-0123456789abcdef";
+
 /// Account `acct1`, namespace `ns1` and zone `zone1`, all behind the
 /// bearer token [`TOKEN`]; switches make each API fail.
 #[derive(Default)]
@@ -28,6 +31,11 @@ pub struct FakeKv {
     pub hostnames: Mutex<BTreeMap<String, String>>,
     pub next_hostname: AtomicUsize,
     pub hostnames_down: AtomicBool,
+    /// Batches pushed to the fake Worker's `/.relink/invalidate`, at
+    /// `/edge/.relink/invalidate` on the same server.
+    pub invalidations: Mutex<Vec<relink_core::wire::InvalidationBatch>>,
+    pub edge_down: AtomicBool,
+    pub edge_unauthorized: AtomicUsize,
 }
 
 pub type Shared = Arc<FakeKv>;
@@ -202,6 +210,37 @@ impl FakeKv {
     }
 }
 
+async fn invalidate(State(kv): State<Shared>, headers: HeaderMap, body: String) -> StatusCode {
+    if kv.edge_down.load(Ordering::SeqCst) {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
+    if headers.get("authorization").and_then(|v| v.to_str().ok())
+        != Some(&format!("Bearer {EDGE_TOKEN}"))
+    {
+        kv.edge_unauthorized.fetch_add(1, Ordering::SeqCst);
+        return StatusCode::UNAUTHORIZED;
+    }
+    match serde_json::from_str(&body) {
+        Ok(batch) => {
+            kv.invalidations.lock().unwrap().push(batch);
+            StatusCode::NO_CONTENT
+        }
+        Err(_) => StatusCode::BAD_REQUEST,
+    }
+}
+
+impl FakeKv {
+    /// Every key and version pushed to the edge, in order.
+    pub fn pushed(&self) -> Vec<(String, u64)> {
+        self.invalidations
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|b| b.keys.iter().map(|i| (i.0.clone(), i.1)))
+            .collect()
+    }
+}
+
 /// Starts the fake on a local port: its `/client/v4` base and its state.
 pub async fn fake_kv() -> (SocketAddr, Shared) {
     let kv: Shared = Arc::default();
@@ -222,6 +261,7 @@ pub async fn fake_kv() -> (SocketAddr, Shared) {
             "/client/v4/zones/{zone}/custom_hostnames/{id}",
             axum::routing::delete(delete_hostname),
         )
+        .route("/edge/.relink/invalidate", axum::routing::post(invalidate))
         .with_state(kv.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

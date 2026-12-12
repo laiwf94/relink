@@ -1419,6 +1419,7 @@ name = "relink-edge"
 version = "0.1.0"
 dependencies = [
  "relink-core",
+ "serde",
  "serde_json",
  "wasm-bindgen",
  "worker",

@@ -10,8 +10,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use common::{FakeDns, Harness, admin_url, config, eventually};
-use kv::{FakeKv, TOKEN, fake_kv};
-use relink_core::wire::{EdgeDomain, domain_kv_key, host_kv_key};
+use kv::{EDGE_TOKEN, FakeKv, TOKEN, fake_kv};
+use relink_core::wire::{EdgeDomain, domain_kv_key, host_kv_key, record_version};
 use relink_server::config::KvConfig;
 use relink_server::kvsync::{CloudflareHostnames, CloudflareKv, KvSync};
 use relink_server::metrics::Metrics;
@@ -113,6 +113,140 @@ async fn changes_reach_kv_and_failures_are_retried() {
     assert!(m.contains("relink_kv_writes_total 2"), "{m}");
     assert!(m.contains("relink_kv_deletes_total 1"));
     h.shutdown().await;
+}
+
+fn version(kv: &FakeKv, key: &str) -> Option<u64> {
+    kv.values
+        .lock()
+        .unwrap()
+        .get(key)
+        .map(|v| record_version(v))
+}
+
+#[tokio::test]
+async fn records_carry_versions_and_each_round_is_pushed_to_the_edge() {
+    let Some(admin) = admin_url() else { return };
+    let (addr, kv) = fake_kv().await;
+    let base = format!("http://{addr}/client/v4");
+    let edge = format!("http://{addr}/edge/.relink/invalidate");
+    let mut h = Harness::start(
+        &admin,
+        &[
+            ("RELINK_KV_ACCOUNT_ID", "acct1"),
+            ("RELINK_KV_NAMESPACE_ID", "ns1"),
+            ("RELINK_KV_API_TOKEN", TOKEN),
+            ("RELINK_KV_API_BASE", &base),
+            ("RELINK_KV_POLL_MS", "50"),
+            ("RELINK_EDGE_TOKEN", EDGE_TOKEN),
+            ("RELINK_EDGE_INVALIDATE_URL", &edge),
+        ],
+    )
+    .await;
+    h.create(json!({"url": "https://example.com/v", "alias": "versioned"}))
+        .await;
+    let key = "link:versioned";
+    assert!(
+        eventually(Duration::from_secs(5), || async {
+            kv.pushed().iter().any(|(k, _)| k == key)
+        })
+        .await,
+        "the write must be pushed to the edge"
+    );
+    let v1 = version(&kv, key).unwrap();
+    assert!(v1 > 0, "records lead with their version");
+    assert_eq!(kv.pushed(), [(key.to_string(), v1)]);
+    // The version is an ignored field to the readers of the record.
+    assert_eq!(
+        record(&kv, "versioned").unwrap().destinations[0].url,
+        "https://example.com/v"
+    );
+
+    // Each change publishes a larger version and pushes it.
+    let (status, _) = h
+        .api(
+            Method::PATCH,
+            "/v1/links/versioned",
+            &h.alice,
+            Some(json!({"enabled": false})),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert!(eventually(Duration::from_secs(5), || async { kv.pushed().len() == 2 }).await);
+    let v2 = version(&kv, key).unwrap();
+    assert!(v2 > v1);
+    assert_eq!(kv.pushed()[1], (key.to_string(), v2));
+
+    // While the edge refuses pushes the record is still written, but its
+    // entry stays queued until a push succeeds; the retry pushes the same
+    // version.
+    kv.edge_down.store(true, Ordering::SeqCst);
+    let (status, _) = h
+        .api(Method::DELETE, "/v1/links/versioned", &h.alice, None)
+        .await;
+    assert_eq!(status, 204);
+    assert!(
+        eventually(Duration::from_secs(5), || async {
+            record(&kv, "versioned").is_none()
+        })
+        .await,
+        "KV is written whether the edge is up or not"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let queued: Vec<(String, i64)> = sqlx::query_as("SELECT key, version FROM kv_outbox")
+        .fetch_all(h.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(queued.len(), 1, "{queued:?}");
+    let v3 = queued[0].1 as u64;
+    assert!(v3 > v2);
+    assert_eq!(kv.pushed().len(), 2);
+    kv.edge_down.store(false, Ordering::SeqCst);
+    assert!(
+        eventually(Duration::from_secs(10), || async { kv.pushed().len() == 3 }).await,
+        "the retry must push the delete"
+    );
+    assert_eq!(kv.pushed()[2], (key.to_string(), v3));
+    assert!(
+        eventually(Duration::from_secs(5), || async {
+            let n: i64 = sqlx::query_scalar("SELECT count(*) FROM kv_outbox")
+                .fetch_one(h.store.pool())
+                .await
+                .unwrap();
+            n == 0
+        })
+        .await
+    );
+    assert_eq!(kv.edge_unauthorized.load(Ordering::SeqCst), 0);
+    let m = h.metrics().await;
+    assert!(m.contains("relink_edge_invalidations_total 3"), "{m}");
+    assert!(
+        !m.contains("relink_edge_invalidation_errors_total 0"),
+        "{m}"
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn reconciliation_requeues_with_a_new_version() {
+    let Some(admin) = admin_url() else { return };
+    let db = common::TestDb::create(&admin).await;
+    let store = common::open_store(&db.url).await;
+    store
+        .enqueue_outbox(&["link:promo".into(), "host:go.example.com".into()])
+        .await
+        .unwrap();
+    let first: Vec<i64> = sqlx::query_scalar("SELECT version FROM kv_outbox ORDER BY key")
+        .fetch_all(store.pool())
+        .await
+        .unwrap();
+    assert_ne!(
+        first[0], first[1],
+        "every queued change has its own version"
+    );
+    store.enqueue_outbox(&["link:promo".into()]).await.unwrap();
+    let claimed = store.claim_outbox(10).await.unwrap();
+    let promo = claimed.iter().find(|e| e.key == "link:promo").unwrap();
+    assert!(promo.version > first[0].max(first[1]));
 }
 
 #[tokio::test]
@@ -580,7 +714,7 @@ async fn outbox_entries_queued_before_the_migration_keep_working() {
         .await
         .unwrap()
         .into_iter()
-        .map(|(k, _)| k)
+        .map(|e| e.key)
         .collect();
     due.sort();
     assert_eq!(due, ["host:go.example.com", "link:promo"]);

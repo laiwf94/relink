@@ -31,7 +31,7 @@ use crate::domains::{self, DomainMap};
 use crate::health::HealthWorker;
 use crate::invite;
 use crate::jobs::{self, JobWorker};
-use crate::kvsync::{CloudflareHostnames, CloudflareKv, KvSync};
+use crate::kvsync::{CloudflareHostnames, CloudflareKv, KvSync, WorkerInvalidator};
 use crate::limiter::{ClickLimiter, LeaseStore};
 use crate::live::{LIVE_CHANNEL, LiveHub, LiveSink};
 use crate::metrics::{DbOp, Gauges, Metrics};
@@ -589,6 +589,11 @@ pub async fn start(cfg: Config, db: Db) -> Result<Running, String> {
                 .map_err(|e| format!("cannot build the custom hostname client: {e}"))?
             {
                 sync = sync.with_hostnames(Arc::new(hostnames));
+            }
+            if let (Some(url), Some(token)) = (&kv_cfg.invalidate_url, &cfg.edge_token) {
+                let edge = WorkerInvalidator::new(url, token)
+                    .map_err(|e| format!("cannot build the edge invalidation client: {e}"))?;
+                sync = sync.with_invalidator(Arc::new(edge));
             }
             Some(tokio::spawn(sync.run(bg_rx.clone())))
         }

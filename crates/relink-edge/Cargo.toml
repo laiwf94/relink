@@ -12,6 +12,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 relink-core = { path = "../relink-core" }
+serde = { workspace = true }
 serde_json = { workspace = true }
 
 # The Worker runtime binding only exists on wasm32; the logic and its tests

@@ -24,6 +24,20 @@ class_name = "ClickCounterObject"
 tag = "v1"
 new_sqlite_classes = ["ClickCounterObject"]
 
+# One Durable Object for the whole Worker holds the invalidations the origin
+# pushes after writing records to KV (src/invalidate.rs); isolates ask it
+# what changed about once a second and send requests for records older than
+# that to the origin. The origin pushes to POST /.relink/invalidate when
+# RELINK_EDGE_INVALIDATE_URL names it. Without this binding, records are
+# served as KV has them.
+[[durable_objects.bindings]]
+name = "INVALIDATIONS"
+class_name = "InvalidationHubObject"
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["InvalidationHubObject"]
+
 # Clicks served here go to the origin through a queue (src/ingest.rs): each
 # click is one message, sent before the request finishes, and this Worker
 # consumes the queue, posting each group to POST /v1/edge/clicks as one

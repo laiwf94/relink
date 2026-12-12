@@ -132,6 +132,7 @@
 //! | `RELINK_KV_ACCOUNT_ID`, `RELINK_KV_NAMESPACE_ID`, `RELINK_KV_API_TOKEN` | unset | Publish link records to Workers KV for the edge; all three or none |
 //! | `RELINK_KV_API_BASE` | `https://api.cloudflare.com/client/v4` | KV API endpoint; must be https |
 //! | `RELINK_KV_ZONE_ID` | unset | Cloudflare zone whose custom hostnames route custom domains to the Worker: each verified domain is registered there and removed when deleted (same API token, which then needs custom hostname edit rights) |
+//! | `RELINK_EDGE_INVALIDATE_URL` | unset | The Worker's `/.relink/invalidate` (https): after each round of KV writes the keys and their versions are pushed there with `RELINK_EDGE_TOKEN` (required), so isolates stop serving older copies within seconds; needs KV publishing |
 //! | `RELINK_KV_POLL_MS` / `RELINK_KV_RECONCILE_S` | `1000` / `3600` | Outbox poll interval when no change notification arrives / full KV reconciliation interval |
 //! | `RELINK_OIDC_ISSUER`, `RELINK_OIDC_CLIENT_ID` | unset | Sign people in with this OpenID Connect provider; both or neither. The issuer must be https |
 //! | `RELINK_OIDC_CLIENT_SECRET` | unset | Client secret, sent with HTTP basic authentication; unset for a public client (PKCE only) |

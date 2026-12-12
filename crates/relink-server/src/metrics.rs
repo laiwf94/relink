@@ -352,6 +352,10 @@ pub struct Metrics {
     pub kv_deletes: Counter,
     pub kv_errors: Counter,
     pub kv_reconciled: Counter,
+    /// KV keys pushed to the edge's invalidation hub after their write.
+    pub edge_invalidations: Counter,
+    /// Pushes to the edge's invalidation hub that failed (retried).
+    pub edge_invalidation_errors: Counter,
     pub edge_hostnames_added: Counter,
     pub edge_hostnames_removed: Counter,
     pub edge_clicks: Counter,
@@ -494,6 +498,8 @@ impl Default for Metrics {
             kv_deletes: Counter::default(),
             kv_errors: Counter::default(),
             kv_reconciled: Counter::default(),
+            edge_invalidations: Counter::default(),
+            edge_invalidation_errors: Counter::default(),
             edge_hostnames_added: Counter::default(),
             edge_hostnames_removed: Counter::default(),
             edge_clicks: Counter::default(),
@@ -682,7 +688,7 @@ impl Metrics {
             .iter()
             .map(|k| (k.as_str(), self.quota_exceeded_count(*k))),
         );
-        let counters: [(&str, &str, u64); 83] = [
+        let counters: [(&str, &str, u64); 85] = [
             (
                 "relink_kv_writes_total",
                 "Link and domain records written to Workers KV.",
@@ -702,6 +708,16 @@ impl Metrics {
                 "relink_kv_reconciled_total",
                 "KV records queued for sync because KV and the database disagreed.",
                 self.kv_reconciled.get(),
+            ),
+            (
+                "relink_edge_invalidations_total",
+                "KV keys pushed to the edge's invalidation hub after being written.",
+                self.edge_invalidations.get(),
+            ),
+            (
+                "relink_edge_invalidation_errors_total",
+                "Failed pushes to the edge's invalidation hub (retried with their records).",
+                self.edge_invalidation_errors.get(),
             ),
             (
                 "relink_edge_hostnames_added_total",

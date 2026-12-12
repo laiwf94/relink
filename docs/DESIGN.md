@@ -59,7 +59,7 @@ against two traits, `Kv` and `Origin`, so it runs and is tested natively;
 | `visitor_sketch_hourly`, `visitor_sketch_daily` | A HyperLogLog++ sketch of each link's visitors per UTC hour and per UTC day. |
 | `click_batches` | The random key of every click batch written in the last week, so a retried batch is applied once. Server role only. |
 | `click_events` | Raw clicks, one row each: time, workspace, link, domain, country, device class, referrer host, visitor hash (none for bots) and a bot flag. Partitioned by UTC calendar month (`click_events_pYYYYMM`); retention drops whole months. |
-| `kv_outbox` | Codes whose KV copy must be rewritten or deleted. |
+| `kv_outbox` | KV keys whose copy must be rewritten or deleted, each with the version its record is published with. |
 | `users` | People who signed in: issuer and subject at the provider, their member name, email address and display name. |
 | `oidc_logins` | Sign-ins between the redirect to the provider and its return: SHA-256 of `state`, nonce, PKCE verifier, return path, expiry. |
 | `sessions` | SHA-256 of each session cookie, its person, CSRF token and expiry. |
@@ -1402,11 +1402,15 @@ KV is eventually consistent. Cloudflare's documentation puts propagation of a
 write to other locations at up to about 60 seconds, and our reads cache in the
 colo for 60 seconds, which fits inside that. So, for links the edge serves:
 
-- A change (disable, new destination, new geo rule, health flip) reaches a
-  given location within the outbox delay (under a second normally) plus about
-  60 seconds. A disabled link can therefore keep redirecting at the edge for
-  roughly a minute after the origin has stopped serving it. That is the price
-  of not asking the origin on every request.
+- A change (disable, new destination, new geo rule, health flip, delete,
+  takedown) stops the old record being served within the outbox delay
+  (under a second normally) plus the time an isolate takes to hear of it
+  (under two seconds) when the Worker has its invalidation hub ("Invalidation
+  at the edge" below): until KV has the new record there, requests for it go
+  to the origin. Without the hub, or while it cannot be reached, the change
+  reaches a given location within the outbox delay plus about 60 seconds,
+  and a disabled link can keep redirecting at the edge for roughly a minute
+  after the origin has stopped serving it.
 - If writes to the KV API keep failing, the edge keeps serving the last record
   it received until a retry succeeds. The outbox guarantees the write happens
   eventually, not when. An operator who cannot wait can point traffic at the
@@ -1421,6 +1425,72 @@ colo for 60 seconds, which fits inside that. So, for links the edge serves:
   reaches it, so a lowered limit can be exceeded only by what that one
   counter held, for as long as the record takes to arrive.
 - A new link is served by the origin until its record arrives.
+
+### Invalidation at the edge
+
+KV's propagation and the colo cache are the slow part of a change, and
+waiting them out is wrong for a delete or a takedown. So every record the
+sync publishes leads with a version, `{"rv":<n>,...}`
+(`relink_core::wire::versioned`): each time a key is queued in `kv_outbox`
+it takes the next number of the `kv_record_version` sequence (migration
+0034), so a later change to a key always carries a larger version, and the
+record written for the entry carries the entry's. Readers of the record
+ignore the field, and a record without one is version 0.
+
+With `RELINK_EDGE_INVALIDATE_URL` set (it needs `RELINK_EDGE_TOKEN`), each
+round of the sync, after writing its records to KV, pushes their keys and
+versions (deletes included) in one `POST /.relink/invalidate` to the Worker,
+authorised with the edge token; codes never contain `.`, so the path is
+never a link. A round's entries are finished only once the push has
+succeeded as well, so a refused push leaves them queued: they are written
+again and pushed with the same versions on the next attempt, and
+`relink_edge_invalidation_errors_total` counts the failures.
+
+The Worker hands the batch to one Durable Object for the whole Worker
+(`crates/relink-edge/src/invalidate.rs`, class `InvalidationHubObject`,
+binding `INVALIDATIONS`), which numbers the entries, holds them, and stores
+each batch and its numbering before answering. It keeps entries for five
+minutes, longer than KV's propagation and the colo cache together, after
+which KV says what they said; it refuses keys relink never writes. A hub
+restored from storage keeps its numbering, and one whose storage is gone
+starts a new epoch, so an isolate asking with the old one is sent
+everything. Past 100,000 entries the oldest go early, and an isolate that
+had not seen them is told the newest version among them (`floor`) and
+distrusts every record up to it for five minutes: slower, never wrong.
+
+Each isolate keeps a `View`, the newest version it has heard of per key,
+and asks the hub for the entries after the last one it saw
+(`GET /since?epoch=..&seq=..`) at most once a second: in the background
+while it serves, and before serving when its view is more than 3 seconds
+old (a new isolate, or one that sat idle), waiting up to a second for the
+answer. KV reads go through `Checked`, which reads a record older than the
+version the view holds for its key as a failed read, so the request goes to
+the origin, which answers from the database. Checking costs nothing while
+the view is empty and a few byte comparisons and a binary search
+otherwise: the version is read from the front of the text, not parsed.
+
+So a change applies at the edge once the outbox has written it and the
+isolate has asked: a delete or takedown committed at time t is not served
+from an old copy after about t + 1 s (outbox) + 1 s (poll) plus two round
+trips. Without the binding, or while the hub cannot be reached, isolates
+serve what KV says, as before: the channel only ever sends more requests to
+the origin, never fewer, and never stops the edge answering. The price is
+one Durable Object request per active isolate per second, all to one
+object.
+
+`crates/relink-edge/src/invalidate.rs` tests the hub and the view natively:
+numbering, storage and restore, expiry, the cap and its floor, bad pushes,
+failed writes, late and out-of-order answers, and when an isolate asks.
+`crates/relink-edge/tests/invalidation.rs` serves a deleted and a taken-down
+link from a colo whose KV keeps the old copies, with an isolate answering a
+request every 50 ms: neither is served at the edge from a second after the
+push on, an unrelated link stays at the edge throughout, and the takedown's
+tombstone is served at the edge again once KV holds it. `tests/kvsync.rs` in
+the server checks the versions and pushes against Postgres, including a
+push refused and retried.
+
+The hub, the view and their glue add 26.3 KB to the gzipped Worker bundle
+(303,094 to 329,395 bytes).
 
 ### Click limits at the edge
 

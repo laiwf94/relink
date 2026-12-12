@@ -40,6 +40,10 @@ pub struct KvConfig {
     /// route verified custom domains to the Worker; `None` leaves custom
     /// hostnames to the operator.
     pub zone_id: Option<String>,
+    /// The Worker's `/.relink/invalidate`, where each round of written keys
+    /// and versions is pushed with the edge token; `None` leaves the edge
+    /// to KV's propagation alone.
+    pub invalidate_url: Option<String>,
     /// How often the outbox is checked when no change notification arrives.
     pub poll: Duration,
     /// How often KV is compared with the database in full.
@@ -54,6 +58,7 @@ impl fmt::Debug for KvConfig {
             .field("namespace_id", &self.namespace_id)
             .field("api_token", &"<redacted>")
             .field("zone_id", &self.zone_id)
+            .field("invalidate_url", &self.invalidate_url)
             .field("poll", &self.poll)
             .field("reconcile", &self.reconcile)
             .finish()
@@ -435,12 +440,32 @@ impl Config {
                 if zone_id.as_deref().is_some_and(|z| !safe_id(z)) {
                     return Err("RELINK_KV_ZONE_ID must be a plain identifier".into());
                 }
+                let invalidate_url = match v.raw("RELINK_EDGE_INVALIDATE_URL") {
+                    None => None,
+                    Some(url) => {
+                        let url = url.trim().to_owned();
+                        // The edge token goes to this URL on every push.
+                        let local = url.starts_with("http://127.0.0.1:")
+                            || url.starts_with("http://localhost:");
+                        if !url.starts_with("https://") && !local {
+                            return Err("RELINK_EDGE_INVALIDATE_URL must be https (or http on localhost for tests)".into());
+                        }
+                        if reqwest::Url::parse(&url).is_err() {
+                            return Err("RELINK_EDGE_INVALIDATE_URL is not a URL".into());
+                        }
+                        if edge_token.is_none() {
+                            return Err("RELINK_EDGE_INVALIDATE_URL needs RELINK_EDGE_TOKEN".into());
+                        }
+                        Some(url)
+                    }
+                };
                 Some(KvConfig {
                     api_base,
                     account_id: account_id.trim().to_owned(),
                     namespace_id: namespace_id.trim().to_owned(),
                     api_token: api_token.trim().to_owned(),
                     zone_id,
+                    invalidate_url,
                     poll: Duration::from_millis(v.parse("RELINK_KV_POLL_MS", 1_000, 50, 60_000)?),
                     reconcile: Duration::from_secs(v.parse(
                         "RELINK_KV_RECONCILE_S",
@@ -898,6 +923,40 @@ mod tests {
                 .unwrap_err()
                 .contains("RELINK_KV_ZONE_ID")
         );
+        assert_eq!(kv.invalidate_url, None);
+    }
+
+    #[test]
+    fn edge_invalidation_settings() {
+        let token = "e".repeat(32);
+        let with = |url: &str, token: Option<&str>| {
+            let mut vars = vec![
+                ("RELINK_DATABASE_URL", "postgres://x/y"),
+                ("RELINK_KV_ACCOUNT_ID", "acct"),
+                ("RELINK_KV_NAMESPACE_ID", "ns"),
+                ("RELINK_KV_API_TOKEN", "token"),
+                ("RELINK_EDGE_INVALIDATE_URL", url),
+            ];
+            if let Some(t) = token {
+                vars.push(("RELINK_EDGE_TOKEN", t));
+            }
+            from(&vars)
+        };
+        let url = "https://edge.example.com/.relink/invalidate";
+        let kv = with(&format!(" {url} "), Some(&token)).unwrap().kv.unwrap();
+        assert_eq!(kv.invalidate_url.as_deref(), Some(url));
+        assert!(format!("{kv:?}").contains(url));
+        let local = "http://127.0.0.1:8787/.relink/invalidate";
+        assert!(with(local, Some(&token)).is_ok());
+        for (bad, why) in [
+            ("http://edge.example.com/x", "https"),
+            ("https://", "not a URL"),
+        ] {
+            let err = with(bad, Some(&token)).unwrap_err();
+            assert!(err.contains(why), "{bad}: {err}");
+        }
+        let err = with(url, None).unwrap_err();
+        assert!(err.contains("RELINK_EDGE_TOKEN"), "{err}");
     }
 
     #[test]

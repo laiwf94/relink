@@ -1694,6 +1694,7 @@ dependencies = [
  "proptest",
  "relink-core",
  "relink-server",
+ "serde",
  "serde_json",
  "tokio",
  "wasm-bindgen",

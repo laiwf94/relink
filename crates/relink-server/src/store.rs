@@ -1565,8 +1565,7 @@ impl Db {
     /// Claims up to `limit` outbox entries that are due and pushes their next
     /// attempt back with exponential backoff (1 s doubling to 10 min), so a
     /// failed or crashed sync is retried later without coordination.
-    /// Returns `(KV key, enqueued_at)` pairs.
-    pub async fn claim_outbox(&self, limit: i64) -> Result<Vec<(String, DateTime<Utc>)>, DbError> {
+    pub async fn claim_outbox(&self, limit: i64) -> Result<Vec<OutboxEntry>, DbError> {
         let rows = self
             .timed(
                 sqlx::query(
@@ -1576,14 +1575,20 @@ impl Db {
                                 interval '1 second' * power(2, LEAST(o.attempts, 20)))
                       WHERE o.key IN (SELECT key FROM kv_outbox WHERE next_attempt_at <= now()
                                       ORDER BY next_attempt_at LIMIT $1 FOR UPDATE SKIP LOCKED)
-                  RETURNING o.key, o.enqueued_at",
+                  RETURNING o.key, o.enqueued_at, o.version",
                 )
                 .bind(limit)
                 .fetch_all(&self.pool),
             )
             .await?;
         rows.iter()
-            .map(|r| Ok((r.try_get("key")?, r.try_get("enqueued_at")?)))
+            .map(|r| {
+                Ok(OutboxEntry {
+                    key: r.try_get("key")?,
+                    enqueued_at: r.try_get("enqueued_at")?,
+                    version: r.try_get("version")?,
+                })
+            })
             .collect::<Result<_, sqlx::Error>>()
             .map_err(DbError::from)
     }
@@ -1614,7 +1619,8 @@ impl Db {
             sqlx::query(
                 "INSERT INTO kv_outbox (key) SELECT * FROM UNNEST($1::text[])
                  ON CONFLICT (key) DO UPDATE SET enqueued_at = clock_timestamp(), attempts = 0,
-                                                 next_attempt_at = now()",
+                                                 next_attempt_at = now(),
+                                                 version = nextval('kv_record_version')",
             )
             .bind(keys)
             .execute(&self.pool),
@@ -2505,11 +2511,26 @@ pub(crate) async fn personal_workspace(
     }
 }
 
+/// A due KV outbox entry ([`Db::claim_outbox`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutboxEntry {
+    /// The KV key to rewrite or delete.
+    pub key: String,
+    /// When it was last queued: [`Db::finish_outbox`] removes it only if
+    /// it was not queued again since.
+    pub enqueued_at: DateTime<Utc>,
+    /// The version the record is published with: a number from the
+    /// `kv_record_version` sequence, taken each time the key is queued, so
+    /// a later change always has a larger one.
+    pub version: i64,
+}
+
 async fn enqueue(tx: &mut Transaction<'_, Postgres>, key: &str) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO kv_outbox (key) VALUES ($1)
          ON CONFLICT (key) DO UPDATE SET enqueued_at = clock_timestamp(), attempts = 0,
-                                         next_attempt_at = now()",
+                                         next_attempt_at = now(),
+                                         version = nextval('kv_record_version')",
     )
     .bind(key)
     .execute(&mut **tx)

@@ -13,6 +13,15 @@
 //! database and queues anything that drifted (keys deleted by hand, a
 //! namespace restored from an old copy).
 //!
+//! Versions and invalidation: each outbox entry carries a version from the
+//! `kv_record_version` sequence, taken whenever its key is queued, and the
+//! record is published with it in front (`relink_core::wire::versioned`).
+//! With `RELINK_EDGE_INVALIDATE_URL` set, each round's keys and versions are
+//! then pushed to the Worker (`POST /.relink/invalidate`), whose isolates
+//! stop trusting older copies within seconds rather than when KV has caught
+//! up. A round's entries are finished only once the push succeeded too, so
+//! a failed push is retried with its records.
+//!
 //! Custom hostnames: when `RELINK_KV_ZONE_ID` is set, a verified domain is
 //! also registered as a custom hostname of that Cloudflare zone (Cloudflare
 //! for SaaS), which is what routes the domain's traffic to the Worker, and
@@ -33,9 +42,12 @@ use crate::metrics::{DbOp, Metrics};
 use crate::model::Link;
 use crate::store::Db;
 use crate::util::{BoxFuture, stopped};
-use relink_core::wire::{EdgeDomain, HOST_PREFIX, KV_PREFIX, KvKey, host_kv_key};
+use relink_core::wire::{
+    EdgeDomain, HOST_PREFIX, Invalidation, InvalidationBatch, KV_PREFIX, KvKey, host_kv_key,
+    versioned,
+};
 
-use crate::store::link_key;
+use crate::store::{OutboxEntry, link_key};
 
 /// Why a KV call failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -363,6 +375,59 @@ impl KvApi for CloudflareKv {
     }
 }
 
+/// Where the sync tells the edge which records it just wrote.
+pub trait EdgeInvalidator: Send + Sync {
+    fn push<'a>(&'a self, batch: &'a InvalidationBatch) -> BoxFuture<'a, Result<(), KvError>>;
+}
+
+/// The Worker's `POST /.relink/invalidate`, authorised with the edge token.
+pub struct WorkerInvalidator {
+    client: reqwest::Client,
+    url: String,
+    token: String,
+}
+
+impl WorkerInvalidator {
+    pub fn new(url: &str, token: &str) -> Result<WorkerInvalidator, reqwest::Error> {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5))
+            .build()?;
+        Ok(WorkerInvalidator {
+            client,
+            url: url.to_owned(),
+            token: token.to_owned(),
+        })
+    }
+}
+
+impl EdgeInvalidator for WorkerInvalidator {
+    fn push<'a>(&'a self, batch: &'a InvalidationBatch) -> BoxFuture<'a, Result<(), KvError>> {
+        Box::pin(async move {
+            let body =
+                serde_json::to_string(batch).map_err(|e| KvError(format!("encoding: {e}")))?;
+            let resp = self
+                .client
+                .post(&self.url)
+                .bearer_auth(&self.token)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body)
+                .send()
+                .await
+                .map_err(|e| KvError(format!("invalidation failed: {}", e.without_url())))?;
+            if resp.status().is_success() {
+                Ok(())
+            } else {
+                Err(KvError(format!(
+                    "invalidation status {}",
+                    resp.status().as_u16()
+                )))
+            }
+        })
+    }
+}
+
 /// Outbox entries handled per round.
 const BATCH: i64 = 100;
 
@@ -371,6 +436,7 @@ pub struct KvSync {
     db: Db,
     api: Arc<dyn KvApi>,
     hostnames: Option<Arc<dyn HostnameApi>>,
+    invalidator: Option<Arc<dyn EdgeInvalidator>>,
     metrics: Arc<Metrics>,
     poll: Duration,
     reconcile: Duration,
@@ -390,6 +456,7 @@ impl KvSync {
             db,
             api,
             hostnames: None,
+            invalidator: None,
             metrics,
             poll,
             reconcile,
@@ -403,7 +470,14 @@ impl KvSync {
         self
     }
 
-    /// One pass over the due outbox entries. Returns how many were synced.
+    /// Also pushes each round's keys and versions to the edge through `api`.
+    pub fn with_invalidator(mut self, api: Arc<dyn EdgeInvalidator>) -> KvSync {
+        self.invalidator = Some(api);
+        self
+    }
+
+    /// One pass over the due outbox entries. Returns how many were written
+    /// to KV.
     pub async fn round(&self) -> usize {
         let due = match self.db.claim_outbox(BATCH).await {
             Ok(due) => due,
@@ -413,27 +487,48 @@ impl KvSync {
                 return 0;
             }
         };
-        let mut synced = 0;
-        for (key, enqueued_at) in due {
-            match self.sync_one(&key).await {
-                Ok(()) => {
-                    synced += 1;
-                    if let Err(e) = self.db.finish_outbox(&key, enqueued_at).await {
-                        // Harmless: the entry is retried and rewrites the same value.
-                        self.metrics.db_error(DbOp::Kv);
-                        tracing::warn!(error = %e, %key, "could not clear a KV outbox entry");
-                    }
-                }
+        let mut written: Vec<OutboxEntry> = Vec::new();
+        for entry in due {
+            match self.sync_one(&entry.key, entry.version).await {
+                Ok(()) => written.push(entry),
                 Err(e) => {
                     self.metrics.kv_errors.inc();
-                    tracing::warn!(error = %e, %key, "KV sync failed; will retry");
+                    tracing::warn!(error = %e, key = %entry.key, "KV sync failed; will retry");
                 }
+            }
+        }
+        let synced = written.len();
+        if let Some(edge) = &self.invalidator
+            && !written.is_empty()
+        {
+            let batch = InvalidationBatch {
+                keys: written
+                    .iter()
+                    .map(|e| Invalidation(e.key.clone(), e.version as u64))
+                    .collect(),
+            };
+            match edge.push(&batch).await {
+                Ok(()) => self.metrics.edge_invalidations.add(batch.keys.len() as u64),
+                Err(e) => {
+                    // The entries stay queued: their records are written
+                    // again and pushed with the next attempt.
+                    self.metrics.edge_invalidation_errors.inc();
+                    tracing::warn!(error = %e, keys = batch.keys.len(), "edge invalidation failed; will retry");
+                    return synced;
+                }
+            }
+        }
+        for entry in &written {
+            if let Err(e) = self.db.finish_outbox(&entry.key, entry.enqueued_at).await {
+                // Harmless: the entry is retried and rewrites the same value.
+                self.metrics.db_error(DbOp::Kv);
+                tracing::warn!(error = %e, key = %entry.key, "could not clear a KV outbox entry");
             }
         }
         synced
     }
 
-    async fn sync_one(&self, key: &str) -> Result<(), KvError> {
+    async fn sync_one(&self, key: &str, version: i64) -> Result<(), KvError> {
         let json = match KvKey::parse(key) {
             Some(KvKey::Link { host: None, code }) => self.link_json(code, None).await?,
             Some(KvKey::Link {
@@ -443,11 +538,12 @@ impl KvSync {
                 Some(id) => self.link_json(code, Some(id)).await?,
                 None => None,
             },
-            Some(KvKey::Host(host)) => return self.sync_host(key, host).await,
+            Some(KvKey::Host(host)) => return self.sync_host(key, host, version).await,
             // Not a key relink writes (found by reconciliation): remove it.
             None => None,
         };
-        self.write(key, json).await
+        self.write(key, json.map(|j| versioned(&j, version as u64)))
+            .await
     }
 
     /// PUTs `json` at `key`, or DELETEs the key when there is none.
@@ -486,7 +582,7 @@ impl KvSync {
     }
 
     /// A domain's `host:` record and custom hostname.
-    async fn sync_host(&self, key: &str, host: &str) -> Result<(), KvError> {
+    async fn sync_host(&self, key: &str, host: &str, version: i64) -> Result<(), KvError> {
         let domain = self
             .db
             .verified_domain(host)
@@ -502,7 +598,8 @@ impl KvSync {
                 }
                 let json = serde_json::to_string(&EdgeDomain::publish(id, settings))
                     .map_err(|e| KvError(format!("encoding {key}: {e}")))?;
-                self.write(key, Some(json)).await
+                self.write(key, Some(versioned(&json, version as u64)))
+                    .await
             }
             None => {
                 self.write(key, None).await?;
