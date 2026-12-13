@@ -7,7 +7,9 @@ main = "build/index.js"
 compatibility_date = "2025-09-01"
 
 [build]
-command = "worker-build --release"
+# The size-optimised `edge` profile, then wasm-opt -Oz (Cargo.toml).
+# CI holds the result to the budget in check-bundle.sh.
+command = "worker-build --profile edge"
 
 [[kv_namespaces]]
 binding = "LINKS"

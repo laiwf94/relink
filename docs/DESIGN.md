@@ -1624,6 +1624,51 @@ clicks and unique visitors are counted exactly, the two messages that can
 never be delivered are dropped, and the instances' `relink_edge_clicks_total`
 sum to 1,500.
 
+### Bundle size
+
+The Worker is built with `worker-build --profile edge` (the `[build]`
+command in `wrangler.toml`). The workspace's `edge` cargo profile is the
+release profile at `opt-level = "s"`, and worker-build then runs wasm-opt
+`-Oz` over the wasm-bindgen output (`[package.metadata.wasm-pack.profile.custom]`
+in the crate's `Cargo.toml`), keeping the name section so a panic in the
+logs names its function. The gzipped wasm is what Cloudflare's upload limit
+counts and the raw wasm is what every new isolate compiles before its first
+request, so both are worth keeping small; the request work itself is a few
+microseconds of rules, URL checks and HMACs.
+
+Measured on the Worker at this commit (gzip -9), and with the same
+`relink-core` code compiled to wasm32-wasip1 and run under Node 22 for the
+CPU cost:
+
+| Build | wasm | gzipped | Rules, 64 conditions | Parse and compile 64 rules | Normalise a URL | Mint a click id |
+|---|---|---|---|---|---|---|
+| opt-level 3, wasm-opt `-O` (before) | 941,230 | 329,395 | 1.66 µs | 29.7 µs | 0.58 µs | 1.01 µs |
+| opt-level 3, no wasm-opt | 1,090,091 | 340,289 | | | | |
+| opt-level "s", wasm-opt `-Oz` (now) | 921,541 | 305,683 | 1.72 µs | 35.3 µs | 0.74 µs | 1.10 µs |
+| opt-level "z", wasm-opt `-Oz` | 901,363 | 299,778 | 2.42 µs | 44.1 µs | 1.44 µs | 1.61 µs |
+
+"s" saves 23.7 KB gzipped (7.2%) for 4% to 27% more CPU on the request
+path; "z" would save 5.9 KB more but run up to 2.5 times slower, and fat
+LTO saves nothing over thin here. wasm-opt `-O3` instead of `-Oz` is 0.9 KB
+smaller gzipped and 0.8 KB larger raw. Dropping the name section would save
+another 25 KB gzipped at the cost of anonymous stack traces; that, and
+moving the edge's JSON off serde_json and its URL checks off the `url` and
+`idna` crates (50 KB of the 584 KB code section is the `url` crate alone), is
+the week 47 work towards the 250 KB target in ROADMAP.md.
+
+CI builds the Worker the same way and runs `crates/relink-edge/check-bundle.sh`,
+which fails when the gzipped wasm exceeds 310,000 bytes, the raw wasm
+935,000 or the gzipped JavaScript glue 9,000 (today 305,683, 921,541 and
+7,645). The budgets are ceilings a little above the current bundle, not
+targets: a change that grows the bundle past one raises it in the same
+commit and says why, so growth is always a decision someone wrote down. A
+build that skipped wasm-opt is about 11% larger gzipped and fails too.
+`crates/relink-edge/tests/bundle_budget.rs` checks that the script passes a
+bundle within every budget and fails one over any single budget, measures
+compressible output gzipped, treats a missing or empty build as an error,
+and that `wrangler.toml`, the cargo profile, the wasm-opt setting and the CI
+step agree.
+
 ## Analytics
 
 A redirect computes the click's dimensions and a visitor fingerprint, then

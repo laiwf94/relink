@@ -517,8 +517,10 @@ server on the same machine (`examples/loadtest.sh`):
 
 The edge row measures the local simulator (workerd behind wrangler's dev
 proxy, simulated KV), not Cloudflare's network; it shows the Worker runs, not
-how fast it is in production. The Worker bundle is 408 KB of wasm, 143 KB
-gzipped.
+how fast it is in production. The Worker bundle, built size-optimised with
+wasm-opt, is 921,541 bytes of wasm, 305,683 gzipped; CI fails a change that
+takes it past its budget (`crates/relink-edge/check-bundle.sh`, docs/DESIGN.md
+"Bundle size").
 
 Click limits under concurrency: three origin instances, 180,000 requests for
 a 100,000-click link, served exactly 100,000. With one instance killed by

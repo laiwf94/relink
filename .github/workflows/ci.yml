@@ -83,11 +83,13 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: worker-build@0.8.7
-      - name: Worker bundle size
+      # The size-optimised `edge` profile and wasm-opt -Oz, as wrangler
+      # builds it for a deployment; the budgets are in check-bundle.sh.
+      - name: Worker bundle size budget
         working-directory: crates/relink-edge
         run: |
-          worker-build --release
-          echo "wasm bytes: $(wc -c < build/index_bg.wasm), gzipped: $(gzip -9 -c build/index_bg.wasm | wc -c)"
+          worker-build --profile edge
+          ./check-bundle.sh
 
   fuzz:
     runs-on: ubuntu-latest

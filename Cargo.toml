@@ -24,6 +24,17 @@ lto = "thin"
 [profile.bench]
 debug = false
 
+# The edge Worker (`worker-build --profile edge`, see crates/relink-edge).
+# Optimised for size: the gzipped wasm is the upload Cloudflare limits and
+# the module every isolate compiles before its first request. Against
+# opt-level 3 it is 7% smaller gzipped, while the edge's request work (rules,
+# URL checks, HMACs) runs 4% to 27% slower, a few hundred nanoseconds; "z"
+# would save 2% more for up to 2.5 times the CPU (docs/DESIGN.md, "Bundle
+# size").
+[profile.edge]
+inherits = "release"
+opt-level = "s"
+
 # Argon2 is memory-hard on purpose: unoptimised, one password hash in the
 # test suite takes seconds instead of tens of milliseconds.
 [profile.dev.package.argon2]

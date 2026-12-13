@@ -62,11 +62,10 @@ KEY=$("$BIN" create-key alice | sed -n 's/.*key=\(rlk_[0-9a-f]*\).*/\1/p')
 wait_for "$ORIGIN/healthz"
 
 echo "== 2. Edge: build the Worker and start wrangler dev (local only)"
-(cd "$EDGE_DIR" && worker-build --release >/dev/null 2>&1)
+(cd "$EDGE_DIR" && worker-build --profile edge >/dev/null 2>&1)
 printf 'COOKIE_KEY=%s\nEDGE_TOKEN=%s\n' "$COOKIE_KEY" "$EDGE_TOKEN" > "$EDGE_DIR/.dev.vars"
 rm -rf "$EDGE_DIR/.wrangler"
-WASM="$EDGE_DIR/build/index_bg.wasm"
-echo "   wasm: $(wc -c < "$WASM" | tr -d ' ') bytes, $(gzip -9 -c "$WASM" | wc -c | tr -d ' ') gzipped"
+"$EDGE_DIR/check-bundle.sh" | sed 's/^/   /'
 
 api POST /v1/links '{"url":"https://example.com/docs","alias":"guide"}' >/dev/null
 api POST /v1/links '{"alias":"pricing","destinations":[{"url":"https://example.com/a"},{"url":"https://example.com/b"}]}' >/dev/null

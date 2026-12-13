@@ -10,6 +10,13 @@ publish = false
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+# worker-build runs wasm-opt over the bindgen output with these passes,
+# keeping the name section so panics name their function. The profile is
+# `custom` because the Worker builds with the workspace's `edge` cargo
+# profile (`worker-build --profile edge`).
+[package.metadata.wasm-pack.profile.custom]
+wasm-opt = ["-Oz"]
+
 [dependencies]
 relink-core = { path = "../relink-core" }
 serde = { workspace = true }
