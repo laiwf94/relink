@@ -1669,6 +1669,39 @@ compressible output gzipped, treats a missing or empty build as an error,
 and that `wrangler.toml`, the cargo profile, the wasm-opt setting and the CI
 step agree.
 
+### End to end
+
+`crates/relink-server/tests/edge_walk.rs` walks the week on two
+instances sharing one database, with an edge assembled from the Worker's
+own parts the way `worker.rs` wires them: a colo copy of KV that only
+catches up when the test says, the `Hub` behind an HTTP endpoint the
+origins push every KV round to, an isolate's `View` asked inline or in the
+background as the Worker asks it, one `ClickCounter` per limited link
+spending leases from the origins' lease endpoints over HTTP and saving its
+balance in storage that outlives it, and a click queue fed one message per
+click and drained by `ingest::deliver`.
+
+- Rules, app targets and a protected link's interstitial and grant are
+  answered at the edge, each identical to either instance's answer; the
+  form alone goes to the origin.
+- A link with a click limit of 40 and a rule, visited in turn at the edge
+  and at each instance until every one of them refuses, served exactly
+  40 (14 at the edge, 13 at each instance) while its counter was evicted
+  every fourth edge visit and the isolate every tenth, and the edge then
+  answered with the origin's own limit page without asking the origin.
+- With the colo still holding the old records, a delete at one instance and
+  a takedown at the other stopped being served at the edge after about
+  1.0 s (the outbox's poll, the push and the isolate's next question); a
+  new isolate asked before serving and refused both too. Once the colo
+  caught up the tombstone was answered at the edge with the origin's page.
+- The queue, filled by four isolates since evicted, was delivered in groups
+  of seven to both instances with every third answer lost after counting:
+  every edge click was counted once, and each link's total equals the
+  redirects visitors were given, at the edge or the origin.
+
+A version of the test whose hub never answers fails at the 5 s mark with
+both links still redirecting at the edge.
+
 ## Analytics
 
 A redirect computes the click's dimensions and a visitor fingerprint, then

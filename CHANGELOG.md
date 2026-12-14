@@ -5,6 +5,88 @@ issue has the details of every task.
 
 ## Unreleased
 
+### Week 7 (2026-12-14 to 2026-12-20): every link feature at the edge, with exact limits and fast invalidation (#28)
+
+Added:
+
+- **Click limits at the edge** (`relink-edge/src/counter.rs`). One
+  Durable Object per click-limited link (`ClickCounterObject`, binding
+  `COUNTERS`) reserves click leases from the origin's store through new
+  `POST /v1/edge/leases` and `POST /v1/edge/leases/release`, with the
+  grant rule the origin's limiter uses, now shared as
+  `relink_core::lease`. Origin and edge together never serve more than
+  `max_clicks`. The balance is saved before each admitted click, so it
+  survives eviction, and unspent clicks go back after 10 idle minutes or
+  when the limit changes. At the limit the edge answers with the origin's
+  410 page; a counter that cannot answer sends the visit to the origin.
+- **Protected links, rules and app targets at the edge**
+  (`relink-edge/src/logic.rs`). Protected links are published without
+  their password hash, with a tag their grants are signed over; the edge
+  shows the password or consent page itself and redirects a visitor whose
+  grant verifies, while the form goes to the origin. Rules, app targets
+  and previews run on the same `relink-core` code as at the origin.
+- **Edge clicks through a queue** (`relink-edge/src/ingest.rs`, migration
+  0033). Each edge click is one message on the `CLICKS` queue, so it
+  survives the isolate; the same Worker consumes the queue and posts each
+  group to `POST /v1/edge/clicks` under a batch id derived from its
+  message ids, which the origin counts once (a repeat is answered 202
+  with `duplicate`). A refused click is split out rather than holding
+  back its batch.
+- **Versioned records and push invalidation**
+  (`relink-edge/src/invalidate.rs`, migration 0034). Every KV record
+  leads with a version from the `kv_record_version` sequence, and with
+  `RELINK_EDGE_INVALIDATE_URL` each sync round pushes the keys and
+  versions it wrote to the Worker's `POST /.relink/invalidate`. One
+  Durable Object hub (`InvalidationHubObject`, binding `INVALIDATIONS`)
+  numbers and keeps them for five minutes; each isolate asks it once a
+  second, and before serving when its view is over 3 s old, and sends a
+  request for a record older than what it heard of to the origin. A
+  delete or takedown stops being served at the edge in about a second,
+  however stale KV is.
+- **Differential test** (`relink-edge/tests/differential.rs`). One
+  fixed-seed corpus of 10,000 links and 10,000 requests across four
+  domains, answered by the origin and the edge, which must agree on every
+  answer up to their own random draws; every outcome and status appears
+  at least 10 times, and at least 80% of requests (9,059 when it landed)
+  are answered at the edge.
+- **Bundle size budget** (`relink-edge/check-bundle.sh`). The Worker is
+  built with the `edge` profile (`opt-level = "s"`) and wasm-opt `-Oz`:
+  305,683 bytes of gzipped wasm, from 329,395. CI fails past 310,000
+  bytes gzipped, 935,000 raw or 9,000 of gzipped JavaScript glue.
+- **End to end.** `tests/edge_walk.rs` walks the week on two instances
+  and an edge built from the Worker's own parts: a lagging colo copy of
+  KV, the hub the instances push to over HTTP, a counter per limited link
+  leasing over HTTP, and the click queue:
+  - rules, app targets, a protected link's page and its grant answered at
+    the edge exactly as at either instance
+  - a link limited to 40 clicks, spent in turn at the edge and at both
+    instances with its counter and isolate evicted on the way: exactly 40
+    served, then the origin's limit page at the edge
+  - a delete and a takedown at the instances refused at the edge in about
+    1.0 s while the colo still held the old records, and by a new isolate
+    before it served anything; the tombstone served at the edge once KV
+    caught up
+  - the queue from isolates since evicted delivered with answers lost:
+    every click counted once, each link's total what visitors were given
+
+  `examples/demo.sh` has a new step 11 showing a counter's lease and its
+  hand-back sharing a limit exactly with the origin, and a queued click
+  batch delivered twice and counted once.
+
+Changed:
+
+- `serde_json` 1.0.157, for RUSTSEC-2026-0649 and RUSTSEC-2026-0650 (#105).
+
+Fixed:
+
+- Flaky test: the schedule outage test could leave two schedules pending
+  while its connection opened (#104).
+
+Not yet done (the issue says what is left):
+
+- The gzipped Worker is 306 KB, over the 250 KB target in ROADMAP.md;
+  week 47 (#47) owns that target.
+
 ### Week 6 (2026-12-07 to 2026-12-13): reputation feeds, lookalikes, redirect chains, reports and takedowns, probation and click fraud (#27)
 
 Added:

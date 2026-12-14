@@ -17,9 +17,13 @@
 # blocklist feed served from loopback refusing a destination and a redirect
 # chain, a lookalike of a protected brand counted, and abuse reports behind
 # a proof of work, one taking a listed link down at once and one going to
-# the moderation queue for a takedown and a restore, then stops Postgres to
-# show redirects still being served from memory while writes fail cleanly,
-# and finally restarts Postgres to show recovery.
+# the moderation queue for a takedown and a restore, then the origin's side
+# of the edge: a click-limited link whose clicks the edge's counter leases
+# from the origin and hands back, served exactly to its limit between them,
+# and a queued click batch delivered twice and counted once, then stops
+# Postgres to show redirects still being served from memory while writes
+# fail cleanly, and finally restarts Postgres to show recovery. The Worker
+# itself runs in examples/edge-local.sh.
 #
 # Needs: docker, cargo, curl, python3. Uses ports 18080, 19090 and 55432 by
 # default (RELINK_DEMO_PORT, RELINK_DEMO_ADMIN_PORT, RELINK_DEMO_PG_PORT),
@@ -73,6 +77,9 @@ export RELINK_REPUTATION_REFRESH_S=2
 export RELINK_LOOKALIKE_BRANDS=paypal.com
 export RELINK_MODERATION_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
 export RELINK_ABUSE_POW_BITS=16
+# Step 11 plays the Worker's counter object and queue consumer, which reach
+# the origin with this token.
+export RELINK_EDGE_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
 
 cleanup() {
   [ -n "$RELINK_PID" ] && kill "$RELINK_PID" 2>/dev/null && wait "$RELINK_PID" 2>/dev/null || true
@@ -123,6 +130,10 @@ for n in itertools.count():
 print(json.dumps({"url": sys.argv[1], "category": sys.argv[2], "challenge": c["challenge"], "nonce": str(n)}))' "$1" "$2" |
     curl -sS -o /dev/null -w '%{http_code}' "$URL/v1/abuse/reports" -H 'Content-Type: application/json' \
       -H "X-Forwarded-For: ${3:-198.51.100.1}" --data-binary @-
+}
+as_edge() { # path json -> the origin's answer to the Worker
+  curl -sS "$URL$1" -H "Authorization: Bearer $RELINK_EDGE_TOKEN" -H 'Content-Type: application/json' \
+    -d "$2" -w ' (HTTP %{http_code})'
 }
 wait_for() { # url
   for _ in $(seq 1 100); do curl -fsS -o /dev/null "$1" 2>/dev/null && return 0; sleep 0.2; done
@@ -455,7 +466,28 @@ sleep 0.2
 echo "   ben restores it -> $(follow winter)"
 echo "   bob's key on the queue -> HTTP $(KEY=$BOB status GET /v1/moderation/cases)"
 
-echo "== 11. Stop Postgres"
+echo "== 11. The edge: click leases and queued clicks"
+api POST /v1/links '{"url":"https://example.com/drop","alias":"drop","max_clicks":24}' >/dev/null
+DROP_ID=$("$BIN" kv-record drop | field "['id']")
+echo "   drop (link $DROP_ID) takes 24 clicks; the edge's counter object for it leases some:"
+echo "     $(as_edge /v1/edge/leases "{\"link_id\":$DROP_ID,\"max_lease\":100}")"
+echo "   it spends 2 at the edge, goes idle and hands the rest back:"
+echo "     $(as_edge /v1/edge/leases/release "{\"link_id\":$DROP_ID,\"clicks\":1}" | sed "s/^ *//")"
+SERVED=0
+while [ "$SERVED" -lt 30 ] && [ "$(follow drop | cut -d' ' -f1)" = 302 ]; do SERVED=$((SERVED + 1)); done
+echo "   the origin serves the other $SERVED, then -> $(follow drop)"
+DAY=$(( $(date +%s) / 86400 ))
+BATCH=$(python3 -c 'import json, sys
+click = lambda fp: {"link_id": int(sys.argv[1]), "day": int(sys.argv[2]), "country": "NZ",
+                    "device": "mobile", "referrer": None, "fingerprint": fp * 32}
+print(json.dumps({"id": "7" * 32, "clicks": [click("a"), click("b")]}))' "$DROP_ID" "$DAY")
+echo "   the queue consumer delivers the edge's 2 clicks as batch 777...7:"
+echo "     $(as_edge /v1/edge/clicks "$BATCH")"
+echo "   the queue delivers it again (at least once) -> $(as_edge /v1/edge/clicks "$BATCH")"
+for _ in $(seq 1 40); do [ "$(api GET /v1/links/drop/stats | field "['total_clicks']")" = 24 ] && break; sleep 0.1; done
+echo "   drop total_clicks: $(api GET /v1/links/drop/stats | field "['total_clicks']") (2 at the edge, $SERVED at the origin)"
+
+echo "== 12. Stop Postgres"
 docker stop "$PG_NAME" >/dev/null
 echo "   $RANDOM_CODE          -> $(follow "$RANDOM_CODE")   (served from memory)"
 echo "   summer-sale      -> $(follow summer-sale)"
@@ -464,7 +496,7 @@ echo "   create link      -> HTTP $(status POST /v1/links '{"url":"https://examp
 echo "   not cached       -> $(follow never-seen)"
 echo "   readyz           -> $(curl -sS "$URL/readyz")"
 
-echo "== 12. Start Postgres again"
+echo "== 13. Start Postgres again"
 docker start "$PG_NAME" >/dev/null
 for _ in $(seq 1 60); do docker exec "$PG_NAME" pg_isready -U postgres >/dev/null 2>&1 && break; sleep 0.5; done
 for _ in $(seq 1 40); do [ "$(status POST /v1/links '{"url":"https://example.com/new"}')" = 201 ] && break; sleep 0.5; done
