@@ -104,6 +104,8 @@ fn app(rt: &tokio::runtime::Runtime) -> Arc<App> {
             kv_outbox: false,
             public_base_url: cfg.public_base_url.clone(),
             velocity: cfg.velocity,
+            replicas: Vec::new(),
+            replica_api_reads: false,
         },
     );
     let mut ruled = link("ruled", 1);

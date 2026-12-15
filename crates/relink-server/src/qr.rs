@@ -97,7 +97,7 @@ pub async fn link_qr(
     let (ec, render) = options(&q)?;
     let format = q.format.unwrap_or_default();
     let domain = domain_param(q.domain);
-    let link = app.db.tenant(ws.id).link(&code, domain.as_deref()).await?;
+    let link = ws.tenant(&app.db).link(&code, domain.as_deref()).await?;
     let view = LinkView::new(&link, &app.cfg.public_base_url);
     let (content_type, body) = draw(&view.short_url, format, ec, &render)?;
     let ext = match format {

@@ -126,6 +126,8 @@
 //! | `RELINK_DB_MAX_CONNECTIONS` | `16` | Pool size for the API and background work |
 //! | `RELINK_DB_LOOKUP_CONNECTIONS` | `8` | Separate pool for redirect lookups by code, which runs as the lookup-only role `relink_redirect` |
 //! | `RELINK_DB_TIMEOUT_MS` | `2000` | Bound on every query, including waiting for a connection |
+//! | `RELINK_DATABASE_REPLICA_URLS` | unset | Read replicas of the database, comma-separated `postgres://` URLs (up to 16): redirect lookups on a cache miss go to one that has replayed the link's last change, else to the primary; each gets pools sized as the two above |
+//! | `RELINK_REPLICA_API_READS` | `false` | API reads of links, tags and folders may use the replicas too, each caller held to its own writes; writes answer with `Relink-Read-After`, which a client sends back to keep that across instances |
 //! | `RELINK_REDIRECT_MAX_AGE_S` | `0` | `Cache-Control: max-age` for redirects that never vary |
 //! | `RELINK_SHUTDOWN_TIMEOUT_S` | `10` | One budget for the whole shutdown: draining requests, flushing clicks, returning leases |
 //! | `RELINK_EDGE_TOKEN` | unset | Shared secret (32+ characters) the edge worker uses for `POST /v1/edge/clicks` and its click counters for `POST /v1/edge/leases`; unset disables those endpoints |

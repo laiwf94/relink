@@ -38,11 +38,18 @@ use crate::util::BoxFuture;
 /// [`link_key`]: crate::store::link_key
 pub trait LinkSource: Send + Sync {
     fn load<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Link>, DbError>>;
+
+    /// The link was invalidated: the next load must see the change.
+    fn changed(&self, _key: &str) {}
 }
 
 impl LinkSource for Db {
     fn load<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Link>, DbError>> {
-        Box::pin(async move { Ok(self.link_by_key(key).await?.map(|s| s.link)) })
+        Box::pin(async move { Ok(self.link_for_redirect(key).await?.map(|s| s.link)) })
+    }
+
+    fn changed(&self, key: &str) {
+        self.link_changed(key);
     }
 }
 
@@ -255,6 +262,7 @@ impl Resolver {
     /// Drops the cached entry for a changed link.
     pub fn invalidate(&self, code: &str) {
         self.metrics.invalidations.inc();
+        self.source.changed(code);
         self.cache.invalidate(code);
     }
 }

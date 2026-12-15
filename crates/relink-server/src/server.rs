@@ -401,6 +401,15 @@ pub fn open_db(cfg: &Config) -> Result<Db, String> {
             kv_outbox: cfg.kv.is_some(),
             public_base_url: cfg.public_base_url.clone(),
             velocity: cfg.velocity,
+            replicas: cfg
+                .database_replica_urls
+                .iter()
+                .map(|u| PgConnectOptions::from_str(u))
+                .collect::<Result<_, _>>()
+                .map_err(|_| {
+                    "RELINK_DATABASE_REPLICA_URLS has an invalid postgres:// URL".to_owned()
+                })?,
+            replica_api_reads: cfg.replica_api_reads,
         },
     ))
 }
@@ -745,6 +754,9 @@ async fn listen_for_changes(app: Arc<App>, mut stop: watch::Receiver<bool>) {
         };
         wait = Duration::from_millis(200);
         app.resolver.cache().bump_epoch();
+        // Reloads of those entries must not come from a replica that has
+        // not replayed the changes either.
+        app.db.all_links_changed();
         app.limiter.forget_exhausted();
         // Domain and challenge changes may have been missed too.
         domains::spawn_reload(app.clone());

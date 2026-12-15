@@ -305,6 +305,8 @@ pub async fn request_context(
         .filter(|v| valid_request_id(v))
         .map_or_else(new_request_id, str::to_owned);
     req.extensions_mut().insert(RequestId(id.clone()));
+    let caller = CallerSlot::default();
+    req.extensions_mut().insert(caller.clone());
     let method = req.method().clone();
     // Invitation links carry their token in the path; it is never logged.
     let path = crate::invite::loggable_path(req.uri().path()).into_owned();
@@ -316,6 +318,27 @@ pub async fn request_context(
         let span = tracing::debug_span!("request", request_id = %id);
         next.run(req).instrument(span).await
     };
+    // Whatever the outcome, a request that may have written holds its
+    // caller's later reads to what it wrote (docs/DESIGN.md, "Read
+    // replicas"). Failed requests too: a timeout can follow a commit.
+    if !method.is_safe()
+        && let Some(session) = caller.0.get()
+    {
+        match app.db.session_wrote(session).await {
+            Ok(Some(lsn)) => {
+                if let Ok(v) = HeaderValue::from_str(&lsn.to_string()) {
+                    resp.headers_mut().insert(READ_AFTER_HEADER, v);
+                }
+            }
+            Ok(None) => {}
+            // Without the primary's position, API reads for this caller
+            // would have nothing to wait for; hold them to the primary.
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot read the primary's log position after a write");
+                app.db.session_seen(session, crate::store::Lsn::PRIMARY);
+            }
+        }
+    }
     let mut info = resp.extensions_mut().remove::<ErrorInfo>();
     if info.is_none() && (is_api || resp.status() == StatusCode::METHOD_NOT_ALLOWED) {
         // Rejections produced by axum itself (wrong method, undecodable path)
@@ -416,6 +439,33 @@ pub fn client_addr(app: &App, parts: &Parts) -> IpAddr {
 /// or else a session cookie (see [`crate::session`]).
 pub struct Authed(pub Principal);
 
+/// Response header with the primary's log position after a write, and
+/// request header with which a client holds its reads to it on any
+/// instance (docs/DESIGN.md, "Read replicas").
+pub const READ_AFTER_HEADER: &str = "relink-read-after";
+
+/// Who made an API request, as [`crate::audit::Via`] prints it, filled
+/// in by [`Authed`] for [`request_context`] to record writes against.
+#[derive(Clone, Default)]
+pub struct CallerSlot(Arc<std::sync::OnceLock<String>>);
+
+/// Records the caller for [`request_context`], and holds its reads to a
+/// position it names in `Relink-Read-After`.
+fn note_caller(parts: &Parts, app: &App, principal: &Principal) {
+    let session = crate::audit::Actor::from(principal).via.to_string();
+    if let Some(lsn) = parts
+        .headers
+        .get(READ_AFTER_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(crate::store::Lsn::parse)
+    {
+        app.db.session_seen(&session, lsn);
+    }
+    if let Some(slot) = parts.extensions.get::<CallerSlot>() {
+        let _ = slot.0.set(session);
+    }
+}
+
 impl FromRequestParts<Arc<App>> for Authed {
     type Rejection = ApiError;
 
@@ -427,7 +477,9 @@ impl FromRequestParts<Arc<App>> for Authed {
         if header.is_none()
             && let Some(token) = session::read_cookie(&parts.headers, session::SESSION_COOKIE)
         {
-            return session_principal(parts, app, token).await.map(Authed);
+            let principal = session_principal(parts, app, token).await?;
+            note_caller(parts, app, &principal);
+            return Ok(Authed(principal));
         }
         let client = client_addr(app, parts);
         let principal = app
@@ -441,6 +493,7 @@ impl FromRequestParts<Arc<App>> for Authed {
                 wait.as_secs_f64().ceil().max(1.0) as u64
             ));
         }
+        note_caller(parts, app, &principal);
         Ok(Authed(principal))
     }
 }
@@ -1211,9 +1264,8 @@ pub async fn list_links(
     };
     let filter = q.filter()?;
     // One extra row tells whether another page exists.
-    let mut links = app
-        .db
-        .tenant(ws.id)
+    let mut links = ws
+        .tenant(&app.db)
         .list_links(&filter, before, i64::from(limit) + 1)
         .await?;
     let next_cursor = if links.len() > limit as usize {
@@ -1247,7 +1299,7 @@ pub async fn list_tags(
     State(app): State<Arc<App>>,
     ws: Allowed<LinksRead>,
 ) -> Result<Response, ApiError> {
-    let tags = app.db.tenant(ws.id).list_tags().await?;
+    let tags = ws.tenant(&app.db).list_tags().await?;
     Ok(json(StatusCode::OK, &TagList { tags }))
 }
 
@@ -1256,7 +1308,7 @@ pub async fn list_folders(
     State(app): State<Arc<App>>,
     ws: Allowed<LinksRead>,
 ) -> Result<Response, ApiError> {
-    let folders = app.db.tenant(ws.id).list_folders().await?;
+    let folders = ws.tenant(&app.db).list_folders().await?;
     Ok(json(StatusCode::OK, &FolderList { folders }))
 }
 
@@ -1267,7 +1319,7 @@ pub async fn get_link(
     StrictQuery(q): StrictQuery<DomainQuery>,
 ) -> Result<Response, ApiError> {
     let domain = domain_param(q.domain);
-    let link = app.db.tenant(ws.id).link(&code, domain.as_deref()).await?;
+    let link = ws.tenant(&app.db).link(&code, domain.as_deref()).await?;
     Ok(json(
         StatusCode::OK,
         &LinkView::new(&link, &app.cfg.public_base_url),
@@ -1465,7 +1517,7 @@ pub async fn link_live(
         Some(_) => return Err(ApiError::invalid("include_bots must be true or false")),
     };
     let domain = domain_param(q.domain);
-    let link = app.db.tenant(ws.id).link(&code, domain.as_deref()).await?;
+    let link = ws.tenant(&app.db).link(&code, domain.as_deref()).await?;
     let stream = app.live.subscribe(ws.id, link.link.id).map_err(|r| {
         app.metrics.live_refused.inc();
         match r {

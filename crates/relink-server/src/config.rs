@@ -23,6 +23,9 @@ use crate::reputation::{self, ChainFollow, RecheckConfig, ReputationConfig};
 use crate::tls::TlsConfig;
 use crate::trust::TrustedProxies;
 use crate::util::hex_decode;
+
+/// Most read replicas `RELINK_DATABASE_REPLICA_URLS` may name.
+pub const MAX_REPLICAS: usize = 16;
 use crate::velocity::VelocityConfig;
 use relink_core::lookalike::BrandList;
 use relink_core::model::AbuseCategory;
@@ -129,6 +132,11 @@ pub const MAX_HOURLY_RETENTION_DAYS: u32 = 3_660;
 #[derive(Clone)]
 pub struct Config {
     pub database_url: String,
+    /// Read replicas of `database_url` (`RELINK_DATABASE_REPLICA_URLS`,
+    /// comma-separated), for redirect lookups on a cache miss.
+    pub database_replica_urls: Vec<String>,
+    /// API reads may use the replicas too (`RELINK_REPLICA_API_READS`).
+    pub replica_api_reads: bool,
     pub addr: SocketAddr,
     pub admin_addr: SocketAddr,
     pub public_base_url: String,
@@ -213,6 +221,11 @@ impl fmt::Debug for Config {
         // Secrets are never printed.
         f.debug_struct("Config")
             .field("database_url", &"<redacted>")
+            .field(
+                "database_replica_urls",
+                &vec!["<redacted>"; self.database_replica_urls.len()],
+            )
+            .field("replica_api_reads", &self.replica_api_reads)
             .field("addr", &self.addr)
             .field("admin_addr", &self.admin_addr)
             .field("public_base_url", &self.public_base_url)
@@ -353,6 +366,32 @@ impl Config {
         let database_url = v
             .raw("RELINK_DATABASE_URL")
             .ok_or("RELINK_DATABASE_URL is required (postgres://user:pass@host/db)")?;
+        let database_replica_urls: Vec<String> = v
+            .raw("RELINK_DATABASE_REPLICA_URLS")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if database_replica_urls.len() > MAX_REPLICAS {
+            return Err(format!(
+                "RELINK_DATABASE_REPLICA_URLS: at most {MAX_REPLICAS} replicas"
+            ));
+        }
+        if let Some(bad) = database_replica_urls.iter().position(|u| {
+            !(u.starts_with("postgres://") || u.starts_with("postgresql://"))
+                || sqlx::postgres::PgConnectOptions::from_str(u).is_err()
+        }) {
+            return Err(format!(
+                "RELINK_DATABASE_REPLICA_URLS: entry {} is not a valid postgres:// URL",
+                bad + 1
+            ));
+        }
+        let replica_api_reads = v.bool("RELINK_REPLICA_API_READS", false)?;
+        if replica_api_reads && database_replica_urls.is_empty() {
+            return Err("RELINK_REPLICA_API_READS needs RELINK_DATABASE_REPLICA_URLS".into());
+        }
         let public_base_url = v
             .raw("RELINK_PUBLIC_BASE_URL")
             .unwrap_or_else(|| "http://localhost:8080".into())
@@ -596,6 +635,8 @@ impl Config {
         let ttl = v.millis("RELINK_CACHE_TTL_MS", 30_000, 0, 86_400_000)?;
         let cfg = Config {
             database_url,
+            database_replica_urls,
+            replica_api_reads,
             addr: v.addr("RELINK_ADDR", "0.0.0.0:8080")?,
             admin_addr: v.addr("RELINK_ADMIN_ADDR", "127.0.0.1:9090")?,
             public_base_url,
@@ -849,6 +890,41 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         Config::from_vars(&move |k| map.get(k).cloned())
+    }
+
+    #[test]
+    fn read_replicas() {
+        let base = ("RELINK_DATABASE_URL", "postgres://x/y");
+        let c = from(&[base]).unwrap();
+        assert!(c.database_replica_urls.is_empty());
+        assert!(!c.replica_api_reads);
+        let c = from(&[
+            base,
+            (
+                "RELINK_DATABASE_REPLICA_URLS",
+                " postgres://u:secret@r1/y , ,postgres://r2/y",
+            ),
+            ("RELINK_REPLICA_API_READS", "true"),
+        ])
+        .unwrap();
+        assert_eq!(
+            c.database_replica_urls,
+            ["postgres://u:secret@r1/y", "postgres://r2/y"]
+        );
+        assert!(c.replica_api_reads);
+        let printed = format!("{c:?}");
+        assert!(!printed.contains("secret") && printed.contains("replica_api_reads: true"));
+        let err = from(&[
+            base,
+            ("RELINK_DATABASE_REPLICA_URLS", "postgres://r1/y,mysql://r2"),
+        ])
+        .unwrap_err();
+        assert!(err.contains("entry 2"), "{err}");
+        let err = from(&[base, ("RELINK_REPLICA_API_READS", "true")]).unwrap_err();
+        assert!(err.contains("needs RELINK_DATABASE_REPLICA_URLS"), "{err}");
+        let many = vec!["postgres://r/y"; MAX_REPLICAS + 1].join(",");
+        let err = from(&[base, ("RELINK_DATABASE_REPLICA_URLS", &many)]).unwrap_err();
+        assert!(err.contains("at most"), "{err}");
     }
 
     #[test]

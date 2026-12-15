@@ -255,10 +255,17 @@ pub struct Harness {
 }
 
 impl Harness {
+    /// `{db}` in a value of `extra` is replaced with the new database's
+    /// name (for replica URLs).
     pub async fn start(admin: &str, extra: &[(&str, &str)]) -> Harness {
         let db = TestDb::create(admin).await;
         let proxy = ChaosProxy::start(pg_addr(admin)).await;
-        let cfg = config(&db.url_via(proxy.addr), extra);
+        let extra: Vec<(&str, String)> = extra
+            .iter()
+            .map(|(k, v)| (*k, v.replace("{db}", &db.name)))
+            .collect();
+        let extra: Vec<(&str, &str)> = extra.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let cfg = config(&db.url_via(proxy.addr), &extra);
         let store = open_db(&cfg).unwrap();
         migrate_with_retry(&store, Duration::from_secs(10))
             .await

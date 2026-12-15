@@ -1217,6 +1217,334 @@ pub struct DbConfig {
     pub public_base_url: String,
     /// Velocity limits and probation, checked when links are created.
     pub velocity: crate::velocity::VelocityConfig,
+    /// Read replicas of the primary, for redirect lookups on a cache miss
+    /// and (with `replica_api_reads`) API reads.
+    pub replicas: Vec<PgConnectOptions>,
+    /// Let API reads go to replicas, holding each session to its own
+    /// writes (see [`Db::session_wrote`]).
+    pub replica_api_reads: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Read replicas
+
+/// A position in the primary's write-ahead log, as bytes from its start
+/// (`pg_lsn - '0/0'` in SQL).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Lsn(pub u64);
+
+impl Lsn {
+    /// No requirement: any replica will do.
+    pub const ZERO: Lsn = Lsn(0);
+    /// A requirement not known yet (a change has been announced, and the
+    /// primary has not yet been asked where its log is): only the primary
+    /// can answer until it is resolved.
+    pub const PRIMARY: Lsn = Lsn(u64::MAX);
+
+    /// Parses Postgres's text form, `X/Y` with both halves in hex.
+    pub fn parse(s: &str) -> Option<Lsn> {
+        let (hi, lo) = s.split_once('/')?;
+        let valid =
+            |h: &str| !h.is_empty() && h.len() <= 8 && h.bytes().all(|b| b.is_ascii_hexdigit());
+        if !valid(hi) || !valid(lo) {
+            return None;
+        }
+        let hi = u64::from_str_radix(hi, 16).ok()?;
+        let lo = u64::from_str_radix(lo, 16).ok()?;
+        Some(Lsn(hi << 32 | lo))
+    }
+}
+
+impl fmt::Display for Lsn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:X}/{:X}", self.0 >> 32, self.0 & 0xFFFF_FFFF)
+    }
+}
+
+/// Most keys a [`ReadFloors`] remembers before it folds them into one.
+pub const READ_FLOOR_CAPACITY: usize = 16_384;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Floor {
+    lsn: Lsn,
+    /// For [`Lsn::PRIMARY`]: the resolve round the mark belongs to.
+    round: u64,
+}
+
+impl Floor {
+    fn raise(&mut self, lsn: Lsn, round: u64) {
+        if lsn > self.lsn {
+            *self = Floor { lsn, round };
+        } else if lsn == Lsn::PRIMARY {
+            // Re-marked: wait for a primary position read after this mark.
+            self.round = round;
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct FloorsInner {
+    keys: HashMap<Box<str>, Floor>,
+    /// Applies to every key, including the ones not in `keys`.
+    all: Floor,
+    round: u64,
+}
+
+/// The log position each key's next read must see: a session's last write
+/// (read-your-writes for the API), or a link's last announced change (a
+/// reload after an invalidation must not bring the old row back from a
+/// replica that has not replayed the change yet).
+///
+/// Bounded: when full, entries every replica has already passed are
+/// dropped, and if that is not enough the rest are folded into one floor
+/// for all keys, which is safe (reads only go to the primary more often)
+/// and lasts until the replicas catch up with it.
+#[derive(Debug)]
+pub struct ReadFloors {
+    inner: std::sync::Mutex<FloorsInner>,
+    capacity: usize,
+}
+
+impl ReadFloors {
+    pub fn new(capacity: usize) -> ReadFloors {
+        ReadFloors {
+            inner: std::sync::Mutex::new(FloorsInner::default()),
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, FloorsInner> {
+        // A panic while holding this lock cannot leave it inconsistent:
+        // every update is a single assignment.
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The position a read for `key` must see.
+    pub fn floor(&self, key: &str) -> Lsn {
+        let g = self.lock();
+        let own = g.keys.get(key).map_or(Lsn::ZERO, |f| f.lsn);
+        own.max(g.all.lsn)
+    }
+
+    /// Raises `key`'s floor to `lsn` (never lowers it). `applied` is the
+    /// least position every replica is known to have replayed, used to make
+    /// room when full.
+    pub fn require(&self, key: &str, lsn: Lsn, applied: Lsn) {
+        let mut g = self.lock();
+        let round = g.round;
+        if let Some(f) = g.keys.get_mut(key) {
+            f.raise(lsn, round);
+            return;
+        }
+        if g.keys.len() >= self.capacity {
+            g.keys.retain(|_, f| f.lsn > applied);
+            if g.keys.len() >= self.capacity {
+                let FloorsInner { keys, all, .. } = &mut *g;
+                for (_, f) in keys.drain() {
+                    all.raise(f.lsn, f.round.max(all.round));
+                }
+            }
+        }
+        let mut f = Floor::default();
+        f.raise(lsn, round);
+        g.keys.insert(key.into(), f);
+    }
+
+    /// Raises the floor of every key, known or not.
+    pub fn require_all(&self, lsn: Lsn) {
+        let mut g = self.lock();
+        let round = g.round;
+        g.all.raise(lsn, round);
+    }
+
+    /// Whether any floor waits for the primary's position.
+    pub fn pending(&self) -> bool {
+        let g = self.lock();
+        g.all.lsn == Lsn::PRIMARY || g.keys.values().any(|f| f.lsn == Lsn::PRIMARY)
+    }
+
+    /// Starts a resolve round: marks made so far are resolved by the
+    /// position the caller reads from the primary *after* this call; marks
+    /// made later wait for the next round.
+    pub fn begin_round(&self) -> u64 {
+        let mut g = self.lock();
+        let round = g.round;
+        g.round += 1;
+        round
+    }
+
+    /// Replaces the marks of `round` and earlier with `lsn`, read from the
+    /// primary after [`ReadFloors::begin_round`] returned `round`.
+    pub fn resolve(&self, round: u64, lsn: Lsn) {
+        let mut g = self.lock();
+        let FloorsInner { keys, all, .. } = &mut *g;
+        for f in keys.values_mut().chain(std::iter::once(all)) {
+            if f.lsn == Lsn::PRIMARY && f.round <= round {
+                f.lsn = lsn;
+            }
+        }
+    }
+
+    /// Forgets floors at or below `applied`, which every replica has
+    /// replayed, so they no longer constrain anything.
+    pub fn prune(&self, applied: Lsn) {
+        let mut g = self.lock();
+        g.keys.retain(|_, f| f.lsn > applied);
+        if g.all.lsn <= applied {
+            g.all.lsn = Lsn::ZERO;
+        }
+    }
+
+    /// Keys with a floor of their own.
+    pub fn len(&self) -> usize {
+        self.lock().keys.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// How long a replica that failed a query is passed over.
+pub const REPLICA_COOLDOWN: Duration = Duration::from_secs(1);
+
+/// The replayed position, or on a server that is not in recovery (a
+/// promoted replica, or the primary itself named as one) its own, as a
+/// literal so queries stay `&'static str`.
+macro_rules! applied_sql {
+    () => {
+        "(CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn() \
+         ELSE pg_current_wal_lsn() END - '0/0'::pg_lsn)::int8"
+    };
+}
+
+/// The end of the primary's log; see [`Db::primary_lsn`].
+const PRIMARY_LSN_SQL: &str = "SELECT (pg_current_wal_lsn() - '0/0'::pg_lsn)::int8";
+
+/// Why a lookup on a replica did not answer.
+enum LookupFailure {
+    /// The replica failed; the primary is asked instead.
+    Replica(String),
+    /// The row could not be read into a link, as on the primary.
+    Decode(sqlx::Error),
+}
+
+/// One read replica: a pool for API reads and one for redirect lookups,
+/// with the last replayed position it reported.
+struct Replica {
+    pool: PgPool,
+    lookup: PgPool,
+    applied: std::sync::atomic::AtomicU64,
+    /// Milliseconds since `Replicas::epoch` until which it is passed over.
+    down_until: std::sync::atomic::AtomicU64,
+}
+
+/// Reads by where they were served, for tests and metrics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReplicaStats {
+    /// Reads answered by a replica.
+    pub replica: u64,
+    /// Reads sent to the primary because no replica had replayed far
+    /// enough (or none was up).
+    pub primary: u64,
+    /// Replica queries that failed and were retried on the primary.
+    pub errors: u64,
+}
+
+/// The read replicas and the floors that decide when each may answer.
+struct Replicas {
+    list: Vec<Replica>,
+    next: std::sync::atomic::AtomicUsize,
+    epoch: tokio::time::Instant,
+    /// Floors by [`link_key`], from change notifications.
+    links: ReadFloors,
+    /// Floors by session ([`crate::audit::Via`] as text), from API writes.
+    sessions: ReadFloors,
+    /// Tenant reads for the API may use replicas.
+    api_reads: bool,
+    resolving: std::sync::atomic::AtomicBool,
+    /// The furthest log position seen from the primary or a replica.
+    seen: std::sync::atomic::AtomicU64,
+    replica_reads: std::sync::atomic::AtomicU64,
+    primary_reads: std::sync::atomic::AtomicU64,
+    errors: std::sync::atomic::AtomicU64,
+}
+
+impl Replicas {
+    fn now_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64
+    }
+
+    /// The least position every replica has reported replaying.
+    fn min_applied(&self) -> Lsn {
+        use std::sync::atomic::Ordering;
+        Lsn(self
+            .list
+            .iter()
+            .map(|r| r.applied.load(Ordering::Acquire))
+            .min()
+            .unwrap_or(0))
+    }
+
+    /// A replica to try for a read that must see `need`, round robin: one
+    /// known to have replayed that far if there is one, else (if `need` is
+    /// known at all) one that may have by now, to be checked by the query.
+    /// `None` sends the read to the primary.
+    fn pick(&self, need: Lsn) -> Option<(&Replica, bool)> {
+        use std::sync::atomic::Ordering;
+        if need == Lsn::PRIMARY {
+            return None;
+        }
+        let now = self.now_ms();
+        let start = self.next.fetch_add(1, Ordering::Relaxed);
+        let n = self.list.len();
+        let up = (0..n)
+            .map(|i| &self.list[(start + i) % n])
+            .filter(|r| r.down_until.load(Ordering::Acquire) <= now);
+        let mut behind = None;
+        for r in up {
+            if Lsn(r.applied.load(Ordering::Acquire)) >= need {
+                return Some((r, true));
+            }
+            behind.get_or_insert(r);
+        }
+        behind.map(|r| (r, false))
+    }
+
+    fn note_applied(&self, r: &Replica, applied: i64) {
+        let applied = u64::try_from(applied).unwrap_or(0);
+        r.applied
+            .fetch_max(applied, std::sync::atomic::Ordering::AcqRel);
+        self.note_seen(Lsn(applied));
+    }
+
+    fn note_seen(&self, lsn: Lsn) {
+        self.seen
+            .fetch_max(lsn.0, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    fn pending(&self) -> bool {
+        self.links.pending() || self.sessions.pending()
+    }
+
+    fn mark_down(&self, r: &Replica, error: &dyn fmt::Display) {
+        use std::sync::atomic::Ordering;
+        self.errors.fetch_add(1, Ordering::Relaxed);
+        r.down_until.store(
+            self.now_ms() + REPLICA_COOLDOWN.as_millis() as u64,
+            Ordering::Release,
+        );
+        tracing::warn!(%error, "read replica failed; using the primary for 1 s");
+    }
+
+    fn count(&self, replica: bool) {
+        let c = if replica {
+            &self.replica_reads
+        } else {
+            &self.primary_reads
+        };
+        c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// The database handle.
@@ -1230,6 +1558,8 @@ pub struct Db {
     outbox: bool,
     base_url: Arc<str>,
     velocity: crate::velocity::VelocityConfig,
+    /// `None` without replicas: every read goes to the primary.
+    replicas: Option<Arc<Replicas>>,
 }
 
 impl Db {
@@ -1251,17 +1581,51 @@ impl Db {
         // Session-level SET ROLE, once per connection: the lookup itself
         // stays one round trip. Nothing else runs on these connections, so
         // the role is never reset.
-        let lookup = pool_options(cfg.lookup_connections)
-            .after_connect(|conn, _| {
-                Box::pin(async move {
-                    sqlx::query("SELECT set_config('role', $1, false)")
-                        .bind(REDIRECT_ROLE)
-                        .execute(conn)
-                        .await
-                        .map(|_| ())
+        let lookup_pool = |options: PgConnectOptions| {
+            pool_options(cfg.lookup_connections)
+                .after_connect(|conn, _| {
+                    Box::pin(async move {
+                        sqlx::query("SELECT set_config('role', $1, false)")
+                            .bind(REDIRECT_ROLE)
+                            .execute(conn)
+                            .await
+                            .map(|_| ())
+                    })
                 })
+                .connect_lazy_with(options)
+        };
+        let lookup = lookup_pool(options);
+        let replicas = (!cfg.replicas.is_empty()).then(|| {
+            let list = cfg
+                .replicas
+                .iter()
+                .map(|o| {
+                    let o = o
+                        .clone()
+                        .application_name("relink-replica")
+                        .options([("statement_timeout", cfg.timeout.as_millis().to_string())]);
+                    Replica {
+                        pool: pool_options(cfg.max_connections).connect_lazy_with(o.clone()),
+                        lookup: lookup_pool(o),
+                        applied: Default::default(),
+                        down_until: Default::default(),
+                    }
+                })
+                .collect();
+            Arc::new(Replicas {
+                list,
+                next: Default::default(),
+                epoch: tokio::time::Instant::now(),
+                links: ReadFloors::new(READ_FLOOR_CAPACITY),
+                sessions: ReadFloors::new(READ_FLOOR_CAPACITY),
+                api_reads: cfg.replica_api_reads,
+                resolving: Default::default(),
+                seen: Default::default(),
+                replica_reads: Default::default(),
+                primary_reads: Default::default(),
+                errors: Default::default(),
             })
-            .connect_lazy_with(options);
+        });
         Db {
             pool,
             lookup,
@@ -1270,6 +1634,7 @@ impl Db {
             outbox: cfg.kv_outbox,
             base_url: Arc::from(cfg.public_base_url.as_str()),
             velocity: cfg.velocity,
+            replicas,
         }
     }
 
@@ -1293,17 +1658,24 @@ impl Db {
         &self.velocity
     }
 
-    /// Open and idle connections across both pools, for metrics.
+    /// Open and idle connections across all pools, for metrics.
     pub fn pool_stats(&self) -> (u32, usize) {
-        (
-            self.pool.size() + self.lookup.size(),
-            self.pool.num_idle() + self.lookup.num_idle(),
-        )
+        let replicas = self.replicas.iter().flat_map(|r| &r.list);
+        let pools = [&self.pool, &self.lookup]
+            .into_iter()
+            .chain(replicas.flat_map(|r| [&r.pool, &r.lookup]));
+        pools.fold((0, 0), |(size, idle), p| {
+            (size + p.size(), idle + p.num_idle())
+        })
     }
 
-    /// Closes both pools, waiting for checked-out connections to return.
+    /// Closes every pool, waiting for checked-out connections to return.
     pub async fn close(&self) {
-        tokio::join!(self.pool.close(), self.lookup.close());
+        let replicas = self.replicas.iter().flat_map(|r| &r.list);
+        let pools = [&self.pool, &self.lookup]
+            .into_iter()
+            .chain(replicas.flat_map(|r| [&r.pool, &r.lookup]));
+        futures_util::future::join_all(pools.map(|p| p.close())).await;
     }
 
     pub(crate) async fn timed<T>(
@@ -1329,6 +1701,283 @@ impl Db {
         self.timed(sqlx::query("SELECT 1").execute(&self.pool))
             .await
             .map(|_| ())
+    }
+
+    /// The end of the primary's log. A commit that has returned is before
+    /// it: with `synchronous_commit` on (the default), a commit returns only
+    /// once its record has been written and flushed.
+    pub async fn primary_lsn(&self) -> Result<Lsn, DbError> {
+        let v: i64 = self
+            .timed(sqlx::query_scalar(PRIMARY_LSN_SQL).fetch_one(&self.pool))
+            .await?;
+        Ok(Lsn(u64::try_from(v).unwrap_or(0)))
+    }
+
+    /// Whether read replicas are configured.
+    pub fn has_replicas(&self) -> bool {
+        self.replicas.is_some()
+    }
+
+    /// Where reads that could use a replica were served.
+    pub fn replica_stats(&self) -> ReplicaStats {
+        use std::sync::atomic::Ordering;
+        self.replicas
+            .as_ref()
+            .map_or_else(ReplicaStats::default, |r| ReplicaStats {
+                replica: r.replica_reads.load(Ordering::Relaxed),
+                primary: r.primary_reads.load(Ordering::Relaxed),
+                errors: r.errors.load(Ordering::Relaxed),
+            })
+    }
+
+    /// The position a redirect lookup of `key` must see, and the one a
+    /// session's API reads must see.
+    pub fn read_floors(&self, key: &str, session: &str) -> (Lsn, Lsn) {
+        self.replicas.as_ref().map_or((Lsn::ZERO, Lsn::ZERO), |r| {
+            (r.links.floor(key), r.sessions.floor(session))
+        })
+    }
+
+    /// Records that the link with `key` changed (a notification, or a change
+    /// made here): until the primary has been asked where its log ends,
+    /// lookups of `key` go to the primary, and after that to a replica only
+    /// once it has replayed that far. Without this, a reload after the
+    /// invalidation could bring the old row back from a replica that is
+    /// behind and cache it for a TTL.
+    pub fn link_changed(&self, key: &str) {
+        if let Some(r) = &self.replicas {
+            r.links.require(key, Lsn::PRIMARY, r.min_applied());
+            self.spawn_resolve();
+        }
+    }
+
+    /// [`Db::link_changed`] for every link: notifications may have been
+    /// missed while the change listener was disconnected.
+    pub fn all_links_changed(&self) {
+        if let Some(r) = &self.replicas {
+            r.links.require_all(Lsn::PRIMARY);
+            self.spawn_resolve();
+        }
+    }
+
+    /// Resolves pending floors in one background task: one query to
+    /// the primary covers every change announced before it was sent, so a
+    /// burst of notifications costs one round trip. While the primary does
+    /// not answer the floors stay pending, which keeps those lookups on the
+    /// primary: the safe side.
+    fn spawn_resolve(&self) {
+        use std::sync::atomic::Ordering;
+        let Some(r) = self.replicas.clone() else {
+            return;
+        };
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if r.resolving.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let pool = self.pool.clone();
+        let timeout = self.timeout;
+        rt.spawn(async move {
+            let mut wait = Duration::from_millis(50);
+            loop {
+                if !r.pending() {
+                    r.resolving.store(false, Ordering::Release);
+                    // A mark made after the check saw no task running and
+                    // may not have started one: look once more.
+                    if !r.pending() || r.resolving.swap(true, Ordering::AcqRel) {
+                        return;
+                    }
+                }
+                let rounds = (r.links.begin_round(), r.sessions.begin_round());
+                let query = sqlx::query_scalar::<_, i64>(PRIMARY_LSN_SQL).fetch_one(&pool);
+                match tokio::time::timeout(timeout, query).await {
+                    Ok(Ok(v)) => {
+                        let lsn = Lsn(u64::try_from(v).unwrap_or(0));
+                        r.note_seen(lsn);
+                        r.links.resolve(rounds.0, lsn);
+                        r.sessions.resolve(rounds.1, lsn);
+                        let applied = r.min_applied();
+                        r.links.prune(applied);
+                        r.sessions.prune(applied);
+                        wait = Duration::from_millis(50);
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        tokio::time::sleep(wait).await;
+                        wait = (wait * 2).min(Duration::from_secs(2));
+                    }
+                }
+            }
+        });
+    }
+
+    /// Records a write by `session` (an API key or sign-in session, as
+    /// [`crate::audit::Via`] prints it), once the write's transaction has
+    /// ended: its later API reads go to a replica only once it has replayed
+    /// past this point. Returns the point, for the `Relink-Read-After`
+    /// response header, or `None` when API reads do not use replicas (and
+    /// nothing is asked of the primary).
+    pub async fn session_wrote(&self, session: &str) -> Result<Option<Lsn>, DbError> {
+        let Some(r) = self.replicas.as_ref().filter(|r| r.api_reads) else {
+            return Ok(None);
+        };
+        let lsn = self.primary_lsn().await?;
+        r.note_seen(lsn);
+        r.sessions.require(session, lsn, r.min_applied());
+        Ok(Some(lsn))
+    }
+
+    /// Holds `session` to a position a client says it wrote up to, from a
+    /// `Relink-Read-After` header it got from another instance, or to
+    /// [`Lsn::PRIMARY`] when its last write's position is unknown. A
+    /// position beyond any this instance has seen is taken as unknown and
+    /// resolved by asking the primary, so a made-up one cannot hold the
+    /// session's reads (or, once folded, everyone's) to the primary for long.
+    pub fn session_seen(&self, session: &str, lsn: Lsn) {
+        if let Some(r) = self.replicas.as_ref().filter(|r| r.api_reads) {
+            let seen = Lsn(r.seen.load(std::sync::atomic::Ordering::Acquire));
+            let lsn = if lsn > seen { Lsn::PRIMARY } else { lsn };
+            r.sessions.require(session, lsn, r.min_applied());
+            if lsn == Lsn::PRIMARY {
+                self.spawn_resolve();
+            }
+        }
+    }
+
+    /// Like [`Db::begin_tenant_untimed`], but read-only, and on a replica
+    /// when API reads may use one and a replica has replayed every write
+    /// `session` made (see [`Db::session_wrote`]); otherwise, or if the
+    /// replica fails to start the transaction, on the primary.
+    pub(crate) async fn begin_tenant_read_untimed(
+        &self,
+        workspace_id: i64,
+        session: &str,
+    ) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
+        let begin = format!(
+            "BEGIN READ ONLY; SET LOCAL ROLE {TENANT_ROLE}; SET LOCAL {WORKSPACE_SETTING} = '{workspace_id}'"
+        );
+        if let Some(r) = self.replicas.as_ref().filter(|r| r.api_reads) {
+            let need = r.sessions.floor(session);
+            let budget = self.timeout / 2;
+            if let Some((rep, known)) = r.pick(need) {
+                let ready = known
+                    || match tokio::time::timeout(
+                        budget,
+                        sqlx::query_scalar::<_, i64>(concat!("SELECT ", applied_sql!()))
+                            .fetch_one(&rep.pool),
+                    )
+                    .await
+                    {
+                        Ok(Ok(applied)) => {
+                            r.note_applied(rep, applied);
+                            Lsn(u64::try_from(applied).unwrap_or(0)) >= need
+                        }
+                        Ok(Err(e)) => {
+                            r.mark_down(rep, &e);
+                            false
+                        }
+                        Err(_) => {
+                            r.mark_down(rep, &"timed out");
+                            false
+                        }
+                    };
+                if ready {
+                    match tokio::time::timeout(budget, begin_on(&rep.pool, Some(begin.clone())))
+                        .await
+                    {
+                        Ok(Ok(tx)) => {
+                            r.count(true);
+                            return Ok(tx);
+                        }
+                        Ok(Err(e)) => r.mark_down(rep, &e),
+                        Err(_) => r.mark_down(rep, &"timed out"),
+                    }
+                }
+            }
+            r.count(false);
+        }
+        begin_on(&self.pool, Some(begin)).await
+    }
+
+    /// The link for a [`link_key`] on a cache miss of the redirect path: from
+    /// a replica that has replayed the link's last announced change (see
+    /// [`Db::link_changed`]) when there is one, else as
+    /// [`Db::link_by_key`] does, from the primary. The KV sync and
+    /// everything else that must see the latest row use `link_by_key`.
+    pub async fn link_for_redirect(&self, key: &str) -> Result<Option<StoredLink>, DbError> {
+        let Some((domain, code)) = split_link_key(key) else {
+            return Ok(None);
+        };
+        if let Some(r) = &self.replicas {
+            let need = r.links.floor(key);
+            if let Some((rep, _)) = r.pick(need) {
+                match self.lookup_on_replica(r, rep, domain, code, need).await {
+                    Ok(Some(found)) => {
+                        r.count(true);
+                        return Ok(found);
+                    }
+                    Ok(None) => {}
+                    Err(LookupFailure::Decode(e)) => return Err(DbError::from(e)),
+                    Err(LookupFailure::Replica(e)) => r.mark_down(rep, &e),
+                }
+            }
+            r.count(false);
+        }
+        self.lookup_link(domain, code).await
+    }
+
+    /// One lookup on `rep`, with the position it has replayed in the same
+    /// round trip: `None` when that is short of `need`.
+    async fn lookup_on_replica(
+        &self,
+        r: &Replicas,
+        rep: &Replica,
+        domain: Option<i64>,
+        code: &str,
+        need: Lsn,
+    ) -> Result<Option<Option<StoredLink>>, LookupFailure> {
+        let query = match domain {
+            None => sqlx::query(concat!(
+                "SELECT ",
+                applied_sql!(),
+                " AS relink_applied, ",
+                columns!(),
+                " FROM (SELECT 1 AS relink_one) one LEFT JOIN relink_link_by_code($1) ON true"
+            ))
+            .bind(code),
+            Some(d) => sqlx::query(concat!(
+                "SELECT ",
+                applied_sql!(),
+                " AS relink_applied, ",
+                columns!(),
+                " FROM (SELECT 1 AS relink_one) one \
+                 LEFT JOIN relink_link_by_domain_code($2, $1) ON true"
+            ))
+            .bind(code)
+            .bind(d),
+        }
+        .fetch_one(&rep.lookup);
+        let row = match tokio::time::timeout(self.timeout / 2, query).await {
+            Ok(Ok(row)) => row,
+            Ok(Err(e)) => return Err(LookupFailure::Replica(e.to_string())),
+            Err(_) => return Err(LookupFailure::Replica("query timed out".into())),
+        };
+        let applied: i64 = row
+            .try_get("relink_applied")
+            .map_err(|e| LookupFailure::Replica(e.to_string()))?;
+        r.note_applied(rep, applied);
+        if Lsn(u64::try_from(applied).unwrap_or(0)) < need {
+            return Ok(None);
+        }
+        let id: Option<i64> = row
+            .try_get("id")
+            .map_err(|e| LookupFailure::Replica(e.to_string()))?;
+        if id.is_none() {
+            return Ok(Some(None));
+        }
+        self.row_to_link(&row)
+            .map(|l| Some(Some(l)))
+            .map_err(LookupFailure::Decode)
     }
 
     pub(crate) fn row_to_link(&self, row: &PgRow) -> Result<StoredLink, sqlx::Error> {
@@ -2601,6 +3250,191 @@ pub(crate) const STATS_REFERRER: &str = "SELECT referrer_host AS value, sum(clic
 mod tests {
     use super::*;
     use crate::limiter::grant_size;
+
+    #[test]
+    fn lsns_read_and_print_as_postgres_does() {
+        assert_eq!(Lsn::parse("0/0"), Some(Lsn::ZERO));
+        assert_eq!(Lsn::parse("16/B374D848"), Some(Lsn(0x16_B374_D848)));
+        assert_eq!(Lsn::parse("16/b374d848"), Some(Lsn(0x16_B374_D848)));
+        assert_eq!(Lsn(0x16_B374_D848).to_string(), "16/B374D848");
+        assert_eq!(Lsn::parse("FFFFFFFF/FFFFFFFF"), Some(Lsn::PRIMARY));
+        for bad in [
+            "",
+            "/",
+            "1/",
+            "/1",
+            "1",
+            "1/2/3",
+            "123456789/0",
+            "x/1",
+            "+1/1",
+            " 1/1",
+        ] {
+            assert_eq!(Lsn::parse(bad), None, "{bad:?}");
+        }
+        for v in [0, 1, 0xFFFF_FFFF, 1 << 32, u64::MAX - 1] {
+            assert_eq!(Lsn::parse(&Lsn(v).to_string()), Some(Lsn(v)));
+        }
+    }
+
+    #[test]
+    fn floors_only_rise_and_cover_every_key() {
+        let f = ReadFloors::new(8);
+        assert!(f.is_empty());
+        assert_eq!(f.floor("a"), Lsn::ZERO);
+        f.require("a", Lsn(10), Lsn::ZERO);
+        f.require("a", Lsn(5), Lsn::ZERO);
+        assert_eq!(f.floor("a"), Lsn(10));
+        assert_eq!(f.floor("b"), Lsn::ZERO);
+        f.require_all(Lsn(7));
+        f.require_all(Lsn(3));
+        assert_eq!(f.floor("a"), Lsn(10));
+        assert_eq!(f.floor("b"), Lsn(7));
+        assert!(!f.pending());
+        // Replayed everywhere: forgotten.
+        f.prune(Lsn(9));
+        assert_eq!(
+            (f.floor("a"), f.floor("b"), f.len()),
+            (Lsn(10), Lsn::ZERO, 1)
+        );
+        f.prune(Lsn(10));
+        assert!(f.is_empty());
+    }
+
+    #[test]
+    fn marks_wait_for_a_position_read_after_them() {
+        let f = ReadFloors::new(8);
+        f.require("a", Lsn(10), Lsn::ZERO);
+        f.require("a", Lsn::PRIMARY, Lsn::ZERO);
+        assert!(f.pending());
+        assert_eq!(f.floor("a"), Lsn::PRIMARY);
+        let round = f.begin_round();
+        // Marked again while the primary is being asked: the answer may
+        // predate this change, so it does not resolve it.
+        f.require("a", Lsn::PRIMARY, Lsn::ZERO);
+        f.require("b", Lsn::PRIMARY, Lsn::ZERO);
+        f.require_all(Lsn::PRIMARY);
+        f.resolve(round, Lsn(20));
+        assert_eq!(f.floor("a"), Lsn::PRIMARY);
+        assert_eq!(f.floor("c"), Lsn::PRIMARY);
+        let next = f.begin_round();
+        f.resolve(next, Lsn(30));
+        assert!(!f.pending());
+        assert_eq!(
+            (f.floor("a"), f.floor("b"), f.floor("c")),
+            (Lsn(30), Lsn(30), Lsn(30))
+        );
+        // A mark from before a round is resolved by it.
+        f.require("d", Lsn::PRIMARY, Lsn::ZERO);
+        let round = f.begin_round();
+        f.resolve(round, Lsn(40));
+        assert_eq!(f.floor("d"), Lsn(40));
+    }
+
+    #[test]
+    fn a_full_set_of_floors_drops_replayed_ones_then_folds() {
+        let f = ReadFloors::new(2);
+        f.require("a", Lsn(1), Lsn::ZERO);
+        f.require("b", Lsn(5), Lsn::ZERO);
+        // "a" has been replayed everywhere: dropped to make room.
+        f.require("c", Lsn(3), Lsn(1));
+        assert_eq!(f.len(), 2);
+        assert_eq!(f.floor("a"), Lsn::ZERO);
+        assert_eq!(f.floor("b"), Lsn(5));
+        // Nothing replayed: everything folds into one floor for all keys,
+        // which keeps every requirement (and is stricter for the rest).
+        f.require("d", Lsn(2), Lsn(1));
+        assert_eq!(f.len(), 1);
+        assert_eq!(
+            (f.floor("b"), f.floor("c"), f.floor("x")),
+            (Lsn(5), Lsn(5), Lsn(5))
+        );
+        assert_eq!(f.floor("d"), Lsn(5));
+        // A pending mark folds as pending, resolved by its own round.
+        f.require("e", Lsn::PRIMARY, Lsn::ZERO);
+        f.require("f", Lsn(1), Lsn::ZERO);
+        assert_eq!(f.floor("x"), Lsn::PRIMARY);
+        let round = f.begin_round();
+        f.resolve(round, Lsn(9));
+        assert_eq!((f.floor("x"), f.floor("f")), (Lsn(9), Lsn(9)));
+        f.prune(Lsn(9));
+        assert_eq!((f.floor("x"), f.len()), (Lsn::ZERO, 0));
+        assert_eq!(ReadFloors::new(0).capacity, 1);
+    }
+
+    #[tokio::test]
+    async fn without_replicas_nothing_is_tracked() {
+        let db = Db::connect(
+            PgConnectOptions::new().host("127.0.0.1").port(1),
+            &DbConfig {
+                max_connections: 1,
+                lookup_connections: 1,
+                timeout: Duration::from_millis(50),
+                health_threshold: 2,
+                kv_outbox: false,
+                public_base_url: "http://x".into(),
+                velocity: Default::default(),
+                replicas: Vec::new(),
+                replica_api_reads: false,
+            },
+        );
+        assert!(!db.has_replicas());
+        db.link_changed("abc");
+        db.all_links_changed();
+        db.session_seen("key:1", Lsn(5));
+        assert_eq!(db.read_floors("abc", "key:1"), (Lsn::ZERO, Lsn::ZERO));
+        assert_eq!(db.replica_stats(), ReplicaStats::default());
+        assert_eq!(db.pool_stats(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn replicas_are_picked_by_what_they_have_replayed() {
+        let opts = PgConnectOptions::new().host("127.0.0.1").port(1);
+        let db = Db::connect(
+            opts.clone(),
+            &DbConfig {
+                max_connections: 1,
+                lookup_connections: 1,
+                timeout: Duration::from_millis(50),
+                health_threshold: 2,
+                kv_outbox: false,
+                public_base_url: "http://x".into(),
+                velocity: Default::default(),
+                replicas: vec![opts.clone(), opts],
+                replica_api_reads: false,
+            },
+        );
+        let r = db.replicas.as_ref().unwrap();
+        r.note_applied(&r.list[0], 100);
+        r.note_applied(&r.list[1], 50);
+        r.note_applied(&r.list[1], 40);
+        assert_eq!(r.min_applied(), Lsn(50));
+        assert_eq!(r.seen.load(std::sync::atomic::Ordering::Relaxed), 100);
+        for _ in 0..4 {
+            let (rep, known) = r.pick(Lsn(80)).unwrap();
+            assert!(known && std::ptr::eq(rep, &r.list[0]));
+        }
+        // Both qualify: taken in turn.
+        let a = r.pick(Lsn(10)).unwrap().0 as *const Replica;
+        let b = r.pick(Lsn(10)).unwrap().0 as *const Replica;
+        assert_ne!(a, b);
+        // None has replayed it: one is tried, to be checked by the query.
+        assert!(!r.pick(Lsn(200)).unwrap().1);
+        assert!(r.pick(Lsn::PRIMARY).is_none());
+        r.mark_down(&r.list[0], &"test");
+        assert!(!r.pick(Lsn(80)).unwrap().1);
+        r.mark_down(&r.list[1], &"test");
+        assert!(r.pick(Lsn::ZERO).is_none());
+        // API reads are off: a session's write asks nothing of the primary.
+        assert_eq!(db.session_wrote("key:1").await.unwrap(), None);
+        db.session_seen("key:1", Lsn(5));
+        assert_eq!(db.read_floors("", "key:1").1, Lsn::ZERO);
+        // The primary is unreachable: a change stays pending.
+        db.link_changed("abc");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(db.read_floors("abc", "").0, Lsn::PRIMARY);
+        assert!(db.primary_lsn().await.is_err());
+    }
 
     #[test]
     fn tags_are_lower_case_sorted_and_unique() {

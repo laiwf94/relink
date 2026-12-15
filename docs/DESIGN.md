@@ -863,6 +863,52 @@ others, and, if the listener is down, until the entry is next used after its
 30 s TTL plus one refresh round trip. If the database is also down, cached
 entries are served as they were, by design, for up to a day.
 
+### Read replicas
+
+With `RELINK_DATABASE_REPLICA_URLS`, a cache miss is read from a streaming
+replica instead of the primary. A replica may be behind, and the danger is
+specific: a change is announced (or made on this instance), the entry is
+evicted, and the reload brings the old row back from a replica that has not
+replayed the change yet, to be cached for a TTL. So every read that could go
+to a replica carries a *floor*, a position in the primary's write-ahead log
+that whoever answers must have replayed.
+
+- A link's floor is set when it is invalidated, by notification or locally.
+  At that moment the commit's position is not known (a notification does not
+  carry it), so the floor is *pending* and the link's lookups go to the
+  primary. One background query, `pg_current_wal_lsn()`, resolves every
+  floor marked before it was sent; a burst of changes costs one round trip.
+  A mark made while that query is out waits for the next one. If the
+  primary cannot be asked, floors stay pending: those links are read from
+  the primary, the safe side. When the change listener reconnects, every
+  link gets a pending floor, alongside every cached entry turning suspect.
+- An API caller's floor (by API key or sign-in session) is set after each
+  request that may have written (any method but GET, HEAD and OPTIONS,
+  failed ones too, since a timeout can follow a commit): the primary's
+  position once the request is done. With `synchronous_commit` on, the
+  default, a commit has been flushed before it returns, so that position is
+  past it. API reads go to replicas only with `RELINK_REPLICA_API_READS`;
+  reads made for the server or an operator stay on the primary.
+
+Each lookup on a replica returns, in the same round trip, the position the
+replica has replayed (`pg_last_wal_replay_lsn()`; a server not in recovery
+reports its own position, so the primary can stand in for a replica in
+tests). A replica short of the floor is not believed: the primary answers.
+The last position each replica reported is kept, so once it is known to be
+far enough along nothing extra is asked; an API read that does not know
+costs one query to the replica first. A replica that fails is passed over
+for a second.
+
+Floors are kept per instance, at most 16,384 of each kind. Floors every
+replica has passed are dropped; if that is not enough, the rest fold into
+one floor for all keys, which only sends more reads to the primary until the
+replicas pass it. A caller whose next request lands on another instance
+keeps read-your-writes by sending back the `Relink-Read-After` header its
+write was answered with; a position beyond any the instance has seen is
+treated as pending and resolved by asking the primary, so a made-up one
+cannot hold reads to the primary. The KV sync, abuse checks and everything
+else that must see the latest row read from the primary.
+
 ### Targeting rules
 
 `relink-core/src/rules_v2.rs` holds the rules engine both targets run:
@@ -3495,9 +3541,7 @@ larger than that.
 
 A membership filter (Bloom or cuckoo) of all codes, maintained from the change
 feed, would answer most made-up codes without a query; it needs an answer for
-codes created on another instance before the filter hears about them. The
-miss path is a single-row read by unique key and could go to read replicas,
-with notifications still from the primary.
+codes created on another instance before the filter hears about them.
 Partitioning `click_daily` by month would make retention a `DROP PARTITION`.
 Per-key rate limits are per instance; a global limit needs a shared counter.
 At the edge, a click-limited link now costs a hop to wherever its Durable

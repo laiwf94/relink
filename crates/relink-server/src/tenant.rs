@@ -34,7 +34,7 @@ use sqlx::types::Json;
 use sqlx::{Postgres, Row, Transaction};
 
 use crate::api::{ApiError, Authed};
-use crate::audit::{self, Action, Actor, Change};
+use crate::audit::{self, Action, Actor, Change, Via};
 use crate::auth::{Principal, Scope};
 use crate::quota::{self, Usage};
 use crate::schedule::{self, Source};
@@ -278,13 +278,29 @@ impl<'a> Tenant<'a> {
         self.db.begin_tenant_untimed(self.workspace_id).await
     }
 
+    /// A read-only transaction for reads on behalf of an API caller, which
+    /// may run on a read replica that has replayed the caller's own writes
+    /// ([`Db::begin_tenant_read_untimed`]). Reads for the server or an
+    /// operator stay on the primary: they often follow their own writes
+    /// with no session to track them by.
+    pub(crate) async fn begin_read(&self) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
+        match self.actor.via {
+            Via::Key(_) | Via::Session(_) => {
+                self.db
+                    .begin_tenant_read_untimed(self.workspace_id, &self.actor.via.to_string())
+                    .await
+            }
+            Via::Cli | Via::System => self.begin().await,
+        }
+    }
+
     /// The link with `code` on `domain` (a hostname; `None` for the
     /// default domain) in this workspace.
     pub async fn link(&self, code: &str, domain: Option<&str>) -> Result<StoredLink, DbError> {
         let row = self
             .db
             .timed(async {
-                let mut tx = self.begin().await?;
+                let mut tx = self.begin_read().await?;
                 let row = sqlx::query(concat!(
                     "SELECT ",
                     api_columns!(),
@@ -463,7 +479,7 @@ impl<'a> Tenant<'a> {
         let rows = self
             .db
             .timed(async {
-                let mut tx = self.begin().await?;
+                let mut tx = self.begin_read().await?;
                 // relink_filter_links (migration 0026) picks the IDs with
                 // the indexes each filter needs, which row-level security
                 // would keep this role from using; the rows are then read
@@ -515,7 +531,7 @@ impl<'a> Tenant<'a> {
     async fn labels(&self, sql: &'static str) -> Result<Vec<LabelCount>, DbError> {
         self.db
             .timed(async {
-                let mut tx = self.begin().await?;
+                let mut tx = self.begin_read().await?;
                 let rows: Vec<(String, i64)> = sqlx::query_as(sql)
                     .bind(MAX_LISTED)
                     .fetch_all(&mut *tx)
