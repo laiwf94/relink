@@ -1373,7 +1373,12 @@ by hostname), and PUTs its JSON to the Cloudflare KV REST API, or DELETEs
 the key if the record is gone. A key relink would never write is deleted. The entry is
 removed only after KV accepted the write and only if it was not re-queued in
 the meantime. A failed write pushes the entry's next attempt back
-exponentially, from 1 s up to 10 minutes. The worker wakes on the same change
+exponentially, from 1 s up to 10 minutes. Queueing a key again does not make
+it due while an instance may still be writing it: the entry keeps the end of
+its claim's backoff, but never more than 10 s ahead, so a change after
+several failures is not held for minutes. Otherwise a second instance could
+claim the key, write the newer record, and have the first instance's older
+write land after it with nothing left in the outbox to correct it. The worker wakes on the same change
 notifications the caches use, and polls once a second as a fallback.
 
 An outbox only covers changes made through relink. Keys deleted by hand, or a

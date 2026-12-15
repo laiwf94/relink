@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use common::{FakeDns, Harness, admin_url, config, eventually};
 use kv::{EDGE_TOKEN, FakeKv, TOKEN, fake_kv};
 use relink_core::wire::{EdgeDomain, domain_kv_key, host_kv_key, record_version};
@@ -247,6 +248,66 @@ async fn reconciliation_requeues_with_a_new_version() {
     let claimed = store.claim_outbox(10).await.unwrap();
     let promo = claimed.iter().find(|e| e.key == "link:promo").unwrap();
     assert!(promo.version > first[0].max(first[1]));
+}
+
+#[tokio::test]
+async fn a_change_does_not_make_a_claimed_entry_due_while_its_write_is_in_flight() {
+    let Some(admin) = admin_url() else { return };
+    let db = common::TestDb::create(&admin).await;
+    let store = common::open_store(&db.url).await;
+    store.enqueue_outbox(&["link:promo".into()]).await.unwrap();
+    let a = store.claim_outbox(10).await.unwrap();
+    assert_eq!(a.len(), 1);
+    // The same key is queued again while the first claim is still writing.
+    store.enqueue_outbox(&["link:promo".into()]).await.unwrap();
+    assert!(
+        store.claim_outbox(10).await.unwrap().is_empty(),
+        "a second instance must not claim a key whose write is in flight"
+    );
+    let (version, enqueued_at): (i64, DateTime<Utc>) =
+        sqlx::query_as("SELECT version, enqueued_at FROM kv_outbox WHERE key = 'link:promo'")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert!(version > a[0].version);
+    // The first claim finishes: the newer entry stays, and is claimed once
+    // the first claim's backoff has passed.
+    store
+        .finish_outbox("link:promo", a[0].enqueued_at)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE kv_outbox SET next_attempt_at = now() - interval '1 second'")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let b = store.claim_outbox(10).await.unwrap();
+    assert_eq!(b.len(), 1);
+    assert_eq!((b[0].version, b[0].enqueued_at), (version, enqueued_at));
+}
+
+#[tokio::test]
+async fn a_change_brings_a_failing_entrys_retry_forward_to_at_most_ten_seconds() {
+    let Some(admin) = admin_url() else { return };
+    let db = common::TestDb::create(&admin).await;
+    let store = common::open_store(&db.url).await;
+    store.enqueue_outbox(&["link:promo".into()]).await.unwrap();
+    // Backed off by many failures: the next attempt is minutes away.
+    sqlx::query(
+        "UPDATE kv_outbox SET attempts = 12, next_attempt_at = now() + interval '10 minutes'",
+    )
+    .execute(store.pool())
+    .await
+    .unwrap();
+    store.enqueue_outbox(&["link:promo".into()]).await.unwrap();
+    let (attempts, wait): (i32, f64) = sqlx::query_as(
+        "SELECT attempts, extract(epoch FROM next_attempt_at - now())::float8
+           FROM kv_outbox WHERE key = 'link:promo'",
+    )
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(attempts, 0);
+    assert!((0.0..=10.5).contains(&wait), "retry in {wait} s");
 }
 
 #[tokio::test]

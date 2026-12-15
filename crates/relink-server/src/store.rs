@@ -1619,7 +1619,9 @@ impl Db {
             sqlx::query(
                 "INSERT INTO kv_outbox (key) SELECT * FROM UNNEST($1::text[])
                  ON CONFLICT (key) DO UPDATE SET enqueued_at = clock_timestamp(), attempts = 0,
-                                                 next_attempt_at = now(),
+                                                 next_attempt_at = LEAST(
+                                                     GREATEST(kv_outbox.next_attempt_at, now()),
+                                                     now() + interval '10 seconds'),
                                                  version = nextval('kv_record_version')",
             )
             .bind(keys)
@@ -2529,7 +2531,9 @@ async fn enqueue(tx: &mut Transaction<'_, Postgres>, key: &str) -> Result<(), sq
     sqlx::query(
         "INSERT INTO kv_outbox (key) VALUES ($1)
          ON CONFLICT (key) DO UPDATE SET enqueued_at = clock_timestamp(), attempts = 0,
-                                         next_attempt_at = now(),
+                                         next_attempt_at = LEAST(
+                                             GREATEST(kv_outbox.next_attempt_at, now()),
+                                             now() + interval '10 seconds'),
                                          version = nextval('kv_record_version')",
     )
     .bind(key)
