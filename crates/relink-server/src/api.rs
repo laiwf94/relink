@@ -340,7 +340,12 @@ pub async fn request_context(
         }
     }
     let mut info = resp.extensions_mut().remove::<ErrorInfo>();
-    if info.is_none() && (is_api || resp.status() == StatusCode::METHOD_NOT_ALLOWED) {
+    // The primary region's origin rendered its own errors already.
+    let forwarded = resp
+        .extensions()
+        .get::<crate::region::Forwarded>()
+        .is_some();
+    if info.is_none() && !forwarded && (is_api || resp.status() == StatusCode::METHOD_NOT_ALLOWED) {
         // Rejections produced by axum itself (wrong method, undecodable path)
         // get the same JSON shape as our own errors.
         info = framework_error(resp.status());

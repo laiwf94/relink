@@ -956,6 +956,59 @@ The filter's state is in /metrics (`relink_code_filter_ready`, `_keys`,
 `_bytes`, `_syncs_total`, and `result="filtered"` on
 `relink_cache_requests_total`). `RELINK_CODE_FILTER=false` turns it off.
 
+### Regional origins
+
+An origin far from the primary database serves redirects from memory and
+misses from a replica in its own region, but a write it ran itself would
+pay the distance to the primary once per statement: creating a link is a
+dozen round trips (the tenant's settings, the quota, the code, the audit
+chain, the outbox), each one inter-regional. With `RELINK_PRIMARY_ORIGIN`
+set, the origin is a *regional origin*: every API request that may write
+(any method but GET, HEAD and OPTIONS under `/v1/`, the edge's click
+batches and leases included) is sent as it came, in one HTTP request, to
+an origin in the primary's region, and the answer is passed back as it
+came (`src/region.rs`). One long round trip instead of a dozen. Its
+database settings stay as they were: the primary for background work and
+for the change listener (a standby cannot `LISTEN`), the regional replica
+in `RELINK_DATABASE_REPLICA_URLS` for reads.
+
+What crosses is the request itself, with three changes. Hop-by-hop headers
+are dropped (RFC 9110, section 7.6.1). The client's address, as this origin
+determined it, is written into `RELINK_CLIENT_IP_HEADER`, which a regional
+origin must have, and the primary's origins list the regional ones in
+`RELINK_TRUSTED_PROXIES`: otherwise every client of a region would share
+one address in the primary's per-address limits (key lookups, abuse
+reports). The country and region headers are dropped unless this origin
+believed them itself, since the primary now believes whatever this origin
+sends. And `Relink-Forwarded` marks the request: an origin never forwards
+a request that carries it, so two origins misconfigured to name each other
+cannot pass a write back and forth (a client that sends it only gets its
+write run on the origin it reached, slower but no less correct). Bodies
+stream both ways: a 256 MiB import is never held here. The answer keeps
+the primary origin's error body and request ID; this origin forwarded its
+own ID, so both logs carry the same one.
+
+Reads stay in the region and keep read-your-writes: the forwarded write
+is answered with `Relink-Read-After`, and the regional origin records that
+position for the caller (looking the key or session up in its auth cache,
+without charging its rate limit again), exactly as for a write it made
+itself. The position is beyond anything this origin has seen, so the
+caller's reads go to the primary until the background query has learnt
+where the primary's log is, then to the replica once it has replayed that
+far ("Read replicas").
+
+A write is never retried: once any of it has been sent it may have been
+applied, and only the client knows whether repeating it is safe. If no
+connection could be made within 2 seconds, nothing was sent, and the
+answer is 503 `unavailable` with `Retry-After: 5`. If the primary origin
+was reached and sent no byte for `RELINK_PRIMARY_ORIGIN_TIMEOUT_MS`
+(30 s; a bound between bytes, not on the whole exchange, which may be a
+long upload), the answer is 504 `gateway_timeout`; if the connection
+failed, 502 `bad_gateway`; both say that the write may have been
+applied. `relink_region_forwards_total{outcome}` counts `answered`,
+`unreachable` and `failed`, and `relink_region_forward_duration_seconds`
+times the primary origin's answers up to their headers.
+
 ### Targeting rules
 
 `relink-core/src/rules_v2.rs` holds the rules engine both targets run:
@@ -3444,6 +3497,8 @@ and counts the clicks it could not write.
 |---|---|
 | Postgres down during a scheduled change | Due schedules stay pending and are applied on the first scheduler tick after the database returns. |
 | Postgres down | Cached links redirect (no added latency once the breaker opens); uncached codes and API calls get 503 within the 2 s timeout; clicks are buffered up to the backlog bound; readiness stays 200 and reports `"database":"down"`. |
+| Primary region's origin unreachable (on a regional origin) | API writes get 503 within 2 s and nothing is written; reads and redirects are served in the region as before. |
+| Primary region's origin silent or hanging up mid-write | 504 after `RELINK_PRIMARY_ORIGIN_TIMEOUT_MS` without a byte, or 502; the write may have been applied, and is not retried. |
 | Postgres slow | Every query, including waiting for a connection, is bounded by the same timeout on the client and by `statement_timeout`. |
 | Postgres restarts | Dead pooled connections fail one query and are replaced; the change listener reconnects and marks every cached entry suspect. |
 | Miss storm for one code | One query. |
@@ -3512,6 +3567,7 @@ and counts the clicks it could not write.
 | Live streams | 50 per workspace and 10,000 per instance; 256 clicks buffered per workspace; a 4,096-click relay queue; announcements every 10 s, kept 30 s; one hour per stream |
 | Hourly rollups | 92 days (`RELINK_CLICK_HOURLY_RETENTION_DAYS`, 1 to 3,660); 50,000 rows per table deleted per minute; replay keys kept 7 days |
 | User-Agent scanned | 512 bytes (256 in the fingerprint) |
+| Forwarded writes | connection to the primary region's origin within 2 s; 30 s without a byte (`RELINK_PRIMARY_ORIGIN_TIMEOUT_MS`, 100 to 600,000 ms); bodies streamed, not buffered |
 | Lookup concurrency | 32 |
 | Uncached key lookups | 5/s per address, 200/s overall |
 | API rate | 10/s, burst 20, per key and instance |
@@ -3542,8 +3598,9 @@ not be, blocklist feed fetches that changed, kept or failed a feed, URLs
 checked and refused and the prefixes held, redirect chain hops followed,
 unresolved and cut, abuse challenges issued, reports filed and refused,
 links taken down (automatically among them) and takedowns lifted,
-redirects answered with the warning page (`outcome="taken_down"`), and
-pool usage.
+redirects answered with the warning page (`outcome="taken_down"`), API
+writes forwarded to the primary region's origin by outcome and how long it
+took to answer, and pool usage.
 
 ## Dependencies
 
@@ -3567,6 +3624,7 @@ audit` known advisories.
 | `hmac`, `sha2`, `subtle` | HMAC-SHA256 for A/B cookies and visitor hashes, SHA-256 for keys and the audit chain, constant-time comparison. |
 | `getrandom` | The OS CSPRNG for codes, keys and salts. |
 | `argon2` | argon2id for protected links' passwords. A password people choose needs a memory-hard hash, and argon2 is not code to hand-roll; it shares `digest` and `getrandom` with crates already in the tree, so it adds only itself, `blake2`, `password-hash` and `base64ct`. Built at `opt-level = 3` in the dev profile too, so tests hash in milliseconds. |
+| `http-body` | The body trait, to stream a forwarded write's body from axum into reqwest without holding it; already in the tree through axum, hyper and reqwest, so it adds no code to the build. |
 | `futures-util` | Reads a query's rows as a stream, so sketches are merged as they arrive instead of all held at once; already in the tree through axum and sqlx. |
 | `chrono` | Timestamps and UTC dates; the core uses it without its clock so it stays wasm-friendly. |
 | `tracing`, `tracing-subscriber` | Structured JSON logs with request-scoped spans. |

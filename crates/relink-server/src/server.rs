@@ -41,6 +41,7 @@ use crate::partitions;
 use crate::protect::{self, Hasher};
 use crate::ratelimit::{KeyedLimiter, Rate};
 use crate::redirect;
+use crate::region::{self, Forwarder};
 use crate::reputation::{self, ChainFollow, Recheck, Reputation, ReputationWorker};
 use crate::resolver::{HttpHops, LinkSource, Resolver};
 use crate::schedule;
@@ -95,6 +96,9 @@ pub struct App {
     pub hops: Option<HttpHops>,
     /// Abuse reports per client address (src/abuse.rs).
     pub report_limiter: KeyedLimiter<std::net::IpAddr>,
+    /// Sends API writes to the primary region's origin, on a regional
+    /// origin (`RELINK_PRIMARY_ORIGIN`, src/region.rs).
+    pub forwarder: Option<Forwarder>,
 }
 
 /// Credentials tracked by the API rate limiter (one bucket per key or person).
@@ -178,6 +182,10 @@ impl App {
                 cfg.abuse.report_rate(),
                 crate::abuse::MAX_REPORTERS_TRACKED,
             ),
+            forwarder: cfg
+                .primary_origin
+                .as_ref()
+                .map(|o| Forwarder::new(o).expect("the HTTP client for the primary origin builds")),
             shutting_down: AtomicBool::new(false),
             change_feed: AtomicBool::new(false),
             kv_wake: Arc::new(Notify::new()),
@@ -352,7 +360,7 @@ pub fn public_router(app: Arc<App>) -> Router {
     let import = Router::new()
         .route("/v1/jobs/import", post(jobs::create_import))
         .layer(DefaultBodyLimit::disable());
-    Router::new()
+    let router = Router::new()
         .merge(api)
         .merge(edge)
         .merge(import)
@@ -365,7 +373,19 @@ pub fn public_router(app: Arc<App>) -> Router {
         // or its 404 page (src/redirect.rs), and a POST a protected link's
         // form there (src/protect.rs); on the default domain, and for other
         // methods, it is an unknown path as before.
-        .fallback(redirect::fallback)
+        .fallback(redirect::fallback);
+    // A regional origin sends API writes to the primary region's origin,
+    // inside the request context so they are logged and counted here too;
+    // other deployments do not pay for the check.
+    let router = if app.forwarder.is_some() {
+        router.layer(axum::middleware::from_fn_with_state(
+            app.clone(),
+            region::forward_writes,
+        ))
+    } else {
+        router
+    };
+    router
         .layer(axum::middleware::from_fn_with_state(
             app.clone(),
             api::request_context,

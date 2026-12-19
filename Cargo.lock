@@ -1712,6 +1712,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.3",
  "hmac",
+ "http-body",
  "proptest",
  "relink-core",
  "relink-edge",

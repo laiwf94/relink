@@ -78,6 +78,33 @@ impl Histogram {
     }
 }
 
+/// How a write forwarded to the primary region's origin ended
+/// (src/region.rs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForwardOutcome {
+    /// The primary origin answered (whatever its status).
+    Answered,
+    /// It could not be reached: nothing was sent, so nothing was written.
+    Unreachable,
+    /// It was sent but no answer came; it may have been applied.
+    Failed,
+}
+
+impl ForwardOutcome {
+    const ALL: [ForwardOutcome; 3] = [
+        ForwardOutcome::Answered,
+        ForwardOutcome::Unreachable,
+        ForwardOutcome::Failed,
+    ];
+    fn label(self) -> &'static str {
+        match self {
+            ForwardOutcome::Answered => "answered",
+            ForwardOutcome::Unreachable => "unreachable",
+            ForwardOutcome::Failed => "failed",
+        }
+    }
+}
+
 /// How a redirect request ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -327,6 +354,10 @@ pub struct Gauges {
 pub struct Metrics {
     pub redirect_latency: Histogram,
     pub api_latency: Histogram,
+    /// Time for the primary region's origin to answer a forwarded write,
+    /// up to its response headers.
+    pub forward_latency: Histogram,
+    forwards: [Counter; ForwardOutcome::ALL.len()],
     outcomes: [Counter; Outcome::ALL.len()],
     cache: [Counter; CacheResult::ALL.len()],
     db_errors: [Counter; DbOp::ALL.len()],
@@ -480,6 +511,8 @@ impl Default for Metrics {
         Metrics {
             redirect_latency: Histogram::new(LATENCY_BOUNDS),
             api_latency: Histogram::new(LATENCY_BOUNDS),
+            forward_latency: Histogram::new(LATENCY_BOUNDS),
+            forwards: Default::default(),
             outcomes: Default::default(),
             cache: Default::default(),
             db_errors: Default::default(),
@@ -591,6 +624,12 @@ impl Metrics {
     pub fn quota_exceeded_count(&self, kind: QuotaKind) -> u64 {
         self.quotas[kind as usize].get()
     }
+    pub fn forwarded(&self, o: ForwardOutcome) {
+        self.forwards[o as usize].inc();
+    }
+    pub fn forwarded_count(&self, o: ForwardOutcome) -> u64 {
+        self.forwards[o as usize].get()
+    }
     pub fn outcome(&self, o: Outcome) {
         self.outcomes[o as usize].inc();
     }
@@ -634,6 +673,20 @@ impl Metrics {
             &mut out,
             "relink_api_duration_seconds",
             "Time to answer a management API request.",
+        );
+        self.forward_latency.render(
+            &mut out,
+            "relink_region_forward_duration_seconds",
+            "Time for the primary region's origin to answer a forwarded write.",
+        );
+        family(
+            &mut out,
+            "relink_region_forwards_total",
+            "API writes forwarded to the primary region's origin, by outcome.",
+            "outcome",
+            ForwardOutcome::ALL
+                .iter()
+                .map(|o| (o.label(), self.forwarded_count(*o))),
         );
         family(
             &mut out,
@@ -1280,6 +1333,10 @@ mod tests {
         m.dropped(DropReason::QueueFull, 5);
         m.probe(ProbeResult::Blocked);
         m.redirect_latency.observe(Duration::from_micros(20));
+        m.forwarded(ForwardOutcome::Answered);
+        m.forwarded(ForwardOutcome::Failed);
+        m.forwarded(ForwardOutcome::Failed);
+        m.forward_latency.observe(Duration::from_millis(80));
         let text = m.render(&gauges());
         for needle in [
             "relink_redirects_total{outcome=\"redirect\"} 2",
@@ -1297,6 +1354,10 @@ mod tests {
             "relink_cache_requests_total{result=\"filtered\"} 0",
             "relink_redirect_requests_total 1",
             "# TYPE relink_redirect_duration_seconds histogram",
+            "relink_region_forwards_total{outcome=\"answered\"} 1",
+            "relink_region_forwards_total{outcome=\"unreachable\"} 0",
+            "relink_region_forwards_total{outcome=\"failed\"} 2",
+            "relink_region_forward_duration_seconds_bucket{le=\"0.1\"} 1",
         ] {
             assert!(text.contains(needle), "missing {needle}");
         }

@@ -128,6 +128,8 @@
 //! | `RELINK_DB_TIMEOUT_MS` | `2000` | Bound on every query, including waiting for a connection |
 //! | `RELINK_DATABASE_REPLICA_URLS` | unset | Read replicas of the database, comma-separated `postgres://` URLs (up to 16): redirect lookups on a cache miss go to one that has replayed the link's last change, else to the primary; each gets pools sized as the two above |
 //! | `RELINK_REPLICA_API_READS` | `false` | API reads of links, tags and folders may use the replicas too, each caller held to its own writes; writes answer with `Relink-Read-After`, which a client sends back to keep that across instances |
+//! | `RELINK_PRIMARY_ORIGIN` | unset | Makes this a regional origin: API writes (any method but GET, HEAD and OPTIONS under `/v1/`) are sent as they are to this origin in the primary database's region, such as `https://origin.eu.example.com`, and its answer passed back; one long round trip instead of one per statement. Needs `RELINK_CLIENT_IP_HEADER`, and the primary region's origins must list this one in `RELINK_TRUSTED_PROXIES` |
+//! | `RELINK_PRIMARY_ORIGIN_TIMEOUT_MS` | `30000` | Longest wait for the next byte from the primary origin (100 to 600000); then 504, and the write may have been applied |
 //! | `RELINK_CODE_FILTER` | `true` | Answer codes that no link has from a cuckoo filter of every link key (2.5 to 5 bytes per link), confirmed by one `pg_notify` round trip shared by every request waiting, instead of a lookup each |
 //! | `RELINK_REDIRECT_MAX_AGE_S` | `0` | `Cache-Control: max-age` for redirects that never vary |
 //! | `RELINK_SHUTDOWN_TIMEOUT_S` | `10` | One budget for the whole shutdown: draining requests, flushing clicks, returning leases |

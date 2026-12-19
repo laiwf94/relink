@@ -3,7 +3,7 @@
   "info": {
     "title": "relink",
     "version": "0.1.0",
-    "description": "URL shortener. Redirects are served at /{code}; links are managed under /v1 with an API key (Authorization: Bearer rlk_...) or, for people, a session from OpenID Connect sign-in. Errors are {\"error\":{\"code\",\"message\",\"request_id\"}}.",
+    "description": "URL shortener. Redirects are served at /{code}; links are managed under /v1 with an API key (Authorization: Bearer rlk_...) or, for people, a session from OpenID Connect sign-in. Errors are {\"error\":{\"code\",\"message\",\"request_id\"}}. On a regional origin (RELINK_PRIMARY_ORIGIN), writes are answered by the primary region's origin; if it cannot be reached the answer is 503 unavailable and nothing was written, and if it was reached but did not answer, 502 bad_gateway or 504 gateway_timeout, and the write may have been applied.",
     "license": { "name": "MIT", "identifier": "MIT" }
   },
   "servers": [{ "url": "/" }],
@@ -1539,7 +1539,7 @@
             "type": "object",
             "required": ["code", "message", "request_id"],
             "properties": {
-              "code": { "enum": ["invalid_argument", "unauthenticated", "permission_denied", "quota_exceeded", "not_found", "method_not_allowed", "already_exists", "payload_too_large", "unsupported_media_type", "destination_blocked", "velocity_exceeded", "resource_exhausted", "failed_precondition", "internal", "unavailable"] },
+              "code": { "enum": ["invalid_argument", "unauthenticated", "permission_denied", "quota_exceeded", "not_found", "method_not_allowed", "already_exists", "payload_too_large", "unsupported_media_type", "destination_blocked", "velocity_exceeded", "resource_exhausted", "failed_precondition", "internal", "unavailable", "bad_gateway", "gateway_timeout"] },
               "message": { "type": "string" },
               "request_id": { "type": "string" }
             }

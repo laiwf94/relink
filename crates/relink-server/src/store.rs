@@ -1718,6 +1718,12 @@ impl Db {
         self.replicas.is_some()
     }
 
+    /// Whether API reads may use the replicas (`RELINK_REPLICA_API_READS`),
+    /// and so whether callers' writes are tracked at all.
+    pub fn replica_api_reads(&self) -> bool {
+        self.replicas.as_ref().is_some_and(|r| r.api_reads)
+    }
+
     /// Where reads that could use a replica were served.
     pub fn replica_stats(&self) -> ReplicaStats {
         use std::sync::atomic::Ordering;

@@ -137,6 +137,9 @@ pub struct Config {
     pub database_replica_urls: Vec<String>,
     /// API reads may use the replicas too (`RELINK_REPLICA_API_READS`).
     pub replica_api_reads: bool,
+    /// An origin in the primary database's region that this one forwards
+    /// API writes to (`RELINK_PRIMARY_ORIGIN`); `None` writes here.
+    pub primary_origin: Option<PrimaryOrigin>,
     /// Answer made-up codes from a cuckoo filter of every link key
     /// (`RELINK_CODE_FILTER`, src/codefilter.rs).
     pub code_filter: bool,
@@ -229,6 +232,7 @@ impl fmt::Debug for Config {
                 &vec!["<redacted>"; self.database_replica_urls.len()],
             )
             .field("replica_api_reads", &self.replica_api_reads)
+            .field("primary_origin", &self.primary_origin)
             .field("code_filter", &self.code_filter)
             .field("addr", &self.addr)
             .field("admin_addr", &self.admin_addr)
@@ -396,6 +400,13 @@ impl Config {
         if replica_api_reads && database_replica_urls.is_empty() {
             return Err("RELINK_REPLICA_API_READS needs RELINK_DATABASE_REPLICA_URLS".into());
         }
+        let primary_origin = match v.raw("RELINK_PRIMARY_ORIGIN") {
+            None => None,
+            Some(raw) => Some(PrimaryOrigin {
+                base: parse_origin(raw.trim())?,
+                timeout: v.millis("RELINK_PRIMARY_ORIGIN_TIMEOUT_MS", 30_000, 100, 600_000)?,
+            }),
+        };
         let public_base_url = v
             .raw("RELINK_PUBLIC_BASE_URL")
             .unwrap_or_else(|| "http://localhost:8080".into())
@@ -641,6 +652,7 @@ impl Config {
             database_url,
             database_replica_urls,
             replica_api_reads,
+            primary_origin,
             code_filter: v.bool("RELINK_CODE_FILTER", true)?,
             addr: v.addr("RELINK_ADDR", "0.0.0.0:8080")?,
             admin_addr: v.addr("RELINK_ADMIN_ADDR", "127.0.0.1:9090")?,
@@ -880,8 +892,50 @@ impl Config {
                     .into(),
             );
         }
+        if cfg.primary_origin.is_some() && cfg.client_ip_header.is_none() {
+            // Forwarded writes all come from this origin's address; without
+            // a header to name the client in, the primary's per-address
+            // limits (key lookups, abuse reports) would count every client
+            // of the region as one.
+            return Err(
+                "RELINK_PRIMARY_ORIGIN needs RELINK_CLIENT_IP_HEADER, which forwarded writes \
+                 carry the client's address in; list the regional origins in the primary \
+                 origins' RELINK_TRUSTED_PROXIES"
+                    .into(),
+            );
+        }
         Ok(cfg)
     }
+}
+
+/// Where a regional origin forwards API writes (src/region.rs).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrimaryOrigin {
+    /// Scheme, host and port, without a trailing slash: `https://eu.example`.
+    pub base: String,
+    /// Longest wait for the next byte of the primary origin's answer
+    /// (`RELINK_PRIMARY_ORIGIN_TIMEOUT_MS`); a write may stream a large
+    /// upload, so there is no bound on the whole exchange.
+    pub timeout: Duration,
+}
+
+/// `RELINK_PRIMARY_ORIGIN`: an http or https URL with a host and nothing
+/// after it but an optional `/`.
+fn parse_origin(raw: &str) -> Result<String, String> {
+    const ERR: &str = "RELINK_PRIMARY_ORIGIN must be an http:// or https:// origin such as \
+                       https://origin.eu.example.com, without a path, query or credentials";
+    let u = url::Url::parse(raw).map_err(|_| ERR)?;
+    if !matches!(u.scheme(), "http" | "https")
+        || u.host_str().is_none_or(str::is_empty)
+        || !u.username().is_empty()
+        || u.password().is_some()
+        || u.path() != "/"
+        || u.query().is_some()
+        || u.fragment().is_some()
+    {
+        return Err(ERR.into());
+    }
+    Ok(u.as_str().trim_end_matches('/').to_owned())
 }
 
 #[cfg(test)]
@@ -895,6 +949,69 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         Config::from_vars(&move |k| map.get(k).cloned())
+    }
+
+    #[test]
+    fn primary_origin() {
+        let base = [
+            ("RELINK_DATABASE_URL", "postgres://x/y"),
+            ("RELINK_TRUSTED_PROXIES", "10.0.0.0/8"),
+            ("RELINK_CLIENT_IP_HEADER", "x-forwarded-for"),
+        ];
+        assert_eq!(from(&base).unwrap().primary_origin, None);
+        let with = |origin: &str, extra: &[(&'static str, &'static str)]| {
+            let mut pairs: Vec<(&str, &str)> = base.to_vec();
+            pairs.push(("RELINK_PRIMARY_ORIGIN", origin));
+            pairs.extend_from_slice(extra);
+            from(&pairs)
+        };
+        let c = with(" https://Origin.EU.example:8443/ ", &[]).unwrap();
+        assert_eq!(
+            c.primary_origin,
+            Some(PrimaryOrigin {
+                base: "https://origin.eu.example:8443".into(),
+                timeout: Duration::from_secs(30),
+            })
+        );
+        assert!(format!("{c:?}").contains("origin.eu.example"));
+        let c = with(
+            "http://10.1.2.3",
+            &[("RELINK_PRIMARY_ORIGIN_TIMEOUT_MS", "2500")],
+        )
+        .unwrap();
+        let p = c.primary_origin.unwrap();
+        assert_eq!(
+            (p.base.as_str(), p.timeout),
+            ("http://10.1.2.3", Duration::from_millis(2500))
+        );
+        for bad in [
+            "origin.eu.example",
+            "ftp://origin.eu.example",
+            "https://u:p@origin.eu.example",
+            "https://origin.eu.example/v1",
+            "https://origin.eu.example/?a=1",
+            "https://origin.eu.example/#x",
+            "http://",
+        ] {
+            let err = with(bad, &[]).unwrap_err();
+            assert!(
+                err.contains("RELINK_PRIMARY_ORIGIN must be"),
+                "{bad}: {err}"
+            );
+        }
+        let err = with(
+            "https://o.example",
+            &[("RELINK_PRIMARY_ORIGIN_TIMEOUT_MS", "50")],
+        )
+        .unwrap_err();
+        assert!(err.contains("RELINK_PRIMARY_ORIGIN_TIMEOUT_MS"), "{err}");
+        // The client's address has to travel with the write.
+        let err = from(&[
+            ("RELINK_DATABASE_URL", "postgres://x/y"),
+            ("RELINK_PRIMARY_ORIGIN", "https://o.example"),
+        ])
+        .unwrap_err();
+        assert!(err.contains("needs RELINK_CLIENT_IP_HEADER"), "{err}");
     }
 
     #[test]
