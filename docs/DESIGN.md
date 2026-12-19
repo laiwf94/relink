@@ -821,7 +821,8 @@ Freshness follows HTTP's stale-while-revalidate and stale-if-error
 | under TTL + 24 h | expired | waits up to 100 ms for a refresh, else serves it |
 | older | gone | treated as a miss |
 
-Codes the database does not know are cached as negative entries for 10 s.
+Codes the database does not know are cached as negative entries for 10 s,
+and most never reach the database at all ("Codes that do not exist").
 Strings that cannot be codes are refused before the cache.
 
 A fourth state, *suspect*, covers entries that may describe a link as it was
@@ -908,6 +909,52 @@ write was answered with; a position beyond any the instance has seen is
 treated as pending and resolved by asking the primary, so a made-up one
 cannot hold reads to the primary. The KV sync, abuse checks and everything
 else that must see the latest row read from the primary.
+
+### Codes that do not exist
+
+A made-up code misses the cache, and without help each one costs a lookup:
+a flood of them takes the lookup slots from real misses. So each instance
+keeps a cuckoo filter of every link key (`src/codefilter.rs`; Fan et al.,
+"Cuckoo Filter: Practically Better Than Bloom", CoNEXT 2014): 16-bit
+fingerprints in buckets of four, two candidate buckets per key, keys hashed
+with SipHash under a random key. A table has a power of two buckets, built
+for at most 80% load: 2.5 to 5 bytes per link (4 MiB for a million), and
+one made-up code in about 8,000 is a false positive, which costs the lookup it would have cost
+anyway. A cuckoo filter rather than a Bloom filter because it is smaller at
+this false-positive rate and a check reads two cache lines, not one per
+hash function.
+
+The filter is built when the change listener connects: its size from the
+planner's row estimate, then every key read in pages of 10,000 by ID, while
+change notifications already insert into the new table. Each notification
+inserts its link's key. Nothing is removed, since a notification does not say
+whether the link was deleted; deleted codes stay as false positives until the
+next build. A build happens on every reconnect, and when an insert finds the
+table full (a relocation chain of 500 kicks failed), at twice the size; the
+key that did not fit is kept aside, so nothing inserted is lost meanwhile.
+Until a build has read every key, and from the moment the listener drops,
+the filter answers nothing and misses are looked up as before.
+
+A "no" from the table is not enough. A link created on another instance can
+be requested here before its notification arrives: the creator has the
+short URL as soon as the transaction commits. The *sync handshake* closes
+that window. Each instance listens on a channel of its own,
+`relink_sync_<random>`, on the same connection as the link changes. To
+answer "no such code" it sends `pg_notify(<channel>, <n>)` and waits for
+`n` to come back. Postgres delivers notifications in commit order, so by
+then every transaction that committed before the sync was sent has had its
+notification applied. Whoever asks for a new code learnt it after the
+commit, so before the request arrived, so before the sync; the filter is
+asked again and the answer is exact. Requests share syncs: a request needs
+one numbered above every sync already started, and at most one is in
+flight, so a flood of made-up codes costs one statement that touches no
+table per round trip, however many codes. If the sync fails or does not
+come back within 500 ms, the code is looked up. The answer is cached as a
+negative entry like any other, so the same made-up code again costs nothing.
+
+The filter's state is in /metrics (`relink_code_filter_ready`, `_keys`,
+`_bytes`, `_syncs_total`, and `result="filtered"` on
+`relink_cache_requests_total`). `RELINK_CODE_FILTER=false` turns it off.
 
 ### Targeting rules
 
@@ -3539,9 +3586,9 @@ larger than that.
 
 ## At a larger scale
 
-A membership filter (Bloom or cuckoo) of all codes, maintained from the change
-feed, would answer most made-up codes without a query; it needs an answer for
-codes created on another instance before the filter hears about them.
+Every instance holds the whole code filter: about 270 MB at a hundred million
+links. Past that, each instance could hold the filter
+for the domains it serves.
 Partitioning `click_daily` by month would make retention a `DROP PARTITION`.
 Per-key rate limits are per instance; a global limit needs a shared counter.
 At the edge, a click-limited link now costs a hop to wherever its Durable

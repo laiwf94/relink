@@ -24,6 +24,7 @@ use tokio::sync::Semaphore;
 use url::Url;
 
 use crate::cache::{Cache, Freshness, Lookup};
+use crate::codefilter::CodeFilter;
 use crate::health::{SafeResolver, blocked_literal, is_blocked};
 use crate::metrics::{CacheResult, DbOp, Metrics};
 use crate::model::Link;
@@ -109,6 +110,8 @@ pub struct Resolver {
     permits: Arc<Semaphore>,
     breaker: Arc<Breaker>,
     metrics: Arc<Metrics>,
+    /// Answers made-up codes without a lookup, when built (src/codefilter.rs).
+    filter: Option<Arc<CodeFilter>>,
 }
 
 impl Resolver {
@@ -128,7 +131,19 @@ impl Resolver {
                 open_until_ms: AtomicU64::new(0),
             }),
             metrics,
+            filter: None,
         }
+    }
+
+    /// Consults `filter` before looking up a code nothing is cached for,
+    /// and keeps it current with every invalidation.
+    pub fn with_filter(mut self, filter: Arc<CodeFilter>) -> Resolver {
+        self.filter = Some(filter);
+        self
+    }
+
+    pub fn filter(&self) -> Option<&Arc<CodeFilter>> {
+        self.filter.as_ref()
     }
 
     /// Whether recent lookups failed and the request path is skipping them.
@@ -199,6 +214,16 @@ impl Resolver {
                 }
             }
             Lookup::Miss => {
+                if let Some(filter) = &self.filter {
+                    // Taken first: if the code changes meanwhile, the
+                    // negative entry is stored as suspect.
+                    let token = self.cache.begin_load();
+                    if filter.absent(code).await {
+                        self.metrics.cache(CacheResult::Filtered);
+                        self.cache.insert(code, None, Instant::now(), token);
+                        return Resolved::NotFound;
+                    }
+                }
                 self.metrics.cache(CacheResult::Miss);
                 if self.breaker.is_open() {
                     return Resolved::Unavailable;
@@ -262,6 +287,9 @@ impl Resolver {
     /// Drops the cached entry for a changed link.
     pub fn invalidate(&self, code: &str) {
         self.metrics.invalidations.inc();
+        if let Some(filter) = &self.filter {
+            filter.insert(code);
+        }
         self.source.changed(code);
         self.cache.invalidate(code);
     }
@@ -656,6 +684,76 @@ mod tests {
         assert_eq!(m.cache_count(CacheResult::Hit), 1);
         assert_eq!(m.cache_count(CacheResult::NegativeHit), 1);
         assert_eq!(m.cache_count(CacheResult::Miss), 2);
+    }
+
+    /// The filter's keys, and syncs handed straight back to it.
+    struct FilterRig(Arc<MemorySource>, Arc<crate::codefilter::CodeFilter>);
+
+    impl crate::codefilter::KeySource for FilterRig {
+        fn estimate(&self) -> BoxFuture<'_, Result<usize, DbError>> {
+            Box::pin(async { Ok(0) })
+        }
+        fn page(&self, after: i64, _: i64) -> BoxFuture<'_, Result<Vec<(i64, String)>, DbError>> {
+            Box::pin(async move {
+                let links = self.0.links.lock().unwrap();
+                if after > 0 {
+                    return Ok(Vec::new());
+                }
+                Ok(links.keys().map(|k| (1, k.clone())).collect())
+            })
+        }
+    }
+
+    impl crate::codefilter::SyncSender for FilterRig {
+        fn send<'a>(&'a self, _: &'a str, n: u64) -> BoxFuture<'a, Result<(), DbError>> {
+            Box::pin(async move {
+                self.1.heard(&n.to_string());
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn the_code_filter_answers_made_up_codes() {
+        use crate::codefilter::{CodeFilter, run_builds, run_syncs};
+        let src = Arc::new(MemorySource::default());
+        src.links.lock().unwrap().insert("abc".into(), link("abc"));
+        let filter = Arc::new(CodeFilter::default());
+        let metrics = Arc::new(Metrics::default());
+        let r = Resolver::new(Cache::new(cfg()), src.clone(), 4, metrics.clone())
+            .with_filter(filter.clone());
+        assert!(r.filter().is_some());
+        let rig = Arc::new(FilterRig(src.clone(), filter.clone()));
+        let (_stop, rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(run_builds(filter.clone(), rig.clone(), rx.clone()));
+        tokio::spawn(run_syncs(filter.clone(), rig, rx));
+
+        // Not built yet: looked up as before.
+        assert_eq!(r.resolve("nope").await, Resolved::NotFound);
+        assert_eq!(src.calls.load(Ordering::SeqCst), 1);
+
+        filter.feed_up();
+        while !filter.is_ready() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // Made up: answered without a lookup, then from the negative cache.
+        assert_eq!(r.resolve("madeup").await, Resolved::NotFound);
+        assert_eq!(r.resolve("madeup").await, Resolved::NotFound);
+        assert_eq!(src.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(metrics.cache_count(CacheResult::Filtered), 1);
+        assert_eq!(metrics.cache_count(CacheResult::NegativeHit), 1);
+        // A real link is still looked up.
+        assert!(matches!(r.resolve("abc").await, Resolved::Found(_)));
+        assert_eq!(src.calls.load(Ordering::SeqCst), 2);
+
+        // A link created elsewhere: its notification invalidates the code,
+        // which puts it in the filter, so the next request looks it up.
+        src.links.lock().unwrap().insert("new".into(), link("new"));
+        r.invalidate("madeup");
+        r.invalidate("new");
+        assert!(matches!(r.resolve("new").await, Resolved::Found(_)));
+        assert_eq!(src.calls.load(Ordering::SeqCst), 3);
+        assert_eq!(filter.stats().keys, 3);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

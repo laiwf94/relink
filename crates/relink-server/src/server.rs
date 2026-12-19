@@ -24,6 +24,7 @@ use crate::api;
 use crate::auth::{Authenticator, Credential, LookupLimits};
 use crate::cache::Cache;
 use crate::clicks::{ClickEvent, ClickQueue, ClickSink, Flusher};
+use crate::codefilter::{self, CodeFilter};
 use crate::config::Config;
 use crate::conversions;
 use crate::dns::{DnsClient, parse_resolv_conf};
@@ -119,12 +120,19 @@ impl App {
             HeaderValue::from_str(&format!("private, max-age={}", cfg.redirect_max_age))
                 .expect("digits are header-safe");
         let app = App {
-            resolver: Resolver::new(
-                Cache::new(cfg.cache),
-                source,
-                cfg.lookup_concurrency,
-                metrics.clone(),
-            ),
+            resolver: {
+                let r = Resolver::new(
+                    Cache::new(cfg.cache),
+                    source,
+                    cfg.lookup_concurrency,
+                    metrics.clone(),
+                );
+                if cfg.code_filter {
+                    r.with_filter(Arc::new(CodeFilter::default()))
+                } else {
+                    r
+                }
+            },
             limiter: ClickLimiter::new(leases, cfg.max_lease).with_metrics(metrics.clone()),
             clicks,
             signer: Signer::new(key),
@@ -195,6 +203,11 @@ impl App {
             live_streams: self.live.streams(),
             reputation_prefixes: self.reputation.prefixes().len(),
             anomaly_links: self.metrics.anomaly_links.load(Ordering::Relaxed) as usize,
+            code_filter: self
+                .resolver
+                .filter()
+                .map(|f| f.stats())
+                .unwrap_or_default(),
         }
     }
 
@@ -530,6 +543,21 @@ pub async fn start(cfg: Config, db: Db) -> Result<Running, String> {
     let sink: Arc<dyn ClickSink> = Arc::new(db.clone());
     let flusher = tokio::spawn(Flusher::new(sink, metrics.clone(), cfg.flush).run(rx, drain_rx));
     let listener = tokio::spawn(listen_for_changes(app.clone(), bg_rx.clone()));
+    let code_filter: Vec<JoinHandle<()>> = match app.resolver.filter() {
+        Some(f) => vec![
+            tokio::spawn(codefilter::run_builds(
+                f.clone(),
+                Arc::new(db.clone()),
+                bg_rx.clone(),
+            )),
+            tokio::spawn(codefilter::run_syncs(
+                f.clone(),
+                Arc::new(db.clone()),
+                bg_rx.clone(),
+            )),
+        ],
+        None => Vec::new(),
+    };
     let live_sink: Arc<dyn LiveSink> = Arc::new(db.clone());
     let relay = tokio::spawn(app.live.clone().run_relay(live_sink, bg_rx.clone()));
     let maintenance = tokio::spawn(maintain(app.clone(), bg_rx.clone()));
@@ -671,6 +699,7 @@ pub async fn start(cfg: Config, db: Db) -> Result<Running, String> {
             scheduler,
             reputation_worker,
         ];
+        tasks.extend(code_filter);
         tasks.extend(recheck);
         tasks.extend(health);
         tasks.extend(deliveries);
@@ -733,6 +762,11 @@ async fn listen_for_changes(app: Arc<App>, mut stop: watch::Receiver<bool>) {
             l.eager_reconnect(false);
             l.listen(CHANGES_CHANNEL).await?;
             l.listen(LIVE_CHANNEL).await?;
+            // Syncs must come back on this connection, ordered with the
+            // link changes (src/codefilter.rs).
+            if let Some(f) = app.resolver.filter() {
+                l.listen(f.channel()).await?;
+            }
             Ok::<_, sqlx::Error>(l)
         };
         let connected = tokio::select! {
@@ -763,6 +797,9 @@ async fn listen_for_changes(app: Arc<App>, mut stop: watch::Receiver<bool>) {
         acme::spawn_reload(app.clone());
         tls::spawn_reload(app.clone());
         app.reputation.wake.notify_one();
+        if let Some(f) = app.resolver.filter() {
+            f.feed_up();
+        }
         app.change_feed.store(true, Ordering::Release);
         tracing::info!("listening for link changes");
         loop {
@@ -771,6 +808,10 @@ async fn listen_for_changes(app: Arc<App>, mut stop: watch::Receiver<bool>) {
                     Ok(Some(n)) => {
                         if n.channel() == LIVE_CHANNEL {
                             app.live.receive(n.payload());
+                        } else if n.channel() != CHANGES_CHANNEL {
+                            if let Some(f) = app.resolver.filter() {
+                                f.heard(n.payload());
+                            }
                         } else if n.payload() == DOMAINS_CHANGED {
                             domains::spawn_reload(app.clone());
                             // A newly verified domain needs a certificate;
@@ -789,6 +830,9 @@ async fn listen_for_changes(app: Arc<App>, mut stop: watch::Receiver<bool>) {
                     }
                     Ok(None) | Err(_) => {
                         app.change_feed.store(false, Ordering::Release);
+                        if let Some(f) = app.resolver.filter() {
+                            f.feed_lost();
+                        }
                         app.metrics.db_error(DbOp::Listen);
                         tracing::warn!("change listener lost its connection; reconnecting");
                         break;

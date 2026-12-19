@@ -137,6 +137,9 @@ pub struct Config {
     pub database_replica_urls: Vec<String>,
     /// API reads may use the replicas too (`RELINK_REPLICA_API_READS`).
     pub replica_api_reads: bool,
+    /// Answer made-up codes from a cuckoo filter of every link key
+    /// (`RELINK_CODE_FILTER`, src/codefilter.rs).
+    pub code_filter: bool,
     pub addr: SocketAddr,
     pub admin_addr: SocketAddr,
     pub public_base_url: String,
@@ -226,6 +229,7 @@ impl fmt::Debug for Config {
                 &vec!["<redacted>"; self.database_replica_urls.len()],
             )
             .field("replica_api_reads", &self.replica_api_reads)
+            .field("code_filter", &self.code_filter)
             .field("addr", &self.addr)
             .field("admin_addr", &self.admin_addr)
             .field("public_base_url", &self.public_base_url)
@@ -637,6 +641,7 @@ impl Config {
             database_url,
             database_replica_urls,
             replica_api_reads,
+            code_filter: v.bool("RELINK_CODE_FILTER", true)?,
             addr: v.addr("RELINK_ADDR", "0.0.0.0:8080")?,
             admin_addr: v.addr("RELINK_ADMIN_ADDR", "127.0.0.1:9090")?,
             public_base_url,
@@ -898,6 +903,13 @@ mod tests {
         let c = from(&[base]).unwrap();
         assert!(c.database_replica_urls.is_empty());
         assert!(!c.replica_api_reads);
+        assert!(c.code_filter);
+        assert!(
+            !from(&[base, ("RELINK_CODE_FILTER", "false")])
+                .unwrap()
+                .code_filter
+        );
+        assert!(from(&[base, ("RELINK_CODE_FILTER", "maybe")]).is_err());
         let c = from(&[
             base,
             (

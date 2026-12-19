@@ -168,15 +168,18 @@ pub enum CacheResult {
     StaleOnError,
     /// Nothing usable; the request waited for the database.
     Miss,
+    /// Nothing cached, and the code filter showed no such code exists.
+    Filtered,
 }
 
 impl CacheResult {
-    const ALL: [CacheResult; 5] = [
+    const ALL: [CacheResult; 6] = [
         CacheResult::Hit,
         CacheResult::NegativeHit,
         CacheResult::Stale,
         CacheResult::StaleOnError,
         CacheResult::Miss,
+        CacheResult::Filtered,
     ];
     fn label(self) -> &'static str {
         match self {
@@ -185,6 +188,7 @@ impl CacheResult {
             CacheResult::Stale => "stale",
             CacheResult::StaleOnError => "stale_on_error",
             CacheResult::Miss => "miss",
+            CacheResult::Filtered => "filtered",
         }
     }
 }
@@ -315,6 +319,8 @@ pub struct Gauges {
     pub reputation_prefixes: usize,
     /// Links whose click rate is scored (src/clicks.rs).
     pub anomaly_links: usize,
+    /// The code filter (src/codefilter.rs).
+    pub code_filter: crate::codefilter::FilterStats,
 }
 
 /// Every metric the service exports.
@@ -322,7 +328,7 @@ pub struct Metrics {
     pub redirect_latency: Histogram,
     pub api_latency: Histogram,
     outcomes: [Counter; Outcome::ALL.len()],
-    cache: [Counter; 5],
+    cache: [Counter; CacheResult::ALL.len()],
     db_errors: [Counter; DbOp::ALL.len()],
     drops: [Counter; 4],
     probes: [Counter; 4],
@@ -1121,7 +1127,7 @@ impl Metrics {
                 "# HELP {name} {help}\n# TYPE {name} counter\n{name} {value}"
             );
         }
-        let gauges: [(&str, &str, u64); 11] = [
+        let gauges: [(&str, &str, u64); 14] = [
             (
                 "relink_click_queue_depth",
                 "Clicks waiting in the in-memory queue.",
@@ -1177,6 +1183,21 @@ impl Metrics {
                 "Links whose click rate is scored for anomalies, 64 bytes each.",
                 g.anomaly_links as u64,
             ),
+            (
+                "relink_code_filter_ready",
+                "1 while the code filter holds every link key and answers made-up codes.",
+                g.code_filter.ready as u64,
+            ),
+            (
+                "relink_code_filter_keys",
+                "Link keys in the code filter.",
+                g.code_filter.keys as u64,
+            ),
+            (
+                "relink_code_filter_bytes",
+                "Bytes of fingerprints in the code filter.",
+                g.code_filter.bytes as u64,
+            ),
         ];
         for (name, help, value) in gauges {
             let _ = writeln!(
@@ -1184,6 +1205,13 @@ impl Metrics {
                 "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}"
             );
         }
+        let _ = writeln!(
+            out,
+            "# HELP relink_code_filter_syncs_total Sync round trips sent to confirm made-up codes.\n\
+             # TYPE relink_code_filter_syncs_total counter\n\
+             relink_code_filter_syncs_total {}",
+            g.code_filter.syncs
+        );
         out
     }
 }
@@ -1218,6 +1246,12 @@ mod tests {
             live_streams: 4,
             reputation_prefixes: 5,
             anomaly_links: 6,
+            code_filter: crate::codefilter::FilterStats {
+                ready: true,
+                keys: 8,
+                bytes: 8192,
+                syncs: 9,
+            },
         }
     }
 
@@ -1256,6 +1290,11 @@ mod tests {
             "relink_click_queue_depth 3",
             "relink_cache_entries 7",
             "relink_click_anomaly_links 6",
+            "relink_code_filter_ready 1",
+            "relink_code_filter_keys 8",
+            "relink_code_filter_bytes 8192",
+            "relink_code_filter_syncs_total 9",
+            "relink_cache_requests_total{result=\"filtered\"} 0",
             "relink_redirect_requests_total 1",
             "# TYPE relink_redirect_duration_seconds histogram",
         ] {

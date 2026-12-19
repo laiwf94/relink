@@ -34,6 +34,7 @@ pub mod cache;
 pub mod cli;
 pub mod clicks;
 pub mod code;
+pub mod codefilter;
 pub mod config;
 pub mod conversions;
 pub mod der;

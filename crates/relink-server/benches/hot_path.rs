@@ -19,6 +19,7 @@ use relink_core::qr::{EcLevel, QrCode, Render};
 use relink_server::abtest::{Signer, choose};
 use relink_server::cache::{Cache, Config as CacheConfig};
 use relink_server::classify::{device_class, referrer_host};
+use relink_server::codefilter::Cuckoo;
 use relink_server::config::Config;
 use relink_server::destination::{Policy, normalize};
 use relink_server::hll::Hll;
@@ -215,6 +216,21 @@ fn components(c: &mut Criterion) {
         b.iter(|| {
             i = (i + 7919) % codes.len();
             cache.get(&codes[i], Instant::now())
+        })
+    });
+
+    // The code filter at a million links: a 4 MiB table, larger than most
+    // L2 caches, so this includes the memory reads a check costs.
+    let mut filter = Cuckoo::with_capacity(1_000_000);
+    for i in 0..1_000_000 {
+        filter.insert(&format!("L{i:07}")).unwrap();
+    }
+    let unknown: Vec<String> = (0..100_000).map(|i| format!("U{i:07}")).collect();
+    let mut i = 0;
+    c.bench_function("code_filter_check_unknown_1m_links", |b| {
+        b.iter(|| {
+            i = (i + 7919) % unknown.len();
+            filter.contains(&unknown[i])
         })
     });
 
