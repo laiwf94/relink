@@ -137,6 +137,13 @@ pub struct Config {
     pub database_replica_urls: Vec<String>,
     /// API reads may use the replicas too (`RELINK_REPLICA_API_READS`).
     pub replica_api_reads: bool,
+    /// `database_url` (and the replica URLs) reach Postgres through a
+    /// transaction-mode pooler (`RELINK_DATABASE_POOLER=transaction`).
+    pub database_pooler: bool,
+    /// The primary without the pooler (`RELINK_DATABASE_DIRECT_URL`), for
+    /// what needs one session: migrations and the change listener. Set
+    /// exactly when `database_pooler` is.
+    pub database_direct_url: Option<String>,
     /// An origin in the primary database's region that this one forwards
     /// API writes to (`RELINK_PRIMARY_ORIGIN`); `None` writes here.
     pub primary_origin: Option<PrimaryOrigin>,
@@ -232,6 +239,11 @@ impl fmt::Debug for Config {
                 &vec!["<redacted>"; self.database_replica_urls.len()],
             )
             .field("replica_api_reads", &self.replica_api_reads)
+            .field("database_pooler", &self.database_pooler)
+            .field(
+                "database_direct_url",
+                &self.database_direct_url.as_ref().map(|_| "<redacted>"),
+            )
             .field("primary_origin", &self.primary_origin)
             .field("code_filter", &self.code_filter)
             .field("addr", &self.addr)
@@ -399,6 +411,40 @@ impl Config {
         let replica_api_reads = v.bool("RELINK_REPLICA_API_READS", false)?;
         if replica_api_reads && database_replica_urls.is_empty() {
             return Err("RELINK_REPLICA_API_READS needs RELINK_DATABASE_REPLICA_URLS".into());
+        }
+        let database_pooler = match v.raw("RELINK_DATABASE_POOLER").as_deref().map(str::trim) {
+            None | Some("none") => false,
+            Some("transaction") => true,
+            Some(other) => {
+                return Err(format!(
+                    "RELINK_DATABASE_POOLER: expected none or transaction, got {other:?}"
+                ));
+            }
+        };
+        let database_direct_url = v
+            .raw("RELINK_DATABASE_DIRECT_URL")
+            .map(|u| u.trim().to_owned());
+        match (&database_direct_url, database_pooler) {
+            (None, true) => {
+                return Err(
+                    "RELINK_DATABASE_POOLER=transaction needs RELINK_DATABASE_DIRECT_URL, \
+                     the primary without the pooler, for migrations and LISTEN"
+                        .into(),
+                );
+            }
+            (Some(_), false) => {
+                return Err(
+                    "RELINK_DATABASE_DIRECT_URL is only used with RELINK_DATABASE_POOLER=transaction"
+                        .into(),
+                );
+            }
+            (Some(u), true)
+                if !(u.starts_with("postgres://") || u.starts_with("postgresql://"))
+                    || sqlx::postgres::PgConnectOptions::from_str(u).is_err() =>
+            {
+                return Err("RELINK_DATABASE_DIRECT_URL is not a valid postgres:// URL".into());
+            }
+            _ => {}
         }
         let primary_origin = match v.raw("RELINK_PRIMARY_ORIGIN") {
             None => None,
@@ -652,6 +698,8 @@ impl Config {
             database_url,
             database_replica_urls,
             replica_api_reads,
+            database_pooler,
+            database_direct_url,
             primary_origin,
             code_filter: v.bool("RELINK_CODE_FILTER", true)?,
             addr: v.addr("RELINK_ADDR", "0.0.0.0:8080")?,
@@ -949,6 +997,48 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         Config::from_vars(&move |k| map.get(k).cloned())
+    }
+
+    #[test]
+    fn database_pooler() {
+        let url = ("RELINK_DATABASE_URL", "postgres://u:p@pooler:6432/relink");
+        let c = from(&[url]).unwrap();
+        assert!(!c.database_pooler);
+        assert_eq!(c.database_direct_url, None);
+        let c = from(&[url, ("RELINK_DATABASE_POOLER", "none")]).unwrap();
+        assert!(!c.database_pooler);
+        let c = from(&[
+            url,
+            ("RELINK_DATABASE_POOLER", " transaction "),
+            (
+                "RELINK_DATABASE_DIRECT_URL",
+                " postgres://u:secret@db:5432/relink ",
+            ),
+        ])
+        .unwrap();
+        assert!(c.database_pooler);
+        assert_eq!(
+            c.database_direct_url.as_deref(),
+            Some("postgres://u:secret@db:5432/relink")
+        );
+        let debug = format!("{c:?}");
+        assert!(debug.contains("database_pooler: true"), "{debug}");
+        assert!(!debug.contains("secret"), "{debug}");
+        let err = from(&[url, ("RELINK_DATABASE_POOLER", "transaction")]).unwrap_err();
+        assert!(err.contains("needs RELINK_DATABASE_DIRECT_URL"), "{err}");
+        let err = from(&[url, ("RELINK_DATABASE_DIRECT_URL", "postgres://db/relink")]).unwrap_err();
+        assert!(err.contains("only used with"), "{err}");
+        let err = from(&[url, ("RELINK_DATABASE_POOLER", "session")]).unwrap_err();
+        assert!(err.contains("expected none or transaction"), "{err}");
+        for bad in ["mysql://db/relink", "postgres://db:notaport/relink"] {
+            let err = from(&[
+                url,
+                ("RELINK_DATABASE_POOLER", "transaction"),
+                ("RELINK_DATABASE_DIRECT_URL", bad),
+            ])
+            .unwrap_err();
+            assert!(err.contains("not a valid postgres:// URL"), "{bad}: {err}");
+        }
     }
 
     #[test]

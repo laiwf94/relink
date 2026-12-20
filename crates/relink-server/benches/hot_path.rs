@@ -107,6 +107,7 @@ fn app(rt: &tokio::runtime::Runtime) -> Arc<App> {
             velocity: cfg.velocity,
             replicas: Vec::new(),
             replica_api_reads: false,
+            direct: None,
         },
     );
     let mut ruled = link("ruled", 1);

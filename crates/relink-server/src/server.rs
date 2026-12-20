@@ -443,6 +443,14 @@ pub fn open_db(cfg: &Config) -> Result<Db, String> {
                     "RELINK_DATABASE_REPLICA_URLS has an invalid postgres:// URL".to_owned()
                 })?,
             replica_api_reads: cfg.replica_api_reads,
+            direct: cfg
+                .database_direct_url
+                .as_deref()
+                .map(PgConnectOptions::from_str)
+                .transpose()
+                .map_err(|_| {
+                    "RELINK_DATABASE_DIRECT_URL is not a valid postgres:// URL".to_owned()
+                })?,
         },
     ))
 }
@@ -778,7 +786,7 @@ async fn listen_for_changes(app: Arc<App>, mut stop: watch::Receiver<bool>) {
     let mut wait = Duration::from_millis(200);
     loop {
         let connect = async {
-            let mut l = PgListener::connect_with(app.db.pool()).await?;
+            let mut l = PgListener::connect_with(app.db.session_pool()).await?;
             l.eager_reconnect(false);
             l.listen(CHANGES_CHANNEL).await?;
             l.listen(LIVE_CHANNEL).await?;

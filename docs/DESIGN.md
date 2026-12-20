@@ -1009,6 +1009,57 @@ applied. `relink_region_forwards_total{outcome}` counts `answered`,
 `unreachable` and `failed`, and `relink_region_forward_duration_seconds`
 times the primary origin's answers up to their headers.
 
+### Connection poolers
+
+Every instance opens its own pools (`RELINK_DB_MAX_CONNECTIONS` plus
+`RELINK_DB_LOOKUP_CONNECTIONS`, per replica too), so many instances can
+want more connections than Postgres should hold. A transaction-mode pooler
+(PgBouncer, or one of its kind) in front of the database multiplexes them:
+each transaction, or each statement outside one, gets whichever server
+connection is free, and the next client gets it after. That breaks
+anything left in a session. `RELINK_DATABASE_POOLER=transaction` says the
+database and replica URLs go through such a pooler, and the server then
+leaves nothing there:
+
+- **Startup parameters.** The pooler refuses `options` and
+  `extra_float_digits` at connect. Neither is sent: results come back in
+  binary, where the float setting means nothing, and the statement timeout
+  (`RELINK_DB_TIMEOUT_MS`), which otherwise rides in `options`, becomes the
+  role's default in this database (`ALTER ROLE CURRENT_USER IN DATABASE ..
+  SET statement_timeout`, which any role may do for itself), set after
+  every migration run. Server connections the pooler opened earlier keep
+  the default they started with until it replaces them.
+- **The redirect role.** Lookup connections normally run as
+  `relink_redirect` for their whole session: one round trip per lookup.
+  Behind a pooler that role would stay on the server connection for the
+  next client, so each lookup takes it in its own transaction instead:
+  `BEGIN READ ONLY; SET LOCAL ROLE relink_redirect` as one round trip, the
+  lookup, the commit. Three round trips to the pooler on a cache miss (and
+  on a replica too); hits never reach the database. Tenant transactions
+  already used `SET LOCAL` only.
+- **Sessions of their own.** The migrator holds a session-level advisory
+  lock, and `LISTEN` only hears a session that stays: both use
+  `RELINK_DATABASE_DIRECT_URL`, the primary without the pooler, on a pool of
+  at most two connections. Required with the pooler, refused without it.
+  `pg_notify` itself is sent inside ordinary transactions and works
+  through the pooler.
+- **Prepared statements.** sqlx prepares each query once per connection
+  under a name (`sqlx_s_<n>`) and keeps it, and a statement prepared on one
+  server connection is unknown on the next. They stay named and cached:
+  the pooler must keep prepared statements per client and prepare them
+  again on whichever server connection the client gets (PgBouncer 1.21 and
+  later with `max_prepared_statements` above 0). Unnamed statements are no
+  way around it, since sqlx parses and executes in separate round trips
+  that a pooler may give to different server connections. A pooler that
+  does not keep them fails with "prepared statement does not exist" or
+  "already exists"; the first such error is logged once with the setting
+  to change, and the request answers `unavailable`.
+
+`tests/pooler.rs` runs a server, a second instance and a replica through
+PgBouncer 1.22 in transaction mode with four server connections for dozens
+of concurrent clients, and checks that every server connection it is
+handed runs as the connecting user; CI starts that PgBouncer.
+
 ### Targeting rules
 
 `relink-core/src/rules_v2.rs` holds the rules engine both targets run:

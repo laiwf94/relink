@@ -75,6 +75,21 @@ pub const TENANT_ROLE: &str = "relink_tenant";
 /// `relink_link_by_code` (migration 0004) and has no table privileges.
 pub const REDIRECT_ROLE: &str = "relink_redirect";
 
+/// How a redirect lookup behind a transaction-mode pooler starts: the role
+/// lasts only as long as its transaction (see [`Db::connect`]).
+const LOOKUP_BEGIN: &str = "BEGIN READ ONLY; SET LOCAL ROLE relink_redirect";
+
+/// Makes `timeout` the statement timeout of the connected role in the
+/// current database, for sessions opened from now on. A role may set its
+/// own defaults without any privilege.
+fn role_timeout_sql(timeout: Duration) -> String {
+    format!(
+        "DO $$ BEGIN EXECUTE format('ALTER ROLE CURRENT_USER IN DATABASE %I SET statement_timeout = %L', \
+         current_database(), '{}ms'); END $$",
+        timeout.as_millis()
+    )
+}
+
 /// The transaction-local setting naming the workspace a tenant transaction
 /// acts for. Unset, a tenant transaction sees no rows.
 pub const WORKSPACE_SETTING: &str = "relink.workspace_id";
@@ -177,9 +192,33 @@ impl From<sqlx::Error> for DbError {
             sqlx::Error::Database(db) if db.code().is_some_and(|c| c.starts_with("57P")) => {
                 DbError::Unavailable(e.to_string())
             }
+            sqlx::Error::Database(db)
+                if lost_prepared_statement(db.code().as_deref(), db.message()) =>
+            {
+                static TOLD: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !TOLD.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::error!(
+                        error = %e,
+                        "a prepared statement was lost between server connections: the \
+                         connection pooler in front of Postgres must keep prepared statements \
+                         per client (PgBouncer 1.21 or later with max_prepared_statements above 0)"
+                    );
+                }
+                DbError::Unavailable(e.to_string())
+            }
             _ => DbError::Other(e.to_string()),
         }
     }
+}
+
+/// Whether an error is a prepared statement of ours missing on, or already
+/// on, the server connection it ran on: what a transaction-mode pooler
+/// that does not track prepared statements causes (26000 is
+/// `invalid_sql_statement_name`, 42P05 `duplicate_prepared_statement`).
+/// sqlx names its statements `sqlx_s_<n>`.
+fn lost_prepared_statement(code: Option<&str>, message: &str) -> bool {
+    matches!(code, Some("26000" | "42P05")) && message.contains("\"sqlx_s_")
 }
 
 impl DbError {
@@ -1223,6 +1262,10 @@ pub struct DbConfig {
     /// Let API reads go to replicas, holding each session to its own
     /// writes (see [`Db::session_wrote`]).
     pub replica_api_reads: bool,
+    /// `Some` when the primary and replica options above reach Postgres
+    /// through a transaction-mode pooler: these options reach the primary
+    /// directly, for migrations and LISTEN. See [`Db::connect`].
+    pub direct: Option<PgConnectOptions>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1551,8 +1594,17 @@ impl Replicas {
 #[derive(Clone)]
 pub struct Db {
     pool: PgPool,
-    /// Connections that run as [`REDIRECT_ROLE`] for the whole session.
+    /// Redirect lookups, which run as [`REDIRECT_ROLE`]: for the whole
+    /// session, or behind a pooler for each lookup's own transaction.
     lookup: PgPool,
+    /// One session on the primary that no pooler shares: migrations take a
+    /// session-level advisory lock and the change listener needs LISTEN.
+    /// Without a pooler it is the main pool.
+    direct: PgPool,
+    /// The pools reach Postgres through a transaction-mode pooler, which
+    /// hands each transaction (or each statement outside one) to whichever
+    /// server connection is free: nothing may rely on session state.
+    pooled: bool,
     timeout: Duration,
     health_threshold: i16,
     outbox: bool,
@@ -1565,10 +1617,29 @@ pub struct Db {
 impl Db {
     /// Builds a pool. Connections are opened lazily, so this succeeds even if
     /// the database is down; [`Db::migrate`] is the first real round trip.
+    ///
+    /// With `cfg.direct` set, the options go through a transaction-mode
+    /// pooler (PgBouncer and the like), where consecutive statements may
+    /// run on different server connections and other clients' statements
+    /// run on ours. So nothing is left in a session: no `options` startup
+    /// parameter (the pooler refuses it; the statement timeout is set on
+    /// the role instead, see [`Db::migrate`]), no `extra_float_digits`
+    /// (refused too; binary results do not use it), and the redirect role
+    /// is taken per lookup with `SET LOCAL`. Prepared statements stay
+    /// named and cached: the pooler must track them per client
+    /// (`max_prepared_statements` in PgBouncer 1.21 and later); one that
+    /// does not is named in the log on the first error it causes.
     pub fn connect(options: PgConnectOptions, cfg: &DbConfig) -> Db {
-        let options = options
-            .application_name("relink")
-            .options([("statement_timeout", cfg.timeout.as_millis().to_string())]);
+        let pooled = cfg.direct.is_some();
+        let session = |o: PgConnectOptions, name: &str| {
+            let o = o.application_name(name);
+            if pooled {
+                o.extra_float_digits(None)
+            } else {
+                o.options([("statement_timeout", cfg.timeout.as_millis().to_string())])
+            }
+        };
+        let options = session(options, "relink");
         let pool_options = |size| {
             PgPoolOptions::new()
                 .max_connections(size)
@@ -1582,6 +1653,9 @@ impl Db {
         // stays one round trip. Nothing else runs on these connections, so
         // the role is never reset.
         let lookup_pool = |options: PgConnectOptions| {
+            if pooled {
+                return pool_options(cfg.lookup_connections).connect_lazy_with(options);
+            }
             pool_options(cfg.lookup_connections)
                 .after_connect(|conn, _| {
                     Box::pin(async move {
@@ -1600,10 +1674,7 @@ impl Db {
                 .replicas
                 .iter()
                 .map(|o| {
-                    let o = o
-                        .clone()
-                        .application_name("relink-replica")
-                        .options([("statement_timeout", cfg.timeout.as_millis().to_string())]);
+                    let o = session(o.clone(), "relink-replica");
                     Replica {
                         pool: pool_options(cfg.max_connections).connect_lazy_with(o.clone()),
                         lookup: lookup_pool(o),
@@ -1626,9 +1697,23 @@ impl Db {
                 errors: Default::default(),
             })
         });
+        let direct = match &cfg.direct {
+            Some(o) => PgPoolOptions::new()
+                // The listener holds one; migrations take another.
+                .max_connections(2)
+                .acquire_timeout(cfg.timeout)
+                .connect_lazy_with(
+                    o.clone()
+                        .application_name("relink")
+                        .options([("statement_timeout", cfg.timeout.as_millis().to_string())]),
+                ),
+            None => pool.clone(),
+        };
         Db {
             pool,
             lookup,
+            direct,
+            pooled,
             timeout: cfg.timeout,
             health_threshold: cfg.health_threshold,
             outbox: cfg.kv_outbox,
@@ -1640,6 +1725,17 @@ impl Db {
 
     pub fn pool(&self) -> &PgPool {
         &self.pool
+    }
+
+    /// The pool for work that needs a session of its own (LISTEN): the
+    /// direct connection behind a pooler, otherwise the main pool.
+    pub fn session_pool(&self) -> &PgPool {
+        &self.direct
+    }
+
+    /// Whether the pools go through a transaction-mode pooler.
+    pub fn pooled(&self) -> bool {
+        self.pooled
     }
 
     /// Begins a transaction on the main pool. Use this, not
@@ -1663,6 +1759,7 @@ impl Db {
         let replicas = self.replicas.iter().flat_map(|r| &r.list);
         let pools = [&self.pool, &self.lookup]
             .into_iter()
+            .chain(self.pooled.then_some(&self.direct))
             .chain(replicas.flat_map(|r| [&r.pool, &r.lookup]));
         pools.fold((0, 0), |(size, idle), p| {
             (size + p.size(), idle + p.num_idle())
@@ -1674,6 +1771,7 @@ impl Db {
         let replicas = self.replicas.iter().flat_map(|r| &r.list);
         let pools = [&self.pool, &self.lookup]
             .into_iter()
+            .chain(self.pooled.then_some(&self.direct))
             .chain(replicas.flat_map(|r| [&r.pool, &r.lookup]));
         futures_util::future::join_all(pools.map(|p| p.close())).await;
     }
@@ -1689,11 +1787,22 @@ impl Db {
     }
 
     /// Applies pending migrations.
+    /// Behind a pooler they run on the direct connection (the migrator
+    /// holds a session-level advisory lock), which then also sets the
+    /// statement timeout as the role's default in this database: pooled
+    /// connections cannot carry it as a startup parameter. Server
+    /// connections the pooler opened before keep the default they had.
     pub async fn migrate(&self) -> Result<(), DbError> {
-        MIGRATOR.run(&self.pool).await.map_err(|e| match e {
+        MIGRATOR.run(&self.direct).await.map_err(|e| match e {
             sqlx::migrate::MigrateError::Execute(inner) => DbError::from(inner),
             other => DbError::Other(other.to_string()),
-        })
+        })?;
+        if self.pooled {
+            let sql = role_timeout_sql(self.timeout);
+            self.timed(sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&self.direct))
+                .await?;
+        }
+        Ok(())
     }
 
     /// Cheap liveness query for readiness checks.
@@ -1961,10 +2070,12 @@ impl Db {
             ))
             .bind(code)
             .bind(d),
-        }
-        .fetch_one(&rep.lookup);
+        };
+        let query = self.lookup_on(&rep.lookup, query);
         let row = match tokio::time::timeout(self.timeout / 2, query).await {
-            Ok(Ok(row)) => row,
+            Ok(Ok(Some(row))) => row,
+            // The query always answers one row.
+            Ok(Ok(None)) => return Err(LookupFailure::Replica("no row".into())),
             Ok(Err(e)) => return Err(LookupFailure::Replica(e.to_string())),
             Err(_) => return Err(LookupFailure::Replica("query timed out".into())),
         };
@@ -2107,6 +2218,26 @@ impl Db {
         }
     }
 
+    /// Runs a redirect lookup on a lookup pool as [`REDIRECT_ROLE`]. Without
+    /// a pooler the connection holds the role for its whole session: one
+    /// round trip. Behind one the role would be left on a server
+    /// connection other clients get next, so the lookup takes it in its
+    /// own read-only transaction: `BEGIN` and `SET LOCAL` in one round
+    /// trip, the lookup, and the commit.
+    async fn lookup_on(
+        &self,
+        pool: &PgPool,
+        query: sqlx::query::Query<'_, Postgres, sqlx::postgres::PgArguments>,
+    ) -> Result<Option<PgRow>, sqlx::Error> {
+        if !self.pooled {
+            return query.fetch_optional(pool).await;
+        }
+        let mut tx = begin_on(pool, Some(LOOKUP_BEGIN.to_owned())).await?;
+        let row = query.fetch_optional(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(row)
+    }
+
     async fn lookup_link(
         &self,
         domain: Option<i64>,
@@ -2129,8 +2260,8 @@ impl Db {
                 ))
                 .bind(code)
                 .bind(d),
-            }
-            .fetch_optional(&self.lookup);
+            };
+            let query = self.lookup_on(&self.lookup, query);
             match tokio::time::timeout_at(deadline, query).await {
                 Ok(Ok(row)) => {
                     return row
@@ -3368,6 +3499,61 @@ mod tests {
         assert_eq!(ReadFloors::new(0).capacity, 1);
     }
 
+    #[test]
+    fn pooler_helpers() {
+        assert!(LOOKUP_BEGIN.ends_with(&format!("SET LOCAL ROLE {REDIRECT_ROLE}")));
+        assert_eq!(
+            role_timeout_sql(Duration::from_millis(2500)),
+            "DO $$ BEGIN EXECUTE format('ALTER ROLE CURRENT_USER IN DATABASE %I SET \
+             statement_timeout = %L', current_database(), '2500ms'); END $$"
+        );
+        let lost = r#"prepared statement "sqlx_s_12" does not exist"#;
+        assert!(lost_prepared_statement(Some("26000"), lost));
+        let dup = r#"prepared statement "sqlx_s_1" already exists"#;
+        assert!(lost_prepared_statement(Some("42P05"), dup));
+        // Someone else's statement, or another error with that name in it.
+        let theirs = r#"prepared statement "mine" does not exist"#;
+        assert!(!lost_prepared_statement(Some("26000"), theirs));
+        assert!(!lost_prepared_statement(Some("42P01"), lost));
+        assert!(!lost_prepared_statement(None, lost));
+    }
+
+    #[tokio::test]
+    async fn behind_a_pooler_sessions_go_direct() {
+        let opts = PgConnectOptions::new().host("127.0.0.1").port(1);
+        let cfg = |direct| DbConfig {
+            max_connections: 1,
+            lookup_connections: 1,
+            timeout: Duration::from_millis(50),
+            health_threshold: 2,
+            kv_outbox: false,
+            public_base_url: "http://x".into(),
+            velocity: Default::default(),
+            replicas: vec![opts.clone()],
+            replica_api_reads: false,
+            direct,
+        };
+        let plain = Db::connect(opts.clone(), &cfg(None));
+        assert!(!plain.pooled());
+        // Without a pooler, LISTEN and migrations use the main pool.
+        assert_eq!(plain.session_pool().connect_options().get_port(), 1);
+        let direct = PgConnectOptions::new().host("127.0.0.1").port(2);
+        let pooled = Db::connect(opts.clone(), &cfg(Some(direct)));
+        assert!(pooled.pooled());
+        assert_eq!(pooled.session_pool().connect_options().get_port(), 2);
+        // Nothing connects until a query, and nothing can here.
+        assert_eq!(pooled.pool_stats(), (0, 0));
+        assert!(matches!(
+            pooled.link_by_code("abc").await,
+            Err(DbError::Unavailable(_))
+        ));
+        assert!(matches!(
+            pooled.migrate().await,
+            Err(DbError::Unavailable(_))
+        ));
+        pooled.close().await;
+    }
+
     #[tokio::test]
     async fn without_replicas_nothing_is_tracked() {
         let db = Db::connect(
@@ -3382,6 +3568,7 @@ mod tests {
                 velocity: Default::default(),
                 replicas: Vec::new(),
                 replica_api_reads: false,
+                direct: None,
             },
         );
         assert!(!db.has_replicas());
@@ -3408,6 +3595,7 @@ mod tests {
                 velocity: Default::default(),
                 replicas: vec![opts.clone(), opts],
                 replica_api_reads: false,
+                direct: None,
             },
         );
         let r = db.replicas.as_ref().unwrap();
