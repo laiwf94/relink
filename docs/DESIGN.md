@@ -1060,6 +1060,95 @@ PgBouncer 1.22 in transaction mode with four server connections for dozens
 of concurrent clients, and checks that every server connection it is
 handed runs as the connecting user; CI starts that PgBouncer.
 
+### Point-in-time recovery
+
+Replicas copy a mistake as faithfully as everything else: a bulk delete
+or a bad migration reaches them in milliseconds. Recovery to a moment
+before it needs a base backup older than the moment and every WAL file
+since, which is what [examples/pitr/](../examples/pitr/) keeps, with no
+tool beyond Postgres's own and coreutils. The archive is a directory (a
+mounted volume or a synced bucket):
+
+```
+ARCHIVE/wal/000000010000000A0000003F.gz      one per WAL segment, plus .history and .backup files
+ARCHIVE/base/20261220T031700Z/base.tar.gz     the data directory, with the WAL that makes it consistent
+                             /backup_manifest
+                             /backup.info     start_epoch, end_epoch, start_wal, timeline
+```
+
+- **Archiving** (`archive-wal.sh`, the `archive_command`). Each finished
+  file is gzipped to a temporary name, fsynced, renamed, and the
+  directory fsynced, so the archive holds a whole file or none: a short
+  segment would pass for a real one and stop a restore early without an
+  error. A segment is 16 MB, and a mostly idle one compresses to tens of
+  kilobytes. A name already archived with the same contents is success
+  (Postgres archives a file again after a crash between the copy and its
+  own record of it); with different contents it is refused, so two
+  clusters pointed at one archive by mistake cannot overwrite each
+  other's history. Postgres keeps a refused file and retries it, and
+  `pg_stat_archiver.failed_count` shows the refusals.
+- **Base backups** (`base-backup.sh`). `pg_basebackup` with the WAL it
+  needs streamed alongside, so a backup restores on its own, verified
+  against its manifest before it is kept and renamed into place only when
+  whole. It records the server's clock before and after: a restore to any
+  time from `end_epoch` on may start from it. Before that, the backup is
+  not yet consistent, and Postgres would refuse a stop point inside it.
+  The clock is the server's, not the backup host's, because recovery
+  targets are compared with commit times the server stamped.
+- **Retention** (`prune.sh ARCHIVE DAYS`). To restore to the first second
+  of the window, the newest backup that ended before it must stay, with
+  all WAL from its start. So it keeps that one and every backup that
+  ended inside the window, removes older ones, and removes WAL segments
+  and backup history files named before the oldest kept backup's start
+  (`pg_archivecleanup`). Timeline history files stay; recovery needs them
+  to follow a timeline switch, and they are a few bytes each. With seven
+  days and nightly backups, the archive holds eight base backups and
+  seven to eight days of WAL.
+- **Restoring** (`restore.sh ARCHIVE PGDATA TARGET`). The newest backup
+  that ended by `TARGET` is unpacked into an empty directory and checked
+  against its manifest again; then `recovery.signal`, `restore_command`
+  (`fetch-wal.sh`), `recovery_target_time`, `recovery_target_action =
+  promote` and `archive_mode = off`. Postgres replays every transaction
+  that committed at or before the target and stops before the first one
+  after it, so a restore to a second between two writes keeps the first
+  and not the second. Archiving stays off in the restored cluster, so a
+  trial restore never writes its new timeline into the production
+  archive; turn it on when the restore becomes the primary. With
+  `--start` the script waits until `recovery.signal` is gone and the
+  control file says "in production", and prints the stop point from the
+  log. A target past the end of the archive makes Postgres stop with
+  "recovery ended before configured recovery target was reached"; the
+  script prints that and fails, rather than handing back a database that
+  silently lacks the last writes. A target before the oldest kept backup
+  is refused before anything is written, with the earliest time the
+  archive can still reach.
+
+The origin needs nothing of its own after a restore: its cache and code
+filter are built from the database when an instance starts. Clicks
+counted after the target are gone with the rest. The edge's copies in
+Workers KV are another matter. KV reconciliation (`RELINK_KV_RECONCILE_S`,
+an hour) compares key lists, so keys of links the restore took away are
+deleted and links it brought back are published again; but a link that
+exists on both sides with different contents, `two` below, keeps its
+newer copy at the edge until it is next written.
+
+`check-restore.sh` is the test, run nightly by
+`.github/workflows/restore-check.yml` and on every change to the
+scripts. It starts a cluster that archives through `archive-wal.sh`, runs
+relink on it, takes base backup B1, creates link `one`, marks the
+server's clock (T1), creates `two`, takes B2 and marks T2, then deletes
+`one`, changes `two` and creates `three`. It stops the primary with an
+immediate shutdown and deletes its data directory. Restores to T1 (from
+B1), to T2 (from B2) and to the end of the archive are each started with
+relink in front, and each link is followed: exactly the writes before
+the target answer, as they were then. A target an hour past the archive
+fails with Postgres's reason; archiving the same segment twice succeeds
+and a different one under its name is refused. Last, `prune.sh` runs with
+the clock eight days on: B1 and the WAL before B2 go, a restore to T1 is
+refused with the earliest time left, and the end of the archive still
+restores. Every second covered is restored the same way: from the
+newest backup ended by then, through the archive.
+
 ### Targeting rules
 
 `relink-core/src/rules_v2.rs` holds the rules engine both targets run:

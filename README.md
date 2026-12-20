@@ -268,6 +268,37 @@ which a single visitor clicks again and again, is flagged.
 scores and marks the points of the series they fall in (see
 [docs/DESIGN.md](docs/DESIGN.md#click-anomalies)).
 
+### Backups and point-in-time recovery
+
+[examples/pitr/](examples/pitr/) keeps a database restorable to any second
+of the last seven days with stock Postgres tools. Point `archive_command`
+at `archive-wal.sh`, which copies each finished WAL file into an archive
+directory, gzipped, flushed and renamed into place, and refuses to replace
+a file with different contents. Take a nightly `base-backup.sh`
+(`pg_basebackup`, checked by `pg_verifybackup`, stamped with the server's
+clock before and after) and then `prune.sh ARCHIVE 7`, which keeps every
+backup that ended inside the window, the newest one before it, and the
+WAL from there on. `restore.sh ARCHIVE PGDATA "2026-12-20 04:31:07 UTC"
+--start` picks the newest backup that ended by then, replays the archive
+to the last commit at or before that time, promotes, and fails with
+Postgres's reason when it cannot get there:
+
+```console
+$ psql -c "ALTER SYSTEM SET archive_mode = on" \
+       -c "ALTER SYSTEM SET archive_command = '$PWD/examples/pitr/archive-wal.sh /backups/relink %p %f'"
+$ ./examples/pitr/base-backup.sh /backups/relink "host=db user=backup"   # nightly, then:
+$ ./examples/pitr/prune.sh /backups/relink 7
+$ ./examples/pitr/restore.sh /backups/relink /var/lib/postgresql/restored "10 minutes ago" --start --port 5433
+```
+
+`examples/pitr/check-restore.sh` runs all of it against a throwaway
+cluster: relink writes links, an accident deletes and changes some, the
+primary is lost, and restores to chosen seconds and to the archive's end
+are each served by relink and checked link by link. CI runs it every night
+([.github/workflows/restore-check.yml](.github/workflows/restore-check.yml))
+and whenever the scripts change. See
+[docs/DESIGN.md](docs/DESIGN.md#point-in-time-recovery).
+
 ## Endpoints
 
 The management API uses hashed API keys checked in constant time, per-key rate

@@ -1,0 +1,47 @@
+# Every night, and whenever the scripts change: examples/pitr/check-restore.sh
+# archives a live relink database's WAL, takes two base backups, loses the
+# primary, restores it to chosen seconds and to the end of the archive, and
+# follows links on each restore; then prunes with a seven-day window.
+name: restore-check
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "examples/pitr/**"
+      - ".github/workflows/restore-check.yml"
+  pull_request:
+    paths:
+      - "examples/pitr/**"
+      - ".github/workflows/restore-check.yml"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  restore:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # The runner image ships Postgres 16's server binaries; the check
+      # starts its own clusters with them and leaves the system one alone.
+      - name: Postgres server binaries
+        run: |
+          [ -x /usr/lib/postgresql/16/bin/pg_ctl ] || sudo apt-get install -y -qq postgresql-16
+          echo "PG_BIN=/usr/lib/postgresql/16/bin" >> "$GITHUB_ENV"
+          /usr/lib/postgresql/16/bin/pg_ctl --version
+      - name: Shellcheck
+        run: shellcheck -x -S warning examples/pitr/*.sh
+      - name: Build relink
+        run: cargo build --release -p relink-server
+      - name: Archive, lose the primary, restore to chosen seconds
+        run: RELINK_BIN="$PWD/target/release/relink" ./examples/pitr/check-restore.sh
