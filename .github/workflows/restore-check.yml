@@ -32,15 +32,22 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # The runner image ships Postgres 16's server binaries; the check
-      # starts its own clusters with them and leaves the system one alone.
+      # The newest Postgres server the image has, or the distribution's own
+      # (the scripts work with 13 and later). The check starts its own
+      # clusters with these binaries and leaves any system one alone.
       - name: Postgres server binaries
         run: |
-          [ -x /usr/lib/postgresql/16/bin/pg_ctl ] || sudo apt-get install -y -qq postgresql-16
-          echo "PG_BIN=/usr/lib/postgresql/16/bin" >> "$GITHUB_ENV"
-          /usr/lib/postgresql/16/bin/pg_ctl --version
+          if ! ls /usr/lib/postgresql/*/bin/pg_ctl >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq postgresql
+          fi
+          bin=$(dirname "$(ls /usr/lib/postgresql/*/bin/pg_ctl | sort -V | tail -n 1)")
+          echo "PG_BIN=$bin" >> "$GITHUB_ENV"
+          "$bin/pg_ctl" --version
       - name: Shellcheck
-        run: shellcheck -x -S warning examples/pitr/*.sh
+        run: |
+          command -v shellcheck >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck; }
+          shellcheck -x -S warning examples/pitr/*.sh
       - name: Build relink
         run: cargo build --release -p relink-server
       - name: Archive, lose the primary, restore to chosen seconds
