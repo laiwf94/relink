@@ -126,9 +126,11 @@ impl Drop for TestDb {
 
 /// A TCP proxy in front of Postgres. `cut()` drops every connection and
 /// refuses new ones (accepts and immediately closes them), as if the database
-/// had stopped; `restore()` brings it back.
+/// had stopped; `restore()` brings it back. `retarget()` moves it to another
+/// server, as a virtual IP or DNS name moves in a failover.
 pub struct ChaosProxy {
     pub addr: SocketAddr,
+    target: Arc<Mutex<SocketAddr>>,
     down: Arc<AtomicBool>,
     conns: Arc<Mutex<Vec<JoinHandle<()>>>>,
     accept: JoinHandle<()>,
@@ -140,7 +142,8 @@ impl ChaosProxy {
         let addr = listener.local_addr().unwrap();
         let down = Arc::new(AtomicBool::new(false));
         let conns: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::default();
-        let (d, c) = (down.clone(), conns.clone());
+        let target = Arc::new(Mutex::new(target));
+        let (d, c, t) = (down.clone(), conns.clone(), target.clone());
         let accept = tokio::spawn(async move {
             loop {
                 let Ok((mut client, _)) = listener.accept().await else {
@@ -150,8 +153,9 @@ impl ChaosProxy {
                     drop(client);
                     continue;
                 }
+                let to = *t.lock().unwrap();
                 let task = tokio::spawn(async move {
-                    if let Ok(mut server) = TcpStream::connect(target).await {
+                    if let Ok(mut server) = TcpStream::connect(to).await {
                         let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
                     }
                 });
@@ -160,6 +164,7 @@ impl ChaosProxy {
         });
         ChaosProxy {
             addr,
+            target,
             down,
             conns,
             accept,
@@ -175,6 +180,14 @@ impl ChaosProxy {
 
     pub fn restore(&self) {
         self.down.store(false, Ordering::SeqCst);
+    }
+
+    /// Drops every connection and sends new ones to `to`.
+    pub fn retarget(&self, to: SocketAddr) {
+        *self.target.lock().unwrap() = to;
+        for t in self.conns.lock().unwrap().drain(..) {
+            t.abort();
+        }
     }
 }
 

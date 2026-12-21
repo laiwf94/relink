@@ -83,6 +83,19 @@ jobs:
           pgbouncer --version
           pgbouncer -d "$dir/pgbouncer.ini"
           psql "$RELINK_TEST_POOLER_URL" -Atc "SELECT 1"
+      # tests/failover.rs starts its own primary and synchronous standby
+      # with the server binaries, kills the primary under traffic and
+      # promotes the standby. Under CI it fails rather than skips without
+      # them.
+      - name: Postgres server binaries for the failover test
+        run: |
+          if ! ls /usr/lib/postgresql/*/bin/pg_ctl >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq postgresql
+          fi
+          bin=$(dirname "$(ls /usr/lib/postgresql/*/bin/pg_ctl | sort -V | tail -n 1)")
+          echo "RELINK_TEST_PG_BIN=$bin" >> "$GITHUB_ENV"
+          "$bin/pg_ctl" --version
       - name: Format
         run: cargo fmt --check
       - name: Clippy

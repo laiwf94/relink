@@ -1149,6 +1149,50 @@ refused with the earliest time left, and the end of the archive still
 restores. Every second covered is restored the same way: from the
 newest backup ended by then, through the archive.
 
+### Failover
+
+relink does not choose a new primary. Whatever promotes a standby
+(Patroni, a managed service, an operator with `pg_ctl promote`) also moves
+the address in `RELINK_DATABASE_URL`, as a DNS name, a virtual IP or a
+proxy, and the instances follow it with nothing restarted:
+
+- While nothing answers at that address, cached links keep redirecting
+  (stale entries are served on error, "The cache"), and writes and
+  uncached codes get 503. Each pooled connection to the old primary fails
+  one query and is dropped; new ones go to the new address.
+- The change listener reconnects to the new primary within its backoff
+  (5 s at most). As after any reconnect, every cached entry turns suspect,
+  every link's floor waits for the new primary's position, and the code
+  filter is rebuilt, so changes made on either side of the failover reach
+  every instance.
+- A replica that was promoted keeps answering reads: a server not in
+  recovery reports its own position as replayed.
+
+Which writes survive is Postgres's decision. With
+`synchronous_standby_names` naming the standby, a commit is acknowledged
+only once the standby has flushed it, so every write a client was told
+succeeded is on the new primary. With asynchronous replication the last
+commits the standby had not received are lost. Positions the old primary
+handed out may then be past the end of the new primary's log; reads held
+to them go to the primary until its log passes them, the safe side. Log
+positions of two timelines are not comparable, so a replica that had
+replayed further than the standby that was promoted must be rewound
+(`pg_rewind`) or rebuilt before an instance reads from it again.
+
+`tests/failover.rs` is the test. It starts a primary and a synchronous
+standby with the Postgres binaries, and two instances that reach the
+primary through a proxy and read from the standby. Redirects of cached
+links, and writers that read each link back with the position they were
+given, run on both instances while the primary is stopped with an
+immediate shutdown. After 1.5 s the standby is promoted and the proxy
+moves to it. Every redirect is answered with the right destination
+throughout; no read-back finds its link missing (unavailable while there
+is no primary, never 404); every link whose creation was answered 201 is
+on the new primary and redirects at both instances; an edit through one
+instance reaches the other, and a link created after the failover is
+found at once by the other's code filter. Locally, writes resume about
+50 ms after the promotion.
+
 ### Targeting rules
 
 `relink-core/src/rules_v2.rs` holds the rules engine both targets run:
@@ -3641,6 +3685,7 @@ and counts the clicks it could not write.
 | Primary region's origin silent or hanging up mid-write | 504 after `RELINK_PRIMARY_ORIGIN_TIMEOUT_MS` without a byte, or 502; the write may have been applied, and is not retried. |
 | Postgres slow | Every query, including waiting for a connection, is bounded by the same timeout on the client and by `statement_timeout`. |
 | Postgres restarts | Dead pooled connections fail one query and are replaced; the change listener reconnects and marks every cached entry suspect. |
+| Primary fails over to a standby | Cached links redirect throughout; writes get 503 until the address in `RELINK_DATABASE_URL` reaches the promoted standby, then succeed on the next connection; the change listener follows within 5 s. With synchronous replication no acknowledged write is lost. |
 | Miss storm for one code | One query. |
 | Flood of unknown codes | At most 32 lookups in flight; the rest 503 after 250 ms. |
 | Flood of made-up API keys | At most 5 lookups per second per address and 200 overall; the rest get 429. |
