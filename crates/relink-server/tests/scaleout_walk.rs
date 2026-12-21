@@ -472,12 +472,23 @@ async fn two_regions_a_paused_standby_a_restore_and_a_promotion() {
 
     // 4. An accident, undone by restoring to the second before it.
     let (code1, dest1) = links[1].clone();
-    let target: String = scalar_on(
-        &pair.primary.url("postgres"),
-        "SELECT extract(epoch FROM clock_timestamp())::numeric(20,6)::text",
-    )
-    .await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // The primary's clock and log position between the last write before
+    // the accident and the first one of it, with a second on each side,
+    // as examples/pitr/check-restore.sh marks its targets.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let (target, before): (String, String) = {
+        let mut c = sqlx::PgConnection::connect(&pair.primary.url("postgres"))
+            .await
+            .unwrap();
+        sqlx::query_as(
+            "SELECT extract(epoch FROM clock_timestamp())::numeric(20,6)::text, \
+             pg_current_wal_lsn()::text",
+        )
+        .fetch_one(&mut c)
+        .await
+        .unwrap()
+    };
+    tokio::time::sleep(Duration::from_millis(1100)).await;
     let (status, _, _) = call(
         &http,
         Method::DELETE,
@@ -514,12 +525,28 @@ async fn two_regions_a_paused_standby_a_restore_and_a_promotion() {
         .await,
         "the accident did not reach the regional origin"
     );
-    // Everything up to now reaches the archive.
-    let segment: String = scalar_on(
-        &pair.primary.url("postgres"),
-        "SELECT pg_walfile_name(pg_switch_wal())",
-    )
-    .await;
+    // Everything up to now reaches the archive: the segment the accident
+    // was written to is finished and archived.
+    let (after, segment): (String, String) = {
+        let mut c = sqlx::PgConnection::connect(&pair.primary.url("postgres"))
+            .await
+            .unwrap();
+        let at: (String, String) = sqlx::query_as(
+            "SELECT pg_current_wal_lsn()::text, pg_walfile_name(pg_current_wal_lsn())",
+        )
+        .fetch_one(&mut c)
+        .await
+        .unwrap();
+        sqlx::query("SELECT pg_switch_wal()")
+            .execute(&mut c)
+            .await
+            .unwrap();
+        at
+    };
+    eprintln!(
+        "scale-out walk: restoring to {target}, between WAL {before} and the accident, \
+         which ended by {after} in segment {segment}"
+    );
     assert!(
         eventually(Duration::from_secs(20), || {
             let (url, segment) = (pair.primary.url("postgres"), segment.clone());

@@ -1238,7 +1238,7 @@ primary" through an address that moves when the standby is promoted.
   acknowledged is on the new primary and redirects at both origins; and
   both code filters, rebuilt from the new primary, answer again. Locally,
   writes through B are back within about a second of the promotion, and
-  the walk takes 8 s.
+  the walk takes 10 s.
 
 The walk found two faults, fixed beside it: PgBouncer's 08P01 errors
 during the failover were answered 500 ("Connection poolers"), and a
