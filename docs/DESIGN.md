@@ -1055,6 +1055,13 @@ leaves nothing there:
   "already exists"; the first such error is logged once with the setting
   to change, and the request answers `unavailable`.
 
+When the pooler loses its server connection under a query ("server conn
+crashed?") or cannot log in to the server ("server login has been
+failing"), as while a standby is promoted, it answers with SQLSTATE
+08P01. Errors of class 08, connection exceptions, count as the database
+being unavailable, like an I/O error: 503 `unavailable`, and stale
+entries served on error, never a 500.
+
 `tests/pooler.rs` runs a server, a second instance and a replica through
 PgBouncer 1.22 in transaction mode with four server connections for dozens
 of concurrent clients, and checks that every server connection it is

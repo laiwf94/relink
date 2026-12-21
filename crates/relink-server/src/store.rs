@@ -188,8 +188,7 @@ impl From<sqlx::Error> for DbError {
             | sqlx::Error::PoolTimedOut
             | sqlx::Error::PoolClosed
             | sqlx::Error::WorkerCrashed => DbError::Unavailable(e.to_string()),
-            // 57P01..57P03: admin shutdown, crash shutdown, cannot connect now.
-            sqlx::Error::Database(db) if db.code().is_some_and(|c| c.starts_with("57P")) => {
+            sqlx::Error::Database(db) if db.code().is_some_and(|c| unavailable_code(&c)) => {
                 DbError::Unavailable(e.to_string())
             }
             sqlx::Error::Database(db)
@@ -210,6 +209,16 @@ impl From<sqlx::Error> for DbError {
             _ => DbError::Other(e.to_string()),
         }
     }
+}
+
+/// Whether an SQLSTATE says the server, not the statement, failed: class
+/// 08, connection exceptions, which is also what a pooler such as
+/// PgBouncer answers when its server connection died mid-query ("server
+/// conn crashed?") or it cannot log in to the server ("server login has
+/// been failing"), both 08P01, as while a standby is promoted; and 57P01
+/// to 57P03, admin shutdown, crash shutdown and cannot connect now.
+fn unavailable_code(code: &str) -> bool {
+    code.starts_with("08") || code.starts_with("57P")
 }
 
 /// Whether an error is a prepared statement of ours missing on, or already
@@ -3749,6 +3758,21 @@ mod tests {
     fn grant_rule_matches_sql_comment() {
         // The SQL in reserve_clicks implements limiter::grant_size.
         assert_eq!(grant_size(100, 0, 1000), 12);
+    }
+
+    #[test]
+    fn connection_failures_are_unavailable() {
+        for code in [
+            "08000", "08003", "08006", "08001", "08004", "08P01", "57P01", "57P03",
+        ] {
+            assert!(unavailable_code(code), "{code}");
+        }
+        // A statement's own failures are not.
+        for code in [
+            "23505", "23503", "42P01", "40001", "22P02", "57014", "0A000",
+        ] {
+            assert!(!unavailable_code(code), "{code}");
+        }
     }
 
     #[test]
