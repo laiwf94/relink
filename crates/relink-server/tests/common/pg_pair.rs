@@ -259,11 +259,23 @@ impl Drop for Pair {
                 .output();
         }
         if std::thread::panicking() {
-            eprintln!(
-                "primary log:\n{}\nstandby log:\n{}",
-                self.primary.log(),
-                self.standby.log()
-            );
+            // The pair's logs, then any other cluster's (a restore's).
+            let mut logs: Vec<PathBuf> = std::fs::read_dir(&self.dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|e| e == "log"))
+                .collect();
+            logs.sort_by_key(|p| {
+                let name = p.file_stem().and_then(|n| n.to_str()).unwrap_or("");
+                (name != "primary", name != "standby", p.clone())
+            });
+            for log in logs {
+                let name = log.file_stem().and_then(|n| n.to_str()).unwrap_or("?");
+                let text = std::fs::read_to_string(&log).unwrap_or_default();
+                eprintln!("{name} log:\n{text}");
+            }
         }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
