@@ -119,20 +119,31 @@ impl Forwarder {
             .await;
         let answer = match sent {
             Ok(answer) => answer,
-            Err(e) => return refused(app, &e),
+            Err(e) => {
+                // A write that reached the primary origin may have been
+                // applied: hold the caller's reads to wherever the
+                // primary's log is now.
+                if !e.is_connect() {
+                    note_write(app, &parts.headers, client, Lsn::PRIMARY).await;
+                }
+                return refused(app, &e);
+            }
         };
         app.metrics.forward_latency.observe(start.elapsed());
         app.metrics.forwarded(ForwardOutcome::Answered);
         let (mut head, body) = http_response(answer).into_parts();
         strip_hop_by_hop(&mut head.headers);
-        if let Some(lsn) = head
+        // The primary origin sends its position only when it reads from
+        // replicas itself; without one, the caller's reads here are held
+        // to the primary until its current position is known, which is
+        // past the write, since the answer came after the commit.
+        let lsn = head
             .headers
             .get(READ_AFTER_HEADER)
             .and_then(|v| v.to_str().ok())
             .and_then(Lsn::parse)
-        {
-            note_write(app, &parts.headers, client, lsn).await;
-        }
+            .unwrap_or(Lsn::PRIMARY);
+        note_write(app, &parts.headers, client, lsn).await;
         head.extensions.clear();
         head.extensions.insert(Forwarded);
         Response::from_parts(head, Body::new(body))
@@ -180,7 +191,8 @@ fn refused(app: &App, e: &reqwest::Error) -> Response {
 
 /// Holds the caller's reads on this origin to the position its forwarded
 /// write was answered with, as [`crate::api::request_context`] does for a
-/// write made here. The primary origin has authenticated the caller
+/// write made here, or to the primary's current position when `lsn` is
+/// [`Lsn::PRIMARY`]. The primary origin has authenticated the caller
 /// already; here the credential is only looked up (from the auth cache,
 /// usually) to learn whose reads to hold, without counting the request
 /// against a rate limit a second time.

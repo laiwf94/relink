@@ -481,6 +481,91 @@ async fn requests_and_answers_cross_unchanged_but_for_hop_headers() {
     assert_eq!(region.metrics.forwarded_count(ForwardOutcome::Failed), 1);
 }
 
+/// A primary origin that does not read from replicas itself answers
+/// without a position; the regional origin still holds the caller's reads
+/// to the primary's log as it is after the write. So it does after a write
+/// that may have been applied.
+#[tokio::test]
+async fn reads_are_held_without_a_position_from_the_primary_origin() {
+    let Some(admin) = admin_url() else { return };
+    let (origin, _fake) = start_fake().await;
+    let replica = ChaosProxy::start(pg_addr(&admin)).await;
+    let h = Harness::start(
+        &admin,
+        &[
+            ("RELINK_CLIENT_IP_HEADER", "x-forwarded-for"),
+            ("RELINK_PRIMARY_ORIGIN", &origin),
+            ("RELINK_PRIMARY_ORIGIN_TIMEOUT_MS", "500"),
+            (
+                "RELINK_DATABASE_REPLICA_URLS",
+                &replica_url(&admin, replica.addr, "{db}"),
+            ),
+            ("RELINK_REPLICA_API_READS", "true"),
+        ],
+    )
+    .await;
+    let mut sessions = Vec::new();
+    for owner in ["alice", "bob"] {
+        let id: i64 = sqlx::query_scalar("SELECT id FROM api_keys WHERE owner = $1")
+            .bind(owner)
+            .fetch_one(h.store.pool())
+            .await
+            .unwrap();
+        sessions.push(format!("key:{id}"));
+    }
+    // Both keys are in the auth cache, so the region knows whose reads to
+    // hold while it cannot ask the primary anything.
+    for key in [&h.alice, &h.bob] {
+        let (status, _) = h.api(Method::GET, "/v1/links", key, None).await;
+        assert_eq!(status, 200);
+    }
+    let floor = |s: &str| h.app().db.read_floors("", s).1;
+    assert_eq!(floor(&sessions[0]), Lsn::ZERO);
+    h.proxy.cut();
+
+    // Answered, without Relink-Read-After.
+    let resp = h
+        .http
+        .post(format!("{}/v1/teapot", h.base))
+        .bearer_auth(&h.alice)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 418);
+    assert!(resp.headers().get("relink-read-after").is_none());
+    assert_eq!(floor(&sessions[0]), Lsn::PRIMARY);
+    // Not answered in time: the write may have been applied.
+    let resp = h
+        .http
+        .post(format!("{}/v1/slow", h.base))
+        .bearer_auth(&h.bob)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 504);
+    assert_eq!(floor(&sessions[1]), Lsn::PRIMARY);
+    // While the primary's position is unknown, their reads go there.
+    let (status, _) = h.api(Method::GET, "/v1/links", &h.alice, None).await;
+    assert_eq!(status, 503);
+
+    // Once the primary answers, the floors become its position, which the
+    // replica (the primary itself here) has reached.
+    h.proxy.restore();
+    for s in &sessions {
+        assert!(
+            eventually(Duration::from_secs(5), || async {
+                floor(s) != Lsn::PRIMARY
+            })
+            .await,
+            "{s} stayed held to the primary"
+        );
+    }
+    let before = h.app().db.replica_stats().replica;
+    let (status, _) = h.api(Method::GET, "/v1/links", &h.alice, None).await;
+    assert_eq!(status, 200);
+    assert!(h.app().db.replica_stats().replica > before);
+}
+
 #[tokio::test]
 async fn an_unreachable_or_failing_primary_origin_is_reported_as_such() {
     let Some(admin) = admin_url() else { return };

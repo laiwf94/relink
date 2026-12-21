@@ -995,7 +995,11 @@ without charging its rate limit again), exactly as for a write it made
 itself. The position is beyond anything this origin has seen, so the
 caller's reads go to the primary until the background query has learnt
 where the primary's log is, then to the replica once it has replayed that
-far ("Read replicas").
+far ("Read replicas"). A primary origin that does not read from replicas
+itself sends no position; the caller's reads are then held to the
+primary's position as it is once the answer has arrived, which is past
+the write, and so they are after a 502 or 504, when the write may have
+been applied.
 
 A write is never retried: once any of it has been sent it may have been
 applied, and only the client knows whether repeating it is safe. If no
