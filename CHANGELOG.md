@@ -5,6 +5,77 @@ issue has the details of every task.
 
 ## Unreleased
 
+### Week 8 (2026-12-21 to 2026-12-27): read replicas, the code filter, regional origins, poolers, point-in-time recovery and failover (#29)
+
+Added:
+
+- **Read replicas** (`src/store.rs`). `RELINK_DATABASE_REPLICA_URLS`
+  lists streaming replicas that cache misses are read from, and with
+  `RELINK_REPLICA_API_READS=true` API reads too. Every such read carries a
+  floor in the primary's WAL: a link's is set when it is invalidated, a
+  caller's after each request that may have written, and a replica that
+  has not replayed it is not believed. A write is answered with
+  `Relink-Read-After`, which a caller sends back to keep read-your-writes
+  on another instance. A failing replica is passed over for a second.
+- **Code filter** (`src/codefilter.rs`). A cuckoo filter of every link key,
+  2.5 to 5 bytes a link, built when the change listener connects and kept
+  current from the change feed, answers made-up codes 404 without a lookup
+  (about one in 8,000 is a false positive and is looked up). A per-instance
+  notify round trip makes sure a code just created elsewhere is never
+  answered "not found"; nothing is answered from the filter while the feed
+  is down. `RELINK_CODE_FILTER=false` turns it off.
+- **Regional origins** (`src/region.rs`). With `RELINK_PRIMARY_ORIGIN`, an
+  origin sends every API write, as it came and streamed both ways, to an
+  origin in the primary's region, and serves redirects and reads from its
+  own region's replica, holding the caller's reads to what the write wrote.
+  Unreachable is 503 (nothing written); a timeout 504 and a dropped
+  connection 502 (may have been applied); writes are never retried.
+- **Transaction-mode poolers.** `RELINK_DATABASE_POOLER=transaction` runs
+  behind PgBouncer 1.21+: no startup options, the statement timeout as the
+  role's default, the redirect role per lookup with `SET LOCAL`, and
+  migrations and `LISTEN` through `RELINK_DATABASE_DIRECT_URL`. CI runs
+  `tests/pooler.rs` through PgBouncer with four server connections.
+- **Point-in-time recovery** (`examples/pitr/`). WAL archiving, verified
+  base backups, seven-day pruning and restore to any second with stock
+  Postgres tools; `check-restore.sh` runs nightly in
+  `.github/workflows/restore-check.yml`.
+- **Failover test** (`tests/failover.rs`). A synchronous standby promoted
+  while redirects and writes run on two instances: every cached redirect
+  answered, no acknowledged write lost, writes back about 50 ms after the
+  promotion.
+- **End to end.** `tests/scaleout_walk.rs` walks the week on a real primary
+  with a synchronous standby, archived with `examples/pitr`: an origin
+  behind a transaction-mode PgBouncer and a regional origin reading from
+  the standby.
+  - with the standby's replay paused, links created through the regional
+    origin are read back and redirect there, from the primary, while a
+    caller who wrote nothing is answered by the standby
+  - 300 made-up codes at each origin answered by the code filter with at
+    most two lookups; codes created through the regional origin redirect
+    at once at both
+  - a delete and a change undone by restoring the archive to the second
+    before them, checked through an instance on the restore
+  - the primary killed under writes through the regional origin and the
+    standby promoted: cached links keep redirecting, every acknowledged
+    link is on the new primary and redirects at both origins, writes are
+    back within about a second, and refusals are 503, never 500
+
+  `examples/demo.sh` has a new step 12: a regional origin beside the
+  demo's origin, forwarding a write, reading it back, and answering 50
+  made-up codes from its code filter with no lookup.
+
+Fixed:
+
+- A pooler's connection errors (SQLSTATE class 08, such as PgBouncer's
+  "server conn crashed?" during a failover) were answered 500; they are
+  now `unavailable` (503), like any lost connection.
+- A regional origin in front of a primary origin that does not read from
+  replicas itself got no `Relink-Read-After` and so did not hold the
+  caller's reads; it now holds them to the primary's position after the
+  write, and does so too after a 502 or 504.
+- KV sync: a re-queued outbox entry kept by one instance could be claimed
+  and written by another first, leaving an older record in KV (#106).
+
 ### Week 7 (2026-12-14 to 2026-12-20): every link feature at the edge, with exact limits and fast invalidation (#28)
 
 Added:

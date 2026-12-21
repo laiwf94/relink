@@ -20,15 +20,19 @@
 # the moderation queue for a takedown and a restore, then the origin's side
 # of the edge: a click-limited link whose clicks the edge's counter leases
 # from the origin and hands back, served exactly to its limit between them,
-# and a queued click batch delivered twice and counted once, then stops
-# Postgres to show redirects still being served from memory while writes
-# fail cleanly, and finally restarts Postgres to show recovery. The Worker
-# itself runs in examples/edge-local.sh.
+# and a queued click batch delivered twice and counted once, then a
+# regional origin beside the first one, forwarding its writes to it, reading
+# its own writes back and answering made-up codes from its code filter
+# without a lookup, then stops Postgres to show redirects still being served
+# from memory while writes fail cleanly, and finally restarts Postgres to
+# show recovery. The Worker itself runs in examples/edge-local.sh; restores
+# to a chosen second in examples/pitr/check-restore.sh.
 #
 # Needs: docker, cargo, curl, python3. Uses ports 18080, 19090 and 55432 by
 # default (RELINK_DEMO_PORT, RELINK_DEMO_ADMIN_PORT, RELINK_DEMO_PG_PORT),
-# UDP port 15353 for DNS (RELINK_DEMO_DNS_PORT) and port 18181 for the
-# blocklist feed (RELINK_DEMO_FEED_PORT).
+# UDP port 15353 for DNS (RELINK_DEMO_DNS_PORT), port 18181 for the
+# blocklist feed (RELINK_DEMO_FEED_PORT) and ports 18082 and 19092 for the
+# regional origin (RELINK_DEMO_REGION_PORT, RELINK_DEMO_REGION_ADMIN_PORT).
 set -euo pipefail
 
 PORT="${RELINK_DEMO_PORT:-18080}"
@@ -36,6 +40,9 @@ ADMIN_PORT="${RELINK_DEMO_ADMIN_PORT:-19090}"
 PG_PORT="${RELINK_DEMO_PG_PORT:-55432}"
 DNS_PORT="${RELINK_DEMO_DNS_PORT:-15353}"
 FEED_PORT="${RELINK_DEMO_FEED_PORT:-18181}"
+REGION_PORT="${RELINK_DEMO_REGION_PORT:-18082}"
+REGION_ADMIN_PORT="${RELINK_DEMO_REGION_ADMIN_PORT:-19092}"
+REGION_URL="http://127.0.0.1:$REGION_PORT"
 DOMAIN="go.relink-demo.net"
 PG_NAME="relink-demo-pg"
 URL="http://127.0.0.1:$PORT"
@@ -43,6 +50,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="$ROOT/target/release/relink"
 LOG="$(mktemp -t relink-demo.XXXXXX)"
 RELINK_PID=""
+REGION_PID=""
 DNS_PID=""
 FEED_PID=""
 FEED_DIR="$(mktemp -d -t relink-demo-feed.XXXXXX)"
@@ -83,6 +91,7 @@ export RELINK_EDGE_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(
 
 cleanup() {
   [ -n "$RELINK_PID" ] && kill "$RELINK_PID" 2>/dev/null && wait "$RELINK_PID" 2>/dev/null || true
+  [ -n "$REGION_PID" ] && kill "$REGION_PID" 2>/dev/null && wait "$REGION_PID" 2>/dev/null || true
   [ -n "$DNS_PID" ] && kill "$DNS_PID" 2>/dev/null || true
   [ -n "$FEED_PID" ] && kill "$FEED_PID" 2>/dev/null || true
   rm -rf "$FEED_DIR"
@@ -487,7 +496,37 @@ echo "   the queue delivers it again (at least once) -> $(as_edge /v1/edge/click
 for _ in $(seq 1 40); do [ "$(api GET /v1/links/drop/stats | field "['total_clicks']")" = 24 ] && break; sleep 0.1; done
 echo "   drop total_clicks: $(api GET /v1/links/drop/stats | field "['total_clicks']") (2 at the edge, $SERVED at the origin)"
 
-echo "== 12. Stop Postgres"
+echo "== 12. A second region"
+# A regional origin: its API writes go to the origin above, as it would be
+# next to the primary database, and its misses and reads go to its region's
+# replica, played here by the primary itself.
+RELINK_ADDR="127.0.0.1:$REGION_PORT" RELINK_ADMIN_ADDR="127.0.0.1:$REGION_ADMIN_PORT" \
+  RELINK_PUBLIC_BASE_URL="$REGION_URL" RELINK_PRIMARY_ORIGIN="$URL" \
+  RELINK_DATABASE_REPLICA_URLS="$RELINK_DATABASE_URL" RELINK_REPLICA_API_READS=true \
+  "$BIN" >"$LOG.region" 2>&1 &
+REGION_PID=$!
+wait_for "$REGION_URL/healthz"
+region_metric() { # name{labels} -> value at the regional origin
+  curl -sS "http://127.0.0.1:$REGION_ADMIN_PORT/metrics" | awk -v m="$1" '$1 == m { print $2 }'
+}
+CREATED=$(curl -sS -o /dev/null -w '%{http_code}' "$REGION_URL/v1/links" -H "Authorization: Bearer $KEY" \
+  -H 'Content-Type: application/json' -d '{"url":"https://example.com/tokyo","alias":"tokyo"}')
+echo "   POST $REGION_URL/v1/links -> HTTP $CREATED, written by the origin next to the primary" \
+  "($(region_metric 'relink_region_forwards_total{outcome="answered"}') forwarded)"
+echo "   alice reads it back in the region -> $(curl -sS "$REGION_URL/v1/links/tokyo" -H "Authorization: Bearer $KEY" | field "['destinations'][0]['url']")"
+echo "   tokyo in the region -> $(curl -sS -o /dev/null -w '%{http_code} %{redirect_url}' "$REGION_URL/tokyo")"
+for _ in $(seq 1 100); do [ "$(region_metric relink_code_filter_ready)" = 1 ] && break; sleep 0.1; done
+MISSES=$(region_metric 'relink_cache_requests_total{result="miss"}')
+FILTERED=$(region_metric 'relink_cache_requests_total{result="filtered"}')
+for i in $(seq 1 50); do curl -sS -o /dev/null "$REGION_URL/madeup$i"; done
+echo "   50 made-up codes: $(( $(region_metric 'relink_cache_requests_total{result="filtered"}') - FILTERED ))" \
+  "answered 404 by the code filter, $(( $(region_metric 'relink_cache_requests_total{result="miss"}') - MISSES )) looked up"
+echo "   (a restore to a chosen second: examples/pitr/check-restore.sh; a standby promoted"
+echo "    under traffic: tests/failover.rs and tests/scaleout_walk.rs)"
+kill "$REGION_PID"; wait "$REGION_PID" 2>/dev/null || true
+REGION_PID=""
+
+echo "== 13. Stop Postgres"
 docker stop "$PG_NAME" >/dev/null
 echo "   $RANDOM_CODE          -> $(follow "$RANDOM_CODE")   (served from memory)"
 echo "   summer-sale      -> $(follow summer-sale)"
@@ -496,7 +535,7 @@ echo "   create link      -> HTTP $(status POST /v1/links '{"url":"https://examp
 echo "   not cached       -> $(follow never-seen)"
 echo "   readyz           -> $(curl -sS "$URL/readyz")"
 
-echo "== 13. Start Postgres again"
+echo "== 14. Start Postgres again"
 docker start "$PG_NAME" >/dev/null
 for _ in $(seq 1 60); do docker exec "$PG_NAME" pg_isready -U postgres >/dev/null 2>&1 && break; sleep 0.5; done
 for _ in $(seq 1 40); do [ "$(status POST /v1/links '{"url":"https://example.com/new"}')" = 201 ] && break; sleep 0.5; done

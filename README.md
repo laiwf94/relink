@@ -187,7 +187,7 @@ $ docker run -d --name pg -e POSTGRES_PASSWORD=pg -p 5432:5432 postgres:16-alpin
 $ export RELINK_DATABASE_URL=postgres://postgres:pg@localhost:5432/postgres
 $ cargo run --release -p relink-server -- create-key alice   # prints id=1 owner=alice ... key=rlk_...
 $ cargo run --release -p relink-server                       # :8080, metrics on 127.0.0.1:9090
-$ ./examples/demo.sh          # the tour: links, workspaces, keys, a plan, the audit chain, a custom domain, targeting rules, app links, versions, a schedule and a password, live clicks and the analytics API, a webhook, a template, a bulk import, search, conversions and QR codes, a blocklist feed, a lookalike, abuse reports, the moderation queue and takedowns, the edge's click leases and a queued click batch counted once, then Postgres stopped mid-way
+$ ./examples/demo.sh          # the tour: links, workspaces, keys, a plan, the audit chain, a custom domain, targeting rules, app links, versions, a schedule and a password, live clicks and the analytics API, a webhook, a template, a bulk import, search, conversions and QR codes, a blocklist feed, a lookalike, abuse reports, the moderation queue and takedowns, the edge's click leases and a queued click batch counted once, a regional origin forwarding its writes and answering made-up codes from its code filter, then Postgres stopped mid-way
 $ ./examples/edge-local.sh    # the Worker under wrangler dev, in front of a local origin
 ```
 
@@ -267,6 +267,28 @@ which a single visitor clicks again and again, is flagged.
 `GET /v1/analytics` lists the flagged link-hours of the period with their
 scores and marks the points of the series they fall in (see
 [docs/DESIGN.md](docs/DESIGN.md#click-anomalies)).
+
+### Scaling out
+
+One primary holds every write; the rest scales around it (see
+[docs/DESIGN.md](docs/DESIGN.md#read-replicas)).
+`RELINK_DATABASE_REPLICA_URLS` lists streaming replicas that cache misses
+are read from, and with `RELINK_REPLICA_API_READS=true` API reads too. Each
+read carries a floor in the primary's log that the replica must have
+replayed, so a link just changed and a caller's own writes are never read
+back stale; a caller whose next request lands elsewhere sends back the
+`Relink-Read-After` header its write was answered with. Made-up codes are
+answered 404 from a cuckoo filter of every link key, about 4 MiB per
+million links, without a lookup (`RELINK_CODE_FILTER=false` turns it off).
+`RELINK_PRIMARY_ORIGIN` makes an origin regional: its API writes go, in one
+request, to an origin next to the primary, while redirects and reads stay
+in its region. `RELINK_DATABASE_POOLER=transaction` runs behind PgBouncer
+1.21 or later in transaction mode, with `RELINK_DATABASE_DIRECT_URL` for
+migrations and the change listener. A standby promoted by whatever manages
+Postgres is followed with nothing restarted, as long as the address in
+`RELINK_DATABASE_URL` moves to it: cached links keep redirecting, writes get
+503 until it answers, and with a synchronous standby no acknowledged write
+is lost (see [docs/DESIGN.md](docs/DESIGN.md#failover)).
 
 ### Backups and point-in-time recovery
 
@@ -490,6 +512,7 @@ created as many links this hour as it may), `resource_exhausted` 429,
 | A/B | Shares over 20,000 draws match random weights within five standard deviations; unhealthy variants are never picked; cookies verify only for the same link, version and key. A cookie set by the origin keeps its variant at the edge and the other way round. |
 | Database outage | A TCP proxy in front of Postgres cuts every connection: cached redirects keep working, uncached codes and writes get 503 within the query timeout, clicks are written after recovery, shutdown still finishes within its one deadline. |
 | Failover | A primary and a synchronous standby started by the test: while redirects and writes run on two instances, the primary is killed and the standby promoted. Every cached redirect is answered throughout, no writer's read-back of its own link is ever 404, every link acknowledged with 201 is on the new primary and redirects at both instances, and changes after the failover reach both. Needs the Postgres server binaries (`RELINK_TEST_PG_BIN`) and a user other than root. |
+| Scale-out end to end | One test walks week 8 on a real primary with a synchronous standby, archiving its WAL with `examples/pitr`: an origin in the primary's region behind a transaction-mode PgBouncer, and a regional origin that forwards its writes there and reads from the standby. With the standby's replay paused, links created through the regional origin are read back and redirect there, from the primary, while a caller who wrote nothing is answered by the standby; 300 made-up codes at each origin are answered by the code filter with at most two lookups, and new codes redirect at once at both; a delete and a change are undone by restoring the archive to the second before them; the primary is killed while writers create links through the regional origin, the standby is promoted, cached links keep redirecting, every acknowledged link is on the new primary and redirects at both origins, and refused writes are 503, never 500. Needs the Postgres server binaries and a user other than root, and PgBouncer under CI. |
 | Analytics | Against real Postgres: 100,000 count rows plus 100,000 visitor rows drain in 5,000-row transactions; a referrer spelled like the "no referrer" marker does not collide with it; clicks for a day whose salt is gone keep their counts and drop their visitor hashes. Raw events land in their UTC month's partition whatever the session time zone; retention drops whole old months and never an operator's own partition; eight instances at once create each month once; a run blocked by a long query gives up after a second and rolls back; tenants read only their own events and never a partition directly. One flush feeds the daily and hourly counts, the quota meter, visitor hashes, hourly and daily visitor sketches and raw events, which agree per dimension; a batch committed but reported as failed is retried with its key and changes nothing; eight flushers merging into the same sketches lose no visitor; hourly rows expire after their retention while daily rows stay. The query API's series, group-bys, filters, top N and compared periods equal sums of the rows they come from, from the daily and the hourly rollups alike; its unique visitors are exactly the merge of the sketches of the links and periods asked for (within 2.5% of exact counts); a query over the cost limit is refused; a workspace never sees, or can name, another's links; real redirects show up in it within a flush. Click-fraud scoring: three days of ordinary traffic are never flagged, bursts are flagged and do not hide the next one, a lasting rise becomes the baseline, busy links are not flagged while the tracker learns them, a repeat visitor is flagged at once; flagged hours from two instances merge into one row, a replayed batch adds nothing, retention removes them, tenants read only their own, and the query API lists them by score and marks their points. |
 | Unique-count sketches | HyperLogLog++ estimates against exact counts from fixed seeds: sparse sketches up to 3,000 items within 0.1% every time; 384 dense sketches from 3,500 to 1,000,000 items at 0.65% RMS error (the target is 1%) and −0.03% bias. Sketches of 40 links over 30 days, merged in any order, are byte for byte the sketch of the union. A property test checks that merging is commutative, associative and idempotent across the sparse and dense forms; decoding refuses every malformed form and never panics on random bytes. |
 | QR codes | Every symbol, module for module and with the same mask, against an independent encoder (Nayuki's `qrcodegen`): both ends of every version 1 to 40 at each of the four levels, every mask forced, and 200 random inputs. Capacities, format and version codes and Reed-Solomon codewords against the standard's tables and worked example. PNGs read back by a separate reader that checks every CRC and the Adler-32, and SVG paths parsed back, pixel for pixel. |

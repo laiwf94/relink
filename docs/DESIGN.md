@@ -1204,6 +1204,47 @@ instance reaches the other, and a link created after the failover is
 found at once by the other's code filter. Locally, writes resume about
 50 ms after the promotion.
 
+### Scale-out, start to finish
+
+`crates/relink-server/tests/scaleout_walk.rs` walks the week on a real
+primary with a synchronous streaming standby (the pair `tests/failover.rs`
+uses, now in `tests/common/pg_pair.rs`), the primary archiving its WAL
+through `examples/pitr/archive-wal.sh` from a base backup taken by
+`base-backup.sh`. Origin A is in the primary's region and reaches it
+through a transaction-mode PgBouncer with four server connections (and
+around it for migrations and its listener); origin B is a regional origin
+that forwards its writes to A and reads from the standby. Both reach "the
+primary" through an address that moves when the standby is promoted.
+
+- With the standby's replay paused, ten links created at B are each
+  forwarded once and written by A; the standby has none of them, yet
+  alice reads each back at B and each redirects at B, all from the
+  primary, none from the standby. bob, who wrote nothing, is answered by
+  the standby.
+- 300 made-up codes at each origin are answered 404 by the code filter
+  with no more than two lookups, and ten links created through B
+  redirect at once at A and at B. Once replay resumes, alice's reads at B
+  go to the standby again.
+- One of them is deleted and another changed through B, and a third
+  link created, a moment after the primary's clock was read. The archive
+  is restored with `restore.sh` to that moment, and an instance on the
+  restore follows both to where they went before, and does not
+  know the third.
+- Two writers create links through B while the primary is stopped with an
+  immediate shutdown; a second later the standby is promoted and the
+  address moves. Writes in flight through the outage wait in PgBouncer
+  and mostly succeed; the rest are refused with 503 (502 or 504 from B).
+  Cached links keep redirecting at B throughout; every link B
+  acknowledged is on the new primary and redirects at both origins; and
+  both code filters, rebuilt from the new primary, answer again. Locally,
+  writes through B are back within about a second of the promotion, and
+  the walk takes 8 s.
+
+The walk found two faults, fixed beside it: PgBouncer's 08P01 errors
+during the failover were answered 500 ("Connection poolers"), and a
+regional origin in front of a primary origin without replica reads lost
+read-your-writes ("Regional origins").
+
 ### Targeting rules
 
 `relink-core/src/rules_v2.rs` holds the rules engine both targets run:
