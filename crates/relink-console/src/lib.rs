@@ -215,7 +215,7 @@ async fn signin<B: Backend>(
 async fn overview<B: Backend>(State(c): State<Arc<Console<B>>>, parts: Parts) -> Response {
     let s = match signed_in(&c, &parts).await {
         Ok(s) => s,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let current = s.workspace.as_ref().map(|w| w.id);
     let others = s
@@ -258,7 +258,7 @@ async fn switch_workspace<B: Backend>(
 ) -> Response {
     let s = match signed_in(&c, &parts).await {
         Ok(s) => s,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     if let Some(resp) = s.refuse_csrf(&f.csrf) {
         return resp;
@@ -298,7 +298,7 @@ async fn signout<B: Backend>(
 ) -> Response {
     let s = match signed_in(&c, &parts).await {
         Ok(s) => s,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     if let Some(resp) = s.refuse_csrf(&f.csrf) {
         return resp;
@@ -388,7 +388,7 @@ impl Session {
 
 /// The person behind the request's session cookie, or the response to send
 /// instead: to the sign-in page (coming back here) without a live session.
-async fn signed_in<B: Backend>(c: &Console<B>, parts: &Parts) -> Result<Session, Response> {
+async fn signed_in<B: Backend>(c: &Console<B>, parts: &Parts) -> Result<Session, Box<Response>> {
     let to_signin = || {
         // The router sees paths with [`BASE`] already taken off.
         let here = format!(
@@ -402,12 +402,12 @@ async fn signed_in<B: Backend>(c: &Console<B>, parts: &Parts) -> Result<Session,
         )
     };
     let Some(token) = read_cookie(&parts.headers, SESSION_COOKIE) else {
-        return Err(to_signin());
+        return Err(Box::new(to_signin()));
     };
     let person = match c.backend.person(parts, token).await {
         Ok(p) => p,
-        Err(BackendError::Unauthenticated) => return Err(to_signin()),
-        Err(e) => return Err(backend_error(e)),
+        Err(BackendError::Unauthenticated) => return Err(Box::new(to_signin())),
+        Err(e) => return Err(Box::new(backend_error(e))),
     };
     let chosen = read_cookie(&parts.headers, WORKSPACE_COOKIE).and_then(|v| v.parse().ok());
     let workspace = current_workspace(&person.workspaces, chosen).cloned();
