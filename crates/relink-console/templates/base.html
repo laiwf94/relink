@@ -14,7 +14,8 @@
 {%- if let Some(c) = chrome %}
   <nav aria-label="Console">
     <ul>
-      <li><a href="/console/"{% if title == "Overview" %} aria-current="page"{% endif %}>Overview</a></li>
+      <li><a href="/console/"{% if c.section == "overview" %} aria-current="page"{% endif %}>Overview</a></li>
+      <li><a href="/console/links"{% if c.section == "links" %} aria-current="page"{% endif %}>Links</a></li>
     </ul>
   </nav>
   <div class="who">

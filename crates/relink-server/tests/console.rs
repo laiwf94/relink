@@ -233,3 +233,247 @@ async fn console_without_a_provider_and_its_reserved_alias() {
     );
     h.shutdown().await;
 }
+
+/// The value of the first `name="version" value="..."` in a page.
+fn version_in(html: &str) -> String {
+    let at = html
+        .find("name=\"version\" value=\"")
+        .expect("a settings form")
+        + 22;
+    html[at..].split('"').next().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn console_link_pages_go_through_the_apis_checks() {
+    let idp = Idp::start().await;
+    let Some(mut h) = start(&idp, &[]).await else {
+        return;
+    };
+    let session = sign_in(&h, &idp, grace()).await;
+    // Grace edits in alice's workspace, and only views bob's.
+    let team = h.store.personal_workspace("alice").await.unwrap();
+    let bob = h.store.personal_workspace("bob").await.unwrap();
+    for (ws, role) in [(team, "editor"), (bob, "viewer")] {
+        sqlx::query(
+            "INSERT INTO workspace_members (workspace_id, member, role) VALUES ($1, 'grace', $2)",
+        )
+        .bind(ws)
+        .bind(role)
+        .execute(h.store.pool())
+        .await
+        .unwrap();
+    }
+    let jar = format!("relink_session={session}; relink_console_ws={team}");
+
+    let (status, _, html) = page(&h, "/console/links", Some(&jar)).await;
+    assert_eq!(status, 200, "{html}");
+    assert!(html.contains("This workspace has no links yet."), "{html}");
+    let csrf = csrf_in(&html);
+
+    // Created through the form, seen through alice's API key.
+    let create = |alias: &str, url: &str| {
+        format!(
+            "csrf={csrf}&alias={alias}&destinations={}&redirect_type=302&tags=launch\
+             &folder=Campaigns&enabled=on",
+            relink_console::query_escape(url)
+        )
+    };
+    let resp = form(
+        &h,
+        "/console/links",
+        &jar,
+        &create("spring", "https://example.com/spring"),
+    )
+    .await;
+    assert_eq!(resp.status(), 303, "{}", resp.text().await.unwrap());
+    assert_eq!(
+        resp.headers()["location"],
+        "/console/links/spring?done=created"
+    );
+    let (status, body) = h
+        .api(reqwest::Method::GET, "/v1/links/spring", &h.alice, None)
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["tags"], json!(["launch"]));
+    assert_eq!(body["folder"], "Campaigns");
+    assert_eq!(body["destinations"][0]["url"], "https://example.com/spring");
+
+    // The API's refusals, shown on the form.
+    let resp = form(
+        &h,
+        "/console/links",
+        &jar,
+        &create("spring", "https://example.com/again"),
+    )
+    .await;
+    assert_eq!(resp.status(), 409);
+    let html = resp.text().await.unwrap();
+    assert!(html.contains("this alias is already taken"), "{html}");
+    assert!(html.contains("https://example.com/again</textarea>"));
+    let resp = form(
+        &h,
+        "/console/links",
+        &jar,
+        &create("bad", "javascript:alert(1)"),
+    )
+    .await;
+    assert_eq!(resp.status(), 400);
+    assert!(resp.text().await.unwrap().contains("destinations[0].url"));
+
+    // Search and filters.
+    let (_, _, html) = page(&h, "/console/links?q=SPRING", Some(&jar)).await;
+    assert!(html.contains("href=\"/console/links/spring\""), "{html}");
+    let (_, _, html) = page(&h, "/console/links?tag=launch&folder=Other", Some(&jar)).await;
+    assert!(html.contains("No links match."), "{html}");
+
+    // A settings form from before someone else's change is refused.
+    let (status, _, html) = page(&h, "/console/links/spring", Some(&jar)).await;
+    assert_eq!(status, 200);
+    let old = version_in(&html);
+    let (status, _) = h
+        .api(
+            reqwest::Method::PATCH,
+            "/v1/links/spring",
+            &h.alice,
+            Some(json!({"max_clicks": 50})),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let settings = |version: &str| {
+        format!(
+            "csrf={csrf}&version={version}&destinations=https%3A%2F%2Fexample.com%2Fsummer\
+             &redirect_type=301&tags=launch&folder=Campaigns&max_clicks=50&enabled=on"
+        )
+    };
+    let resp = form(&h, "/console/links/spring", &jar, &settings(&old)).await;
+    assert_eq!(resp.status(), 409);
+    assert!(
+        resp.text()
+            .await
+            .unwrap()
+            .contains("the link changed since you opened it")
+    );
+    let (_, _, html) = page(&h, "/console/links/spring", Some(&jar)).await;
+    let current = version_in(&html);
+    assert_ne!(current, old);
+    let resp = form(&h, "/console/links/spring", &jar, &settings(&current)).await;
+    assert_eq!(resp.status(), 303);
+    assert_eq!(
+        resp.headers()["location"],
+        "/console/links/spring?done=saved"
+    );
+    let (_, body) = h
+        .api(reqwest::Method::GET, "/v1/links/spring", &h.alice, None)
+        .await;
+    assert_eq!(body["redirect_type"], 301);
+    assert_eq!(body["max_clicks"], 50);
+    assert_eq!(body["destinations"][0]["url"], "https://example.com/summer");
+
+    // A rule added with the editor is the API's rule.
+    let (_, _, html) = page(&h, "/console/links/spring/rules", Some(&jar)).await;
+    let resp = form(
+        &h,
+        "/console/links/spring/rules",
+        &jar,
+        &format!(
+            "csrf={csrf}&version={}&action=add&url=https%3A%2F%2Fexample.com%2Fus&countries=us",
+            version_in(&html)
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), 303, "{}", resp.text().await.unwrap());
+    let (_, body) = h
+        .api(reqwest::Method::GET, "/v1/links/spring", &h.alice, None)
+        .await;
+    assert_eq!(
+        body["rules"],
+        json!([{"if": {"country": ["US"]}, "url": "https://example.com/us"}])
+    );
+    let (_, _, html) = page(&h, "/console/links/spring/rules", Some(&jar)).await;
+    assert!(html.contains("<td>country is US</td>"), "{html}");
+    // A country the grammar does not know is the API's error.
+    let resp = form(
+        &h,
+        "/console/links/spring/rules",
+        &jar,
+        &format!(
+            "csrf={csrf}&version={}&action=add&url=https%3A%2F%2Fexample.com%2Fx&countries=USA",
+            version_in(&html)
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), 400);
+    assert!(resp.text().await.unwrap().contains("rules[1]"));
+
+    // The QR code holds the short URL.
+    let resp = h
+        .http
+        .get(format!(
+            "{}/console/links/spring/qr?format=png&download=1",
+            h.base
+        ))
+        .header(header::COOKIE, &jar)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()[header::CONTENT_TYPE], "image/png");
+    assert_eq!(
+        resp.headers()[header::CONTENT_DISPOSITION],
+        "attachment; filename=\"spring.png\""
+    );
+    let png = resp.bytes().await.unwrap();
+    let (_, body) = h
+        .api(reqwest::Method::GET, "/v1/links/spring", &h.alice, None)
+        .await;
+    let expected = relink_core::qr::QrCode::encode(
+        body["short_url"].as_str().unwrap().as_bytes(),
+        relink_core::qr::EcLevel::Medium,
+    )
+    .unwrap()
+    .to_png(&relink_core::qr::Render::default())
+    .unwrap();
+    assert_eq!(png.as_ref(), expected.as_slice());
+
+    // Every change is in alice's workspace's audit log, made by grace's
+    // session.
+    let rows = sqlx::query(
+        "SELECT action, actor, via FROM audit_log WHERE workspace_id = $1 AND actor = 'grace' \
+         ORDER BY seq",
+    )
+    .bind(team)
+    .fetch_all(h.store.pool())
+    .await
+    .unwrap();
+    let actions: Vec<String> = rows.iter().map(|r| r.get("action")).collect();
+    assert_eq!(actions, ["link.create", "link.update", "link.update"]);
+    assert!(
+        rows.iter()
+            .all(|r| r.get::<String, _>("via").starts_with("session:"))
+    );
+
+    // A viewer sees no form, and the origin refuses one posted anyway.
+    let viewer = format!("relink_session={session}; relink_console_ws={bob}");
+    let (status, _, html) = page(&h, "/console/links/new", Some(&viewer)).await;
+    assert_eq!(status, 403);
+    assert!(html.contains("Your role in this workspace is viewer"));
+    let resp = form(
+        &h,
+        "/console/links",
+        &viewer,
+        &create("viewed", "https://example.com/"),
+    )
+    .await;
+    assert_eq!(resp.status(), 403);
+    assert!(
+        resp.text()
+            .await
+            .unwrap()
+            .contains("the viewer role does not grant links:write")
+    );
+    let (status, _) = h
+        .api(reqwest::Method::GET, "/v1/links/viewed", &h.bob, None)
+        .await;
+    assert_eq!(status, 404);
+    h.shutdown().await;
+}

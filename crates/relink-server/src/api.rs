@@ -46,7 +46,7 @@ use crate::store::{
     self, DbError, LabelCount, LinkFilter, LinkPatch, NewLink, ProtectionPatch, Stats, StoredLink,
     link_key,
 };
-use crate::tenant::{Allowed, LinksRead, LinksWrite, StatsRead};
+use crate::tenant::{Allowed, LinksRead, LinksWrite, StatsRead, Workspace};
 use crate::util::{fast_random, hex_decode, hex_encode, now_ms, utc_day};
 
 /// Largest accepted request body.
@@ -456,7 +456,7 @@ pub struct CallerSlot(Arc<std::sync::OnceLock<String>>);
 
 /// Records the caller for [`request_context`], and holds its reads to a
 /// position it names in `Relink-Read-After`.
-fn note_caller(parts: &Parts, app: &App, principal: &Principal) {
+pub(crate) fn note_caller(parts: &Parts, app: &App, principal: &Principal) {
     let session = crate::audit::Actor::from(principal).via.to_string();
     if let Some(lsn) = parts
         .headers
@@ -600,7 +600,7 @@ fn nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     Option::<T>::deserialize(d).map(Some)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PatchLink {
     pub url: Option<String>,
@@ -1221,10 +1221,35 @@ pub(crate) async fn validate_create(
 pub async fn create_link(
     State(app): State<Arc<App>>,
     ws: Allowed<LinksWrite>,
-    StrictJson(mut req): StrictJson<CreateLink>,
+    StrictJson(req): StrictJson<CreateLink>,
 ) -> Result<Response, ApiError> {
+    let link = create(&app, &ws, req).await?;
+    let mut resp = json(
+        StatusCode::CREATED,
+        &LinkView::new(&link, &app.cfg.public_base_url),
+    );
+    let location = match &link.domain {
+        None => format!("/v1/links/{}", link.code),
+        Some(d) => format!("/v1/links/{}?domain={d}", link.code),
+    };
+    if let Ok(v) = HeaderValue::from_str(&location) {
+        resp.headers_mut().insert(header::LOCATION, v);
+    }
+    Ok(resp)
+}
+
+/// Creates a link in `ws` as its caller, exactly as `POST /v1/links`
+/// does: the template expanded, every field checked and screened, the
+/// workspace's quota and hourly limit applied, caches told and flagged
+/// URLs held for review. Shared with the console (src/console.rs), whose
+/// caller has already been allowed `links:write`.
+pub(crate) async fn create(
+    app: &App,
+    ws: &Workspace,
+    mut req: CreateLink,
+) -> Result<StoredLink, ApiError> {
     crate::templates::expand(&ws.tenant(&app.db), &mut req).await?;
-    let (new, flags) = validate_create(&app, ws.principal.owner.clone(), req).await?;
+    let (new, flags) = validate_create(app, ws.principal.owner.clone(), req).await?;
     let link = ws
         .tenant(&app.db)
         .insert_link(&new, app.cfg.code_length)
@@ -1239,19 +1264,8 @@ pub async fn create_link(
     app.resolver
         .invalidate(&link_key(link.domain_id, &link.code));
     tracing::info!(code = %link.code, "link created");
-    crate::abuse::hold_links(&app, &[link.id], &flags).await;
-    let mut resp = json(
-        StatusCode::CREATED,
-        &LinkView::new(&link, &app.cfg.public_base_url),
-    );
-    let location = match &link.domain {
-        None => format!("/v1/links/{}", link.code),
-        Some(d) => format!("/v1/links/{}?domain={d}", link.code),
-    };
-    if let Ok(v) = HeaderValue::from_str(&location) {
-        resp.headers_mut().insert(header::LOCATION, v);
-    }
-    Ok(resp)
+    crate::abuse::hold_links(app, &[link.id], &flags).await;
+    Ok(link)
 }
 
 pub async fn list_links(
@@ -1432,21 +1446,38 @@ pub async fn update_link(
     StrictQuery(q): StrictQuery<DomainQuery>,
     StrictJson(req): StrictJson<PatchLink>,
 ) -> Result<Response, ApiError> {
-    let (patch, flags) = validate_patch(&app, req).await?;
     let domain = domain_param(q.domain);
+    let link = update(&app, &ws, &code, domain.as_deref(), req, None).await?;
+    Ok(json(
+        StatusCode::OK,
+        &LinkView::new(&link, &app.cfg.public_base_url),
+    ))
+}
+
+/// Changes the link with `code` on `domain` in `ws` as its caller, exactly
+/// as `PATCH /v1/links/{code}` does. With `expected_version`, the change
+/// is refused (`failed_precondition`) unless the link is still at that
+/// version when it is locked, so a form filled in from an older version
+/// cannot undo a change made since. Shared with the console.
+pub(crate) async fn update(
+    app: &App,
+    ws: &Workspace,
+    code: &str,
+    domain: Option<&str>,
+    req: PatchLink,
+    expected_version: Option<i32>,
+) -> Result<StoredLink, ApiError> {
+    let (patch, flags) = validate_patch(app, req).await?;
     let link = ws
         .tenant(&app.db)
-        .update_link(&code, domain.as_deref(), &patch)
+        .update_link_at(code, domain, &patch, expected_version)
         .await?;
     app.resolver
         .invalidate(&link_key(link.domain_id, &link.code));
     app.limiter.invalidate(link.id).await;
     tracing::info!(code = %link.code, "link updated");
-    crate::abuse::hold_links(&app, &[link.id], &flags).await;
-    Ok(json(
-        StatusCode::OK,
-        &LinkView::new(&link, &app.cfg.public_base_url),
-    ))
+    crate::abuse::hold_links(app, &[link.id], &flags).await;
+    Ok(link)
 }
 
 pub async fn delete_link(

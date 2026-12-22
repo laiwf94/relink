@@ -553,15 +553,41 @@ impl<'a> Tenant<'a> {
         domain: Option<&str>,
         patch: &LinkPatch,
     ) -> Result<StoredLink, DbError> {
-        self.db
+        self.update_link_at(code, domain, patch, None).await
+    }
+
+    /// [`Tenant::update_link`], refused with `Precondition` unless the
+    /// link is at `expected_version` (when given) once it is locked.
+    pub async fn update_link_at(
+        &self,
+        code: &str,
+        domain: Option<&str>,
+        patch: &LinkPatch,
+        expected_version: Option<i32>,
+    ) -> Result<StoredLink, DbError> {
+        let outcome = self
+            .db
             .timed(async {
                 let mut tx = self.begin().await?;
                 let row = lock_by_code(&mut tx, code, domain).await?;
+                if let Some(want) = expected_version {
+                    let at: i32 = row.try_get("version")?;
+                    if at != want {
+                        // Dropping the transaction rolls it back.
+                        return Ok(Err((want, at)));
+                    }
+                }
                 let updated = self.apply_patch(&mut tx, &row, patch, Edit::UPDATE).await?;
                 tx.commit().await?;
-                Ok(updated)
+                Ok(Ok(updated))
             })
-            .await
+            .await?;
+        outcome.map_err(|(want, at)| {
+            DbError::Precondition(format!(
+                "the link changed since you opened it (version {want}, now {at}); \
+                 reload it and make your change again"
+            ))
+        })
     }
 
     /// Applies `patch` to the link in `row`, which `tx` holds locked

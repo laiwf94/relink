@@ -13,7 +13,12 @@ publish = false
 # HTML-escaped unless a template says otherwise. No JavaScript framework.
 askama = { version = "=0.16.1", default-features = false, features = ["derive", "std", "urlencode"] }
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio", "query", "form"] }
+# QR codes and targeting rules: the same encoder and rule grammar the API
+# uses, with no I/O.
+relink-core = { path = "../relink-core" }
+chrono = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 subtle = "=2.6.1"
 
 [dev-dependencies]

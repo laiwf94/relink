@@ -7,12 +7,22 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::http::request::Parts;
-use relink_console::{Backend, BackendError, ConsoleConfig, Person, Workspace};
+use chrono::{DateTime, SecondsFormat, Utc};
+use relink_console::{
+    Backend, BackendError, ConsoleConfig, Destination, Expiry, Link, LinkInput, LinkKey, LinkPage,
+    LinkQuery, NewLinkInput, Person, Rule, Workspace,
+};
 
-use crate::api::ApiError;
+use crate::api::{
+    self, ApiError, CreateLink, DEFAULT_PAGE, LinkView, ListQuery, PatchLink, decode_cursor,
+    domain_param, encode_cursor,
+};
+use crate::auth::Scope;
+use crate::model;
 use crate::server::App;
-use crate::session::{authenticate_session, hash_session};
-use crate::store::DbError;
+use crate::session::{SessionRow, auth_error, authenticate_session, hash_session};
+use crate::store::{DbError, StoredLink};
+use crate::tenant;
 
 /// The origin, as the console sees it.
 pub struct ConsoleBackend(pub Arc<App>);
@@ -26,13 +36,20 @@ pub fn router(app: Arc<App>) -> Router {
     relink_console::router(Arc::new(ConsoleBackend(app)), cfg)
 }
 
-/// A session check's API error as the console reports it: the same
-/// statuses, rendered as pages.
+/// An API error as the console reports it: sign-in and rate limits as
+/// the console's own pages, "not found" as such, the store's failures as
+/// unavailable, and every other refusal with the API's status and message,
+/// which the console shows next to the form.
 fn from_api(e: &ApiError) -> BackendError {
     match e.status.as_u16() {
         401 => BackendError::Unauthenticated,
         429 => BackendError::Busy {
             retry_after_s: e.retry_after.unwrap_or(1),
+        },
+        404 if e.message == ApiError::not_found().message => BackendError::NotFound,
+        status @ 400..=499 => BackendError::Rejected {
+            status,
+            message: e.message.clone(),
         },
         _ => BackendError::Unavailable,
     }
@@ -43,8 +60,162 @@ fn from_db(e: DbError) -> BackendError {
     BackendError::Unavailable
 }
 
+/// A store error from a query the API also runs, mapped as the API maps it.
+fn from_store(e: DbError) -> BackendError {
+    from_api(&ApiError::from(e))
+}
+
+fn rfc3339(t: DateTime<Utc>) -> String {
+    t.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+/// A link as the console shows it, from what the API would return.
+fn console_link(l: &StoredLink, base_url: &str) -> Link {
+    let v = LinkView::new(l, base_url);
+    Link {
+        code: v.code,
+        domain: v.domain,
+        short_url: v.short_url,
+        destinations: v
+            .destinations
+            .into_iter()
+            .map(|d| Destination {
+                url: d.url,
+                weight: d.weight,
+            })
+            .collect(),
+        redirect_type: v.redirect_type,
+        enabled: v.enabled,
+        health_check: v.health_check,
+        expires_at: v.expires_at.map(rfc3339),
+        max_clicks: v.max_clicks,
+        fallback_url: v.fallback_url,
+        conversion_window_days: v.conversion_window_days,
+        tags: v.tags,
+        folder: v.folder,
+        rules: v.rules,
+        protected: v.protection.is_some(),
+        has_app: v.app.is_some(),
+        taken_down: v.takedown.is_some(),
+        version: v.version,
+        created_at: rfc3339(v.created_at),
+    }
+}
+
+/// An expiry the console sends, read as the API reads `expires_at`.
+fn expiry(at: &str) -> Result<DateTime<Utc>, BackendError> {
+    DateTime::parse_from_rfc3339(at)
+        .map(|t| t.to_utc())
+        .map_err(|_| BackendError::Rejected {
+            status: 400,
+            message: "Expires at: that date and time does not exist".into(),
+        })
+}
+
+fn destinations(input: &LinkInput) -> Vec<model::Destination> {
+    input
+        .destinations
+        .iter()
+        .map(|d| model::Destination {
+            url: d.url.clone(),
+            weight: d.weight,
+        })
+        .collect()
+}
+
+/// `POST /v1/links`'s body for a new link from the console.
+fn create_request(new: &NewLinkInput) -> Result<CreateLink, BackendError> {
+    let l = &new.link;
+    Ok(CreateLink {
+        destinations: Some(destinations(l)),
+        alias: new.alias.clone(),
+        redirect_type: Some(l.redirect_type),
+        expires_at: match &l.expires_at {
+            Expiry::At(at) => Some(expiry(at)?),
+            Expiry::Keep | Expiry::Never => None,
+        },
+        max_clicks: l.max_clicks,
+        fallback_url: l.fallback_url.clone(),
+        enabled: Some(l.enabled),
+        health_check: Some(l.health_check),
+        conversion_window_days: l.conversion_window_days,
+        tags: Some(l.tags.clone()),
+        folder: l.folder.clone(),
+        domain: new.domain.clone(),
+        ..CreateLink::default()
+    })
+}
+
+/// `PATCH /v1/links/{code}`'s body for the console's settings form: every
+/// field the form has, and nothing it does not (rules, apps, protection).
+fn patch_request(l: &LinkInput) -> Result<PatchLink, BackendError> {
+    Ok(PatchLink {
+        destinations: Some(destinations(l)),
+        redirect_type: Some(l.redirect_type),
+        expires_at: match &l.expires_at {
+            Expiry::Keep => None,
+            Expiry::Never => Some(None),
+            Expiry::At(at) => Some(Some(expiry(at)?)),
+        },
+        max_clicks: Some(l.max_clicks),
+        fallback_url: Some(l.fallback_url.clone()),
+        enabled: Some(l.enabled),
+        health_check: Some(l.health_check),
+        conversion_window_days: Some(l.conversion_window_days),
+        tags: Some(Some(l.tags.clone())),
+        folder: Some(l.folder.clone()),
+        ..PatchLink::default()
+    })
+}
+
+impl ConsoleBackend {
+    /// `session` acting in workspace `id` with its role there, allowed
+    /// `scope`, exactly as an API request with the session cookie and
+    /// `Relink-Workspace: id` would be. Its reads then follow its own
+    /// writes on read replicas, as the API's do.
+    async fn workspace(
+        &self,
+        req: &Parts,
+        session: &SessionRow,
+        id: i64,
+        scope: Scope,
+    ) -> Result<tenant::Workspace, BackendError> {
+        let app = &self.0;
+        let principal = app
+            .auth
+            .session_principal(session, Some(id))
+            .await
+            .map_err(|e| from_api(&auth_error(e)))?;
+        let Some(principal) = principal else {
+            app.metrics.permission_denied.inc();
+            return Err(BackendError::Rejected {
+                status: 403,
+                message: format!("You are not a member of workspace {id}."),
+            });
+        };
+        if let Err(denied) = principal.require(scope) {
+            app.metrics.permission_denied.inc();
+            return Err(BackendError::Rejected {
+                status: 403,
+                message: denied.to_string(),
+            });
+        }
+        api::note_caller(req, app, &principal);
+        Ok(tenant::Workspace {
+            id: principal.workspace_id,
+            principal,
+        })
+    }
+}
+
 impl Backend for ConsoleBackend {
-    async fn person(&self, req: &Parts, token: &str) -> Result<Person, BackendError> {
+    type Caller = Arc<SessionRow>;
+
+    async fn person(
+        &self,
+        req: &Parts,
+        token: &str,
+    ) -> Result<(Person, Arc<SessionRow>), BackendError> {
         let app = &self.0;
         // The session cache, its negative cache for unknown tokens, the
         // per-address limit on their lookups and the per-person rate limit,
@@ -59,7 +230,7 @@ impl Backend for ConsoleBackend {
             .await
             .map_err(from_db)?
             .map(|(id, _)| id);
-        Ok(Person {
+        let person = Person {
             user_id: s.user_id,
             member: s.member.clone(),
             email: s.email.clone(),
@@ -74,7 +245,8 @@ impl Backend for ConsoleBackend {
                     role: m.role.to_owned(),
                 })
                 .collect(),
-        })
+        };
+        Ok((person, s))
     }
 
     async fn sign_out(&self, _req: &Parts, token: &str) -> Result<(), BackendError> {
@@ -82,6 +254,160 @@ impl Backend for ConsoleBackend {
         self.0.db.delete_session(&hash).await.map_err(from_db)?;
         self.0.auth.forget_session(&hash);
         Ok(())
+    }
+
+    async fn links(
+        &self,
+        req: &Parts,
+        caller: &Arc<SessionRow>,
+        workspace: i64,
+        q: &LinkQuery,
+    ) -> Result<LinkPage, BackendError> {
+        let ws = self
+            .workspace(req, caller, workspace, Scope::LinksRead)
+            .await?;
+        let filter = ListQuery {
+            limit: None,
+            cursor: None,
+            tag: q.tag.clone(),
+            folder: q.folder.clone(),
+            q: q.q.clone(),
+        }
+        .filter()
+        .map_err(|e| from_api(&e))?;
+        let before = match q.cursor.as_deref() {
+            None => None,
+            Some(c) => Some(decode_cursor(c).ok_or_else(|| BackendError::Rejected {
+                status: 400,
+                message: "That page of the list does not exist; start again from the first.".into(),
+            })?),
+        };
+        let page = DEFAULT_PAGE as usize;
+        // One extra row tells whether another page exists.
+        let mut links = ws
+            .tenant(&self.0.db)
+            .list_links(&filter, before, page as i64 + 1)
+            .await
+            .map_err(from_store)?;
+        let next_cursor = if links.len() > page {
+            links.truncate(page);
+            links.last().map(|l| encode_cursor(l.id))
+        } else {
+            None
+        };
+        let base = &self.0.cfg.public_base_url;
+        Ok(LinkPage {
+            links: links.iter().map(|l| console_link(l, base)).collect(),
+            next_cursor,
+        })
+    }
+
+    async fn link(
+        &self,
+        req: &Parts,
+        caller: &Arc<SessionRow>,
+        workspace: i64,
+        key: &LinkKey,
+    ) -> Result<Link, BackendError> {
+        let ws = self
+            .workspace(req, caller, workspace, Scope::LinksRead)
+            .await?;
+        let domain = domain_param(key.domain.clone());
+        let link = ws
+            .tenant(&self.0.db)
+            .link(&key.code, domain.as_deref())
+            .await
+            .map_err(from_store)?;
+        Ok(console_link(&link, &self.0.cfg.public_base_url))
+    }
+
+    async fn domains(
+        &self,
+        req: &Parts,
+        caller: &Arc<SessionRow>,
+        workspace: i64,
+    ) -> Result<Vec<String>, BackendError> {
+        let ws = self
+            .workspace(req, caller, workspace, Scope::LinksRead)
+            .await?;
+        let domains = ws.tenant(&self.0.db).domains().await.map_err(from_store)?;
+        Ok(domains
+            .into_iter()
+            .filter(|d| d.verified_at.is_some())
+            .map(|d| d.hostname)
+            .collect())
+    }
+
+    async fn create_link(
+        &self,
+        req: &Parts,
+        caller: &Arc<SessionRow>,
+        workspace: i64,
+        new: &NewLinkInput,
+    ) -> Result<Link, BackendError> {
+        let ws = self
+            .workspace(req, caller, workspace, Scope::LinksWrite)
+            .await?;
+        let link = api::create(&self.0, &ws, create_request(new)?)
+            .await
+            .map_err(|e| from_api(&e))?;
+        Ok(console_link(&link, &self.0.cfg.public_base_url))
+    }
+
+    async fn update_link(
+        &self,
+        req: &Parts,
+        caller: &Arc<SessionRow>,
+        workspace: i64,
+        key: &LinkKey,
+        input: &LinkInput,
+        version: i32,
+    ) -> Result<Link, BackendError> {
+        let ws = self
+            .workspace(req, caller, workspace, Scope::LinksWrite)
+            .await?;
+        let domain = domain_param(key.domain.clone());
+        let link = api::update(
+            &self.0,
+            &ws,
+            &key.code,
+            domain.as_deref(),
+            patch_request(input)?,
+            Some(version),
+        )
+        .await
+        .map_err(|e| from_api(&e))?;
+        Ok(console_link(&link, &self.0.cfg.public_base_url))
+    }
+
+    async fn set_rules(
+        &self,
+        req: &Parts,
+        caller: &Arc<SessionRow>,
+        workspace: i64,
+        key: &LinkKey,
+        rules: &[Rule],
+        version: i32,
+    ) -> Result<Link, BackendError> {
+        let ws = self
+            .workspace(req, caller, workspace, Scope::LinksWrite)
+            .await?;
+        let domain = domain_param(key.domain.clone());
+        let patch = PatchLink {
+            rules: Some(Some(rules.to_vec())),
+            ..PatchLink::default()
+        };
+        let link = api::update(
+            &self.0,
+            &ws,
+            &key.code,
+            domain.as_deref(),
+            patch,
+            Some(version),
+        )
+        .await
+        .map_err(|e| from_api(&e))?;
+        Ok(console_link(&link, &self.0.cfg.public_base_url))
     }
 }
 
@@ -106,5 +432,127 @@ mod tests {
             from_api(&ApiError::unavailable()),
             BackendError::Unavailable
         );
+        assert_eq!(from_api(&ApiError::internal()), BackendError::Unavailable);
+    }
+
+    #[test]
+    fn refusals_keep_the_apis_status_and_message() {
+        assert_eq!(from_api(&ApiError::not_found()), BackendError::NotFound);
+        assert_eq!(from_store(DbError::NotFound), BackendError::NotFound);
+        // A named thing that is missing is a refusal with its message.
+        assert_eq!(
+            from_api(&ApiError::not_found_msg("no such template")),
+            BackendError::Rejected {
+                status: 404,
+                message: "no such template".into()
+            }
+        );
+        assert_eq!(
+            from_api(&ApiError::invalid("alias: too long")),
+            BackendError::Rejected {
+                status: 400,
+                message: "alias: too long".into()
+            }
+        );
+        assert_eq!(
+            from_store(DbError::Conflict),
+            BackendError::Rejected {
+                status: 409,
+                message: "this alias is already taken".into()
+            }
+        );
+        assert_eq!(
+            from_store(DbError::Precondition("changed".into())),
+            BackendError::Rejected {
+                status: 409,
+                message: "changed".into()
+            }
+        );
+        assert_eq!(
+            from_store(DbError::Unavailable("down".into())),
+            BackendError::Unavailable
+        );
+        assert_eq!(
+            from_db(DbError::Other("x".into())),
+            BackendError::Unavailable
+        );
+    }
+
+    fn input(expires_at: Expiry) -> LinkInput {
+        LinkInput {
+            destinations: vec![Destination {
+                url: "https://example.com/".into(),
+                weight: 2,
+            }],
+            redirect_type: 308,
+            expires_at,
+            max_clicks: None,
+            fallback_url: Some("https://example.com/gone".into()),
+            enabled: false,
+            health_check: true,
+            conversion_window_days: Some(7),
+            tags: vec!["a".into()],
+            folder: None,
+        }
+    }
+
+    #[test]
+    fn forms_become_the_apis_requests() {
+        let new = NewLinkInput {
+            alias: Some("x".into()),
+            domain: Some("go.example.com".into()),
+            link: input(Expiry::At("2027-01-31T12:00:00Z".into())),
+        };
+        let c = create_request(&new).unwrap();
+        assert_eq!(c.alias.as_deref(), Some("x"));
+        assert_eq!(c.domain.as_deref(), Some("go.example.com"));
+        assert_eq!(c.destinations.as_ref().unwrap()[0].weight, 2);
+        assert_eq!(c.redirect_type, Some(308));
+        assert_eq!(
+            c.expires_at.unwrap().to_rfc3339(),
+            "2027-01-31T12:00:00+00:00"
+        );
+        assert_eq!(c.enabled, Some(false));
+        assert_eq!(c.health_check, Some(true));
+        assert_eq!(c.conversion_window_days, Some(7));
+        assert!(c.url.is_none() && c.rules.is_none() && c.template.is_none());
+        for keep in [Expiry::Keep, Expiry::Never] {
+            let c = create_request(&NewLinkInput {
+                link: input(keep),
+                ..new.clone()
+            })
+            .unwrap();
+            assert!(c.expires_at.is_none());
+        }
+        let bad = NewLinkInput {
+            link: input(Expiry::At("2027-02-30T00:00:00Z".into())),
+            ..new
+        };
+        assert!(matches!(
+            create_request(&bad),
+            Err(BackendError::Rejected { status: 400, .. })
+        ));
+
+        // The settings form sets every field it has, and only those.
+        let p = patch_request(&input(Expiry::Keep)).unwrap();
+        assert!(p.expires_at.is_none(), "kept");
+        assert_eq!(p.max_clicks, Some(None));
+        assert_eq!(p.folder, Some(None));
+        assert_eq!(p.tags, Some(Some(vec!["a".to_owned()])));
+        assert_eq!(p.conversion_window_days, Some(Some(7)));
+        assert!(p.rules.is_none() && p.app.is_none() && p.protection.is_none());
+        assert!(p.geo.is_none() && p.url.is_none());
+        assert_eq!(
+            patch_request(&input(Expiry::Never)).unwrap().expires_at,
+            Some(None)
+        );
+        assert!(
+            patch_request(&input(Expiry::At("2027-01-31T12:00:00Z".into())))
+                .unwrap()
+                .expires_at
+                .unwrap()
+                .is_some()
+        );
+        assert!(patch_request(&input(Expiry::At("soon".into()))).is_err());
     }
 }

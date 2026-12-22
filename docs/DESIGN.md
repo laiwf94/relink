@@ -327,6 +327,58 @@ here and cannot be framed. `console` is a reserved alias, so no link is
 hidden behind the console's path. On a regional origin the console's form
 posts are forwarded to the primary region like API writes.
 
+#### Link pages
+
+`/console/links` lists the workspace's links newest first, 50 to a page,
+with the API's search (`q`, part of a code or a destination URL, ignoring
+case) and its tag and folder filters; the "older links" link carries the
+API's cursor and the filters. `/console/links/new` creates a link and
+`/console/links/{code}` shows one (`?domain=` names a custom domain, as in
+the API) with its QR code, its rules in words and the form that changes its
+settings: destinations one per line with optional weights, redirect type,
+tags, folder, expiry, click limit, fallback URL, conversion window, on or
+off and health checks. Passwords, consent pages and app targets stay with
+the API; the page says when a link has them, and saving the form leaves
+them as they are.
+
+The console does not check links itself. `src/console.rs` turns each form
+into the API's own request (`CreateLink` or `PatchLink`) and runs it
+through the same functions the API's handlers call (`api::create`,
+`api::update`): template expansion, every field's validation, the
+reputation screen, quotas and the hourly limit, cache invalidation, the
+audit entry and webhooks. The session acts in the page's workspace exactly
+as an API request with `Relink-Workspace` would, with the person's role
+there checked for `links:read` or `links:write`, so a viewer who posts a
+form is refused by the origin and not only by the page that hid it. The
+refusal's status and message are shown above the form, with what was typed
+kept. Reads go through the read-replica path with the session's own write
+positions, so the page after a save shows the save.
+
+Every form that changes a link carries the version it was filled in from
+(`version` in the API's view), and the change is applied only if the link
+is still at that version once its row is locked (`update_link_at` in
+src/tenant.rs); otherwise it is refused with 409 and the page is shown
+again from the current link. Two people editing one link cannot silently
+undo each other, and a rule moved by its position cannot move a different
+rule. An expiry left as it was is not sent, so a link whose expiry has
+passed can still have its other settings changed.
+
+The rules editor (`/console/links/{code}/rules`) lists the rules in order,
+each condition in words ("country is US or CA and device is mobile"), with
+buttons that move a rule up or down or remove it. A form adds a rule from
+the common conditions (countries, regions, devices, operating systems,
+browsers, languages, referrers, a query parameter, days, hours with a UTC
+offset, and a from and until), all or any of them, optionally turned
+around with `not`. Anything the form does not cover, such as an `any`
+inside an `all`, is edited as the whole list in JSON, in the API's
+grammar. Every change sends the whole new list.
+
+The QR code is drawn in the console with the same encoder as
+`GET /v1/links/{code}/qr` (relink-core's `qr`), from the link's short URL
+on its own domain, as SVG in the page and as an SVG or PNG download at a
+chosen error-correction level. It is sent with `no-store` and, being a
+document when opened on its own, a sandboxing content security policy.
+
 ### Audit log
 
 Every change made by a person or an operator is appended to an audit log

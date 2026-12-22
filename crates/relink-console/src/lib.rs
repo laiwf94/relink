@@ -32,6 +32,16 @@ use axum::routing::{get, post};
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
 
+mod links;
+mod rules;
+
+pub use links::{
+    Destination, Expiry, Link, LinkInput, LinkKey, LinkPage, LinkQuery, NewLinkInput,
+    parse_destinations, parse_expiry,
+};
+pub use relink_core::rules_v2::{Condition, Rule};
+pub use rules::{AddRule, describe};
+
 /// Where the origin mounts the console.
 pub const BASE: &str = "/console";
 /// The origin's session cookie, which the callback also sets for [`BASE`].
@@ -80,7 +90,7 @@ pub struct Person {
 }
 
 /// Why the backend could not answer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BackendError {
     /// No live session for this cookie.
     Unauthenticated,
@@ -88,19 +98,37 @@ pub enum BackendError {
     Unavailable,
     /// The caller is over a rate limit; try again after this many seconds.
     Busy { retry_after_s: u64 },
+    /// The workspace has no such link.
+    NotFound,
+    /// The origin refused the request, with the HTTP status and message
+    /// its API would have answered (a field that is not valid, a role that
+    /// does not allow it, a quota, a version that is no longer current).
+    /// Forms show the message next to what was entered.
+    Rejected { status: u16, message: String },
 }
 
 /// What the console needs from the origin. `req` is the request being
 /// served, for the client address and anything else the origin derives
 /// from it (rate limits, read-after-write positions).
+///
+/// Every call about a workspace names it by ID; the console has already
+/// checked that the person belongs to it, and the origin checks again,
+/// with their role there, exactly as it checks an API call: a viewer who
+/// posts an edit form is refused by the origin, not only by the page that
+/// hid the form.
 pub trait Backend: Send + Sync + 'static {
+    /// What the origin keeps about a signed-in person between
+    /// [`Backend::person`] and the calls a page then makes for them, so
+    /// that a page checks the session once.
+    type Caller: Send + Sync + 'static;
+
     /// The person signed in with session cookie `token`, and their
     /// workspaces.
     fn person(
         &self,
         req: &Parts,
         token: &str,
-    ) -> impl Future<Output = Result<Person, BackendError>> + Send;
+    ) -> impl Future<Output = Result<(Person, Self::Caller), BackendError>> + Send;
 
     /// Ends the session with cookie `token`. Ending one that has already
     /// ended is not an error.
@@ -109,6 +137,65 @@ pub trait Backend: Send + Sync + 'static {
         req: &Parts,
         token: &str,
     ) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    /// A page of the workspace's links, newest first, filtered as `q` asks.
+    fn links(
+        &self,
+        req: &Parts,
+        caller: &Self::Caller,
+        workspace: i64,
+        q: &LinkQuery,
+    ) -> impl Future<Output = Result<LinkPage, BackendError>> + Send;
+
+    /// One of the workspace's links; `NotFound` if it has no such link.
+    fn link(
+        &self,
+        req: &Parts,
+        caller: &Self::Caller,
+        workspace: i64,
+        key: &LinkKey,
+    ) -> impl Future<Output = Result<Link, BackendError>> + Send;
+
+    /// The workspace's verified custom domains, which a new link may be
+    /// created on, by hostname.
+    fn domains(
+        &self,
+        req: &Parts,
+        caller: &Self::Caller,
+        workspace: i64,
+    ) -> impl Future<Output = Result<Vec<String>, BackendError>> + Send;
+
+    /// Creates a link, checked exactly as the API's `POST /v1/links`.
+    fn create_link(
+        &self,
+        req: &Parts,
+        caller: &Self::Caller,
+        workspace: i64,
+        new: &NewLinkInput,
+    ) -> impl Future<Output = Result<Link, BackendError>> + Send;
+
+    /// Changes a link's settings, checked exactly as the API's
+    /// `PATCH /v1/links/{code}`, if it is still at `version`.
+    fn update_link(
+        &self,
+        req: &Parts,
+        caller: &Self::Caller,
+        workspace: i64,
+        key: &LinkKey,
+        input: &LinkInput,
+        version: i32,
+    ) -> impl Future<Output = Result<Link, BackendError>> + Send;
+
+    /// Replaces a link's targeting rules, if it is still at `version`.
+    fn set_rules(
+        &self,
+        req: &Parts,
+        caller: &Self::Caller,
+        workspace: i64,
+        key: &LinkKey,
+        rules: &[Rule],
+        version: i32,
+    ) -> impl Future<Output = Result<Link, BackendError>> + Send;
 }
 
 /// How the origin is set up, as far as the console's pages are concerned.
@@ -122,7 +209,7 @@ pub struct ConsoleConfig {
     pub sign_in_enabled: bool,
 }
 
-struct Console<B> {
+struct Console<B: Backend> {
     backend: Arc<B>,
     cfg: ConsoleConfig,
 }
@@ -135,6 +222,17 @@ pub fn router<B: Backend>(backend: Arc<B>, cfg: ConsoleConfig) -> Router {
         .route("/signin", get(signin::<B>))
         .route("/signout", post(signout::<B>))
         .route("/workspace", post(switch_workspace::<B>))
+        .route("/links", get(links::list::<B>).post(links::create::<B>))
+        .route("/links/new", get(links::new_form::<B>))
+        .route(
+            "/links/{code}",
+            get(links::show::<B>).post(links::save::<B>),
+        )
+        .route(
+            "/links/{code}/rules",
+            get(rules::show::<B>).post(rules::save::<B>),
+        )
+        .route("/links/{code}/qr", get(links::qr::<B>))
         .route("/assets/console.css", get(stylesheet))
         .fallback(not_found)
         .with_state(Arc::new(Console { backend, cfg }))
@@ -145,6 +243,8 @@ pub fn router<B: Backend>(backend: Arc<B>, cfg: ConsoleConfig) -> Router {
 /// What the page frame shows about the person: their name, the workspace
 /// the page is about, and the token for the sign-out form.
 struct Chrome {
+    /// The navigation entry the page is under: `overview` or `links`.
+    section: &'static str,
     member: String,
     display_name: Option<String>,
     csrf_token: String,
@@ -227,7 +327,7 @@ async fn overview<B: Backend>(State(c): State<Arc<Console<B>>>, parts: Parts) ->
     page(
         StatusCode::OK,
         &OverviewPage {
-            chrome: Some(s.chrome()),
+            chrome: Some(s.chrome("overview")),
             title: "Overview",
             person: &s.person,
             others,
@@ -344,15 +444,17 @@ async fn not_found() -> Response {
 // ---- Sessions -----------------------------------------------------------
 
 /// A request from a signed-in person, in the workspace its page is about.
-struct Session {
+struct Session<C> {
     token: String,
     person: Person,
+    caller: C,
     workspace: Option<Workspace>,
 }
 
-impl Session {
-    fn chrome(&self) -> Chrome {
+impl<C> Session<C> {
+    fn chrome(&self, section: &'static str) -> Chrome {
         Chrome {
+            section,
             member: self.person.member.clone(),
             display_name: self.person.display_name.clone(),
             csrf_token: self.person.csrf_token.clone(),
@@ -378,17 +480,55 @@ impl Session {
         page(
             status,
             &ErrorPage {
-                chrome: Some(self.chrome()),
+                chrome: Some(self.chrome("overview")),
                 title,
                 message,
             },
         )
     }
+
+    /// The workspace the page is about, or the page saying there is none.
+    fn in_workspace(&self) -> Result<&Workspace, Box<Response>> {
+        self.workspace.as_ref().ok_or_else(|| {
+            Box::new(self.error(
+                StatusCode::NOT_FOUND,
+                "No workspace",
+                "You do not belong to any workspace, so there are no links to show.",
+            ))
+        })
+    }
+
+    /// The page for a backend error on a page that is not a form: what a
+    /// refusal said, or the general pages for the rest.
+    fn failed(&self, e: BackendError) -> Response {
+        match e {
+            BackendError::NotFound => self.error(
+                StatusCode::NOT_FOUND,
+                "Not found",
+                "This workspace has no such link.",
+            ),
+            BackendError::Rejected { status, message } => self.error(
+                StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
+                "Not done",
+                &message,
+            ),
+            e => backend_error(e),
+        }
+    }
+}
+
+/// Whether `role` may change links: every role but `viewer`. Only decides
+/// which forms a page shows; the origin checks every change itself.
+pub fn can_edit(role: &str) -> bool {
+    role != "viewer"
 }
 
 /// The person behind the request's session cookie, or the response to send
 /// instead: to the sign-in page (coming back here) without a live session.
-async fn signed_in<B: Backend>(c: &Console<B>, parts: &Parts) -> Result<Session, Box<Response>> {
+async fn signed_in<B: Backend>(
+    c: &Console<B>,
+    parts: &Parts,
+) -> Result<Session<B::Caller>, Box<Response>> {
     let to_signin = || {
         // The router sees paths with [`BASE`] already taken off.
         let here = format!(
@@ -404,7 +544,7 @@ async fn signed_in<B: Backend>(c: &Console<B>, parts: &Parts) -> Result<Session,
     let Some(token) = read_cookie(&parts.headers, SESSION_COOKIE) else {
         return Err(Box::new(to_signin()));
     };
-    let person = match c.backend.person(parts, token).await {
+    let (person, caller) = match c.backend.person(parts, token).await {
         Ok(p) => p,
         Err(BackendError::Unauthenticated) => return Err(Box::new(to_signin())),
         Err(e) => return Err(Box::new(backend_error(e))),
@@ -414,6 +554,7 @@ async fn signed_in<B: Backend>(c: &Console<B>, parts: &Parts) -> Result<Session,
     Ok(Session {
         token: token.to_owned(),
         person,
+        caller,
         workspace,
     })
 }
@@ -449,6 +590,22 @@ fn backend_error(e: BackendError) -> Response {
                 .insert(header::RETRY_AFTER, HeaderValue::from(retry_after_s.max(1)));
             resp
         }
+        BackendError::NotFound => page(
+            StatusCode::NOT_FOUND,
+            &ErrorPage {
+                chrome: None,
+                title: "Not found",
+                message: "There is no such thing here.",
+            },
+        ),
+        BackendError::Rejected { status, message } => page(
+            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
+            &ErrorPage {
+                chrome: None,
+                title: "Not done",
+                message: &message,
+            },
+        ),
         BackendError::Unavailable | BackendError::Unauthenticated => page(
             StatusCode::SERVICE_UNAVAILABLE,
             &ErrorPage {
@@ -465,7 +622,7 @@ fn backend_error(e: BackendError) -> Response {
 
 /// A rendered page with the console's security headers. Pages are about
 /// one person, so none is stored by a cache.
-fn page<T: Template>(status: StatusCode, t: &T) -> Response {
+pub(crate) fn page<T: Template>(status: StatusCode, t: &T) -> Response {
     let body = match t.render() {
         Ok(b) => b,
         // Rendering fails only if a value's `Display` does; ours do not.
@@ -481,7 +638,7 @@ fn page<T: Template>(status: StatusCode, t: &T) -> Response {
     resp
 }
 
-fn secure_headers(h: &mut HeaderMap) {
+pub(crate) fn secure_headers(h: &mut HeaderMap) {
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(
         header::CONTENT_SECURITY_POLICY,
@@ -498,7 +655,7 @@ fn secure_headers(h: &mut HeaderMap) {
 }
 
 /// 303 See Other: after a form post, the browser fetches `to` with GET.
-fn see_other(to: &str, mut headers: HeaderMap) -> Response {
+pub(crate) fn see_other(to: &str, mut headers: HeaderMap) -> Response {
     headers.insert(
         header::LOCATION,
         HeaderValue::from_str(to).expect("console paths are escaped"),
