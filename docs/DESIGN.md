@@ -9,9 +9,9 @@ Postgres is down. And a link with a click limit must never be followed more
 times than allowed, on any number of instances, without a database write per
 click.
 
-Out of scope for now: a web console, and storage other than Postgres.
+Out of scope for now: storage other than Postgres.
 
-## Three crates, and why the split is where it is
+## Four crates, and why the split is where it is
 
 `relink-core` holds everything that decides what a redirect does: alias and
 URL validation, expiry, the geo rule, health-aware destination choice, A/B
@@ -38,6 +38,9 @@ leases, the analytics pipeline, health checks and the KV sync.
 `relink-edge` is deliberately thin. Its handler (`src/logic.rs`) is written
 against two traits, `Kv` and `Origin`, so it runs and is tested natively;
 `src/worker.rs` is the wasm-only glue to the workers-rs API (pinned at 0.8.7).
+`relink-console` renders the web console the origin mounts at `/console`
+and is written the same way, against a `Backend` trait that `relink-server`
+implements (see "The console" below).
 
 ## Data model
 
@@ -261,7 +264,8 @@ addresses at the listed domains.
 
 A session is a `relink_session` cookie: `rls_` and 256 random bits,
 `HttpOnly`, `SameSite=Lax`, `Secure` unless `RELINK_COOKIE_SECURE=false`, and
-`Path=/v1` so redirects never carry it. Only its SHA-256 is stored, like an
+`Path=/v1` so redirects never carry it (the callback sets the same
+cookie for `/console` too, see "The console"). Only its SHA-256 is stored, like an
 API key's, and it ends at a fixed time (`RELINK_SESSION_TTL_S`, 12 hours).
 Each session has its own CSRF token, returned by `GET /v1/auth/session`
 together with the person's workspaces and roles. Every request
@@ -282,6 +286,46 @@ served it and takes at most 10 s elsewhere. A per-person token bucket (all
 of a person's sessions share one) limits requests like the per-key one.
 Expired sessions and abandoned sign-ins are deleted by the minute-by-minute
 maintenance task.
+
+### The console
+
+`relink-console` serves the web console at `/console` on the public
+listener. Pages are rendered on the server from askama templates, which are
+compiled into the binary and checked at build time: a template that names a
+field its page does not have fails the build, and every value is
+HTML-escaped unless a template says otherwise, so a display name from the
+provider is text, never markup. Pages are plain HTML forms with no script
+and no JavaScript framework, which is what keeps the console a few hundred
+kilobytes of binary rather than a separate application to build and ship.
+
+The console holds no data and opens no database connection. Everything it
+needs goes through its `Backend` trait, which `src/console.rs` implements
+over the same session cache and store the API uses, so the console's tests
+run against an in-memory backend and the server's against Postgres
+(`tests/console.rs`).
+
+Sign-in is the flow above. The sign-in page links to
+`/v1/auth/login?return_to=/console/...` (only paths under `/console`, with
+no `//` or backslash, are sent back to), and the callback sets the session
+cookie twice, for `Path=/v1` and for `Path=/console`, with the same token
+and lifetime; redirects still never carry it. Both sign-outs, the API's and
+the console's, clear both. A page then needs a live session, looked up
+through the same cache, negative cache and limits as an API request, and
+otherwise sends the browser to the sign-in page with a way back.
+
+A page is about one workspace: the one in the `relink_console_ws` cookie if
+the person still belongs to it, else their personal workspace, else their
+oldest. The cookie is only a preference; it is checked against their
+memberships on every page, so leaving a workspace takes effect at once.
+
+Every form that changes anything is a POST with the session's CSRF token
+(the one `GET /v1/auth/session` returns) in a hidden `csrf` field, compared
+in constant time; a form without it is refused with 403 and changes nothing.
+Pages are sent with `Cache-Control: no-store` and a content security policy
+that loads nothing from other origins, runs no script, posts forms only
+here and cannot be framed. `console` is a reserved alias, so no link is
+hidden behind the console's path. On a regional origin the console's form
+posts are forwarded to the primary region like API writes.
 
 ### Audit log
 
@@ -3858,6 +3902,7 @@ audit` known advisories.
 | `url` | WHATWG URL parsing and IDNA; not something to hand-roll when the result decides where a server sends requests. Its `idna` is named directly by relink-core to decode punycode labels for lookalike scoring, at the version `url` already brings. |
 | `rustls`, `tokio-rustls` | TLS termination: the handshake, record layer and certificate selection by SNI, on the aws-lc-rs provider. TLS is not code to hand-roll, and both are already in the tree through reqwest at these versions, so they add no new code to the build. |
 | `ring` | RS256 and ES256 signature verification for OpenID Connect ID tokens, and P-256 key generation and ES256 signing for ACME requests and certificate requests, and AES-256-GCM for keys at rest. RSA and ECDSA are not code to hand-roll, and `ring` is already in the tree through rustls, so it adds no new code to the build. |
+| `askama` | The console's templates, compiled and type-checked at build time with HTML escaping by default. It adds its own four crates to `Cargo.lock` and nothing else (`winnow`, `memchr` and `rustc-hash` were there already); the parser and code generator run only at build time, so the binary gains the rendering code and the escaping functions. |
 | `hmac`, `sha2`, `subtle` | HMAC-SHA256 for A/B cookies and visitor hashes, SHA-256 for keys and the audit chain, constant-time comparison. |
 | `getrandom` | The OS CSPRNG for codes, keys and salts. |
 | `argon2` | argon2id for protected links' passwords. A password people choose needs a memory-hard hash, and argon2 is not code to hand-roll; it shares `digest` and `getrandom` with crates already in the tree, so it adds only itself, `blake2`, `password-hash` and `base64ct`. Built at `opt-level = 3` in the dev profile too, so tests hash in milliseconds. |

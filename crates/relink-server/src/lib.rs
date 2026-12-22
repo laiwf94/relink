@@ -37,6 +37,7 @@ pub mod clicks;
 pub mod code;
 pub mod codefilter;
 pub mod config;
+pub mod console;
 pub mod conversions;
 pub mod der;
 pub mod dns;

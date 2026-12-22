@@ -368,6 +368,9 @@ pub fn public_router(app: Arc<App>) -> Router {
         .route("/readyz", get(api::readyz))
         .route("/openapi.json", get(api::openapi))
         .route("/.well-known/acme-challenge/{token}", get(acme::http01))
+        // The web console; "console" is a reserved alias, so no link is
+        // hidden behind it.
+        .nest_service(relink_console::BASE, crate::console::router(app.clone()))
         .route("/{code}", get(redirect::redirect).post(protect::submit))
         // Any other GET may be a custom domain's `/` or `/{prefix}/{code}`
         // or its 404 page (src/redirect.rs), and a POST a protected link's

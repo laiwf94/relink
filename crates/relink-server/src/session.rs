@@ -3,7 +3,7 @@
 //! `/v1/auth/logout` endpoints.
 //!
 //! A session is a random cookie (`rls_` and 64 hex characters, HttpOnly,
-//! SameSite=Lax, scoped to `/v1`) of which only the SHA-256 is stored, like
+//! SameSite=Lax, set for `/v1` and for the web console's `/console`) of which only the SHA-256 is stored, like
 //! an API key. It expires at a fixed time (`RELINK_SESSION_TTL_S`). Each
 //! session has its own CSRF token, returned by `GET /v1/auth/session`; a
 //! request authenticated by the cookie that could change anything (any
@@ -653,10 +653,12 @@ pub async fn logout(
     app.db.delete_session(&authed.token_hash).await?;
     app.auth.forget_session(&authed.token_hash);
     let mut headers = HeaderMap::new();
-    headers.insert(
-        header::SET_COOKIE,
-        clear_cookie(SESSION_COOKIE, SESSION_COOKIE_PATH, app.cfg.cookie_secure),
-    );
+    for path in [SESSION_COOKIE_PATH, relink_console::BASE] {
+        headers.append(
+            header::SET_COOKIE,
+            clear_cookie(SESSION_COOKIE, path, app.cfg.cookie_secure),
+        );
+    }
     Ok((StatusCode::NO_CONTENT, headers).into_response())
 }
 

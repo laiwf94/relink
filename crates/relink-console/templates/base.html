@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>{{ title }} · relink</title>
+<link rel="stylesheet" href="/console/assets/console.css?v={{ crate::ASSET_VERSION }}">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="bar">
+  <a class="brand" href="/console/">relink</a>
+{%- if let Some(c) = chrome %}
+  <nav aria-label="Console">
+    <ul>
+      <li><a href="/console/"{% if title == "Overview" %} aria-current="page"{% endif %}>Overview</a></li>
+    </ul>
+  </nav>
+  <div class="who">
+    {%- if let Some(w) = c.workspace %}
+    <span class="ws">Workspace <strong>{{ w.name }}</strong> <span class="role">{{ w.role }}</span></span>
+    {%- endif %}
+    <span class="member">{% if let Some(n) = c.display_name %}{{ n }} ({{ c.member }}){% else %}{{ c.member }}{% endif %}</span>
+    <form method="post" action="/console/signout">
+      <input type="hidden" name="csrf" value="{{ c.csrf_token }}">
+      <button type="submit">Sign out</button>
+    </form>
+  </div>
+{%- endif %}
+</header>
+<main id="main" tabindex="-1">
+<h1>{{ title }}</h1>
+{% block content %}{% endblock %}
+</main>
+</body>
+</html>

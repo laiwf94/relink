@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block content %}
+{%- if signed_out %}
+<p class="notice" role="status">You are signed out.</p>
+{%- endif %}
+{%- if let Some(href) = login_href %}
+<p>Sign in with your organisation's identity provider to manage links, domains and your workspaces.</p>
+<p><a class="button" href="{{ href }}">Sign in</a></p>
+{%- else %}
+<p>Sign-in is not set up on this server. An operator points <code>RELINK_OIDC_ISSUER</code> and
+<code>RELINK_OIDC_CLIENT_ID</code> at an OpenID Connect provider; until then the API is used with
+API keys.</p>
+{%- endif %}
+{% endblock %}

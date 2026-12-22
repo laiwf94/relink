@@ -964,6 +964,18 @@ async fn finish_sign_in(
             app.cfg.cookie_secure,
         ),
     );
+    // The same session for the web console's pages, which live outside
+    // `/v1`; redirects still never carry it.
+    out.append(
+        header::SET_COOKIE,
+        session::cookie(
+            session::SESSION_COOKIE,
+            &token,
+            relink_console::BASE,
+            Some(app.cfg.session_ttl),
+            app.cfg.cookie_secure,
+        ),
+    );
     out.append(
         header::SET_COOKIE,
         session::clear_cookie(

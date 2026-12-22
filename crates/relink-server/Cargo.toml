@@ -27,6 +27,8 @@ hmac = { workspace = true }
 # (src/region.rs); already in the tree through axum, hyper and reqwest.
 http-body = "=1.1.0"
 relink-core = { path = "../relink-core" }
+# The web console's pages (src/console.rs mounts them at /console).
+relink-console = { path = "../relink-console" }
 reqwest = { version = "=0.13.5", default-features = false, features = ["rustls"] }
 # RS256 and ES256 verification of OpenID Connect ID tokens (src/oidc.rs);
 # already in the tree through rustls.

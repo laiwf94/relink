@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+{% block content %}
+<section aria-labelledby="you">
+<h2 id="you">Signed in</h2>
+<dl class="facts">
+  <dt>Member name</dt><dd>{{ person.member }}</dd>
+  {%- if let Some(n) = person.display_name %}
+  <dt>Name</dt><dd>{{ n }}</dd>
+  {%- endif %}
+  {%- if let Some(e) = person.email %}
+  <dt>Email</dt><dd>{{ e }}</dd>
+  {%- endif %}
+</dl>
+</section>
+<section aria-labelledby="workspaces">
+<h2 id="workspaces">Workspaces</h2>
+{%- if person.workspaces.is_empty() %}
+<p>You do not belong to any workspace.</p>
+{%- else %}
+<table>
+<caption>Workspaces you belong to and your role in each</caption>
+<thead><tr><th scope="col">Workspace</th><th scope="col">Your role</th><th scope="col"><span class="visually-hidden">Action</span></th></tr></thead>
+<tbody>
+{%- if let Some(c) = chrome %}{% if let Some(w) = c.workspace %}
+<tr><th scope="row">{{ w.name }}{% if w.personal %} <span class="tag">personal</span>{% endif %}</th><td>{{ w.role }}</td><td>Current</td></tr>
+{%- endif %}{% endif %}
+{%- for w in others %}
+<tr>
+  <th scope="row">{{ w.name }}{% if w.personal %} <span class="tag">personal</span>{% endif %}</th>
+  <td>{{ w.role }}</td>
+  <td>
+    <form method="post" action="/console/workspace">
+      <input type="hidden" name="csrf" value="{{ person.csrf_token }}">
+      <input type="hidden" name="workspace" value="{{ w.id }}">
+      <button type="submit">Switch<span class="visually-hidden"> to {{ w.name }}</span></button>
+    </form>
+  </td>
+</tr>
+{%- endfor %}
+</tbody>
+</table>
+{%- endif %}
+</section>
+{% endblock %}

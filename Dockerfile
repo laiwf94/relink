@@ -6,7 +6,8 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates/relink-core/Cargo.toml crates/relink-core/
 COPY crates/relink-server/Cargo.toml crates/relink-server/
 COPY crates/relink-edge/Cargo.toml crates/relink-edge/
-RUN for c in relink-core relink-server relink-edge; do mkdir -p crates/$c/src; touch crates/$c/src/lib.rs; done \
+COPY crates/relink-console/Cargo.toml crates/relink-console/
+RUN for c in relink-core relink-server relink-edge relink-console; do mkdir -p crates/$c/src; touch crates/$c/src/lib.rs; done \
     && echo 'fn main() {}' > crates/relink-server/src/main.rs \
     && mkdir -p crates/relink-server/benches && echo 'fn main() {}' > crates/relink-server/benches/hot_path.rs \
     && cargo build --release --locked -p relink-server --bin relink \

@@ -1,0 +1,21 @@
+[package]
+name = "relink-console"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "relink's web console: server-rendered pages over the origin's data, signed in with the origin's sessions."
+publish = false
+
+[dependencies]
+# Compile-time checked templates (docs/DESIGN.md, "The console"): a
+# template that names a missing field fails the build, and output is
+# HTML-escaped unless a template says otherwise. No JavaScript framework.
+askama = { version = "=0.16.1", default-features = false, features = ["derive", "std", "urlencode"] }
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio", "query", "form"] }
+serde = { workspace = true }
+subtle = "=2.6.1"
+
+[dev-dependencies]
+tokio = { version = "=1.53.3", features = ["rt-multi-thread", "macros"] }
+tower = { version = "=0.5.3", default-features = false, features = ["util"] }

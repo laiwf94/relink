@@ -474,6 +474,7 @@ $ curl -s localhost:8080/v1/domains/go.example.com -H "Authorization: Bearer $KE
 | `GET /v1/auth/callback` | The provider's redirect back; starts a session cookie. |
 | `GET /v1/auth/session` | Who is signed in, the session's CSRF token, and their workspaces and roles. |
 | `POST /v1/auth/logout` | Sign out (with `X-CSRF-Token`). |
+| `GET /console/` | The web console: sign in with the provider, see your workspaces and your role in each, switch between them and sign out. Server-rendered HTML with no script. |
 | `POST /v1/invitations` | Invite by `email` or `member` with a `role` and optional `expires_in`; answers with the one-time `url`, shown only then. Signed-in admins and owners only. |
 | `GET /v1/invitations` | The workspace's invitations, pending first. |
 | `DELETE /v1/invitations/{id}` | Revoke a pending invitation. |
@@ -586,13 +587,14 @@ between runs on a busy machine.
 
 ## Crates
 
-The workspace has three crates, plus fuzz targets and example scripts:
+The workspace has four crates, plus fuzz targets and example scripts:
 
 | Path | What it is |
 |---|---|
 | `crates/relink-core/` | The redirect rules with no I/O: code and URL validation, expiry, geo rules, A/B assignment and its signed cookie, the KV record format, unique-count sketches, and the QR encoder with its SVG and PNG writers. Builds for `wasm32-unknown-unknown`. |
 | `crates/relink-server/` | The origin: management API, Postgres, the in-memory redirect path, click analytics, health checks, and publishing link records to KV. Holds `src/`, `migrations/`, `tests/` and `benches/`. |
 | `crates/relink-edge/` | A Cloudflare Worker (workers-rs) that answers redirects from KV with the same rules and sends everything else to the origin. `src/logic.rs` is tested natively, `src/worker.rs` is the wasm glue, next to `wrangler.toml`. |
+| `crates/relink-console/` | The web console the origin serves at `/console`: askama templates checked at compile time, plain HTML forms with no script, and the console's cookies and CSRF checks, written against a `Backend` trait that `relink-server` implements. |
 | `fuzz/` | cargo-fuzz targets. |
 | `examples/` | `demo.sh`, `edge-local.sh`, `loadtest.sh`, and `txt-dns.py` (the one-record DNS server the demo proves its domain against). |
 

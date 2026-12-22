@@ -21,6 +21,7 @@ pub const RESERVED: &[&str] = &[
     "api",
     "apple-app-site-association",
     "assets",
+    "console",
     "docs",
     "favicon",
     "health",
