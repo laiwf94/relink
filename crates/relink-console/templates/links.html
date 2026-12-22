@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block content %}
+{%- if editable %}
+<p><a class="button" href="/console/links/new">New link</a></p>
+{%- endif %}
+<form method="get" action="/console/links" class="filters" role="search" aria-label="Links">
+  <div class="field">
+    <label for="q">Search</label>
+    <input id="q" name="q" type="search" value="{{ q }}" maxlength="200" aria-describedby="q-hint">
+    <span id="q-hint" class="hint">Part of a code or a destination URL</span>
+  </div>
+  <div class="field">
+    <label for="tag">Tags</label>
+    <input id="tag" name="tag" type="text" value="{{ tag }}" aria-describedby="tag-hint">
+    <span id="tag-hint" class="hint">Comma-separated; links with all of them</span>
+  </div>
+  <div class="field">
+    <label for="folder">Folder</label>
+    <input id="folder" name="folder" type="text" value="{{ folder }}">
+  </div>
+  <div class="actions">
+    <button type="submit">Search</button>
+    {%- if filtered %}
+    <a href="/console/links">Clear</a>
+    {%- endif %}
+  </div>
+</form>
+{%- if let Some(e) = error %}
+<p class="error" role="alert">{{ e }}</p>
+{%- else if links.is_empty() %}
+<p role="status">{% if filtered %}No links match.{% else %}This workspace has no links yet.{% endif %}</p>
+{%- else %}
+<table>
+<caption>Links, newest first</caption>
+<thead><tr><th scope="col">Short link</th><th scope="col">Destination</th><th scope="col">Tags</th><th scope="col">Folder</th><th scope="col">Status</th><th scope="col">Created</th></tr></thead>
+<tbody>
+{%- for l in links %}
+<tr>
+  <th scope="row"><a href="{{ l.href() }}">{{ l.short_url }}</a></th>
+  <td class="url">{{ l.first_url() }}{% if l.destinations.len() > 1 %} <span class="tag">+{{ l.destinations.len() - 1 }}</span>{% endif %}</td>
+  <td>{% for t in l.tags %}<span class="tag">{{ t }}</span> {% endfor %}</td>
+  <td>{% if let Some(f) = l.folder %}{{ f }}{% endif %}</td>
+  <td>{{ l.status() }}</td>
+  <td><time datetime="{{ l.created_at }}">{{ l.created_day() }}</time></td>
+</tr>
+{%- endfor %}
+</tbody>
+</table>
+{%- endif %}
+{%- if let Some(href) = next_href %}
+<p><a href="{{ href }}" rel="next">Older links</a></p>
+{%- endif %}
+{% endblock %}

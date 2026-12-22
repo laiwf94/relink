@@ -1,0 +1,166 @@
+{% extends "base.html" %}
+{% block content %}
+<p><a href="{{ link.href() }}">Back to {{ link.short_url }}</a></p>
+{%- if let Some(n) = notice %}
+<p class="notice" role="status">{{ n }}</p>
+{%- endif %}
+{%- if let Some(e) = error %}
+<p class="error" role="alert">{{ e }}</p>
+{%- endif %}
+<p>The first rule whose condition holds sends the visitor to its URL; when none does, the link's destinations apply.</p>
+<section aria-labelledby="list">
+<h2 id="list">Rules in order</h2>
+{%- if described.is_empty() %}
+<p>No rules yet.</p>
+{%- else %}
+<table>
+<caption>Rules, checked from the top</caption>
+<thead><tr><th scope="col">#</th><th scope="col">If</th><th scope="col">Go to</th>{% if editable %}<th scope="col"><span class="visually-hidden">Actions</span></th>{% endif %}</tr></thead>
+<tbody>
+{%- for (when, to) in described %}
+<tr>
+  <td>{{ loop.index }}</td>
+  <td>{{ when }}</td>
+  <td class="url">{{ to }}</td>
+  {%- if editable %}
+  <td class="row-actions">
+    {%- if !loop.first %}
+    <form method="post" action="{{ link.rules_href() }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="version" value="{{ link.version }}">
+      <input type="hidden" name="action" value="up"><input type="hidden" name="index" value="{{ loop.index0 }}">
+      <button type="submit">Up<span class="visually-hidden">: move rule {{ loop.index }} up</span></button>
+    </form>
+    {%- endif %}
+    {%- if !loop.last %}
+    <form method="post" action="{{ link.rules_href() }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="version" value="{{ link.version }}">
+      <input type="hidden" name="action" value="down"><input type="hidden" name="index" value="{{ loop.index0 }}">
+      <button type="submit">Down<span class="visually-hidden">: move rule {{ loop.index }} down</span></button>
+    </form>
+    {%- endif %}
+    <form method="post" action="{{ link.rules_href() }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="version" value="{{ link.version }}">
+      <input type="hidden" name="action" value="remove"><input type="hidden" name="index" value="{{ loop.index0 }}">
+      <button type="submit" class="secondary">Remove<span class="visually-hidden"> rule {{ loop.index }}</span></button>
+    </form>
+  </td>
+  {%- endif %}
+</tr>
+{%- endfor %}
+</tbody>
+</table>
+{%- endif %}
+</section>
+{%- if editable %}
+<section aria-labelledby="add">
+<h2 id="add">Add a rule</h2>
+<form method="post" action="{{ link.rules_href() }}" class="stack">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="version" value="{{ link.version }}">
+  <input type="hidden" name="action" value="add">
+  <div class="field">
+    <label for="url">Send visitors to</label>
+    <input id="url" name="url" type="url" required value="{{ add.url }}">
+  </div>
+  <fieldset>
+    <legend>When</legend>
+    <div class="check"><input id="combine-all" name="combine" type="radio" value="all"{% if add.combine != "any" %} checked{% endif %}><label for="combine-all">all of the conditions below hold</label></div>
+    <div class="check"><input id="combine-any" name="combine" type="radio" value="any"{% if add.combine == "any" %} checked{% endif %}><label for="combine-any">any one of them holds</label></div>
+    <div class="check"><input id="negate" name="negate" type="checkbox"{% if add.negate %} checked{% endif %}><label for="negate">Turn it around: only when they do not hold</label></div>
+  </fieldset>
+  <div class="field">
+    <label for="countries">Countries</label>
+    <input id="countries" name="countries" type="text" value="{{ add.countries }}" aria-describedby="countries-hint">
+    <span id="countries-hint" class="hint">Two-letter codes such as US, CA</span>
+  </div>
+  <div class="field">
+    <label for="regions">Regions</label>
+    <input id="regions" name="regions" type="text" value="{{ add.regions }}" aria-describedby="regions-hint">
+    <span id="regions-hint" class="hint">Country and subdivision such as US-CA</span>
+  </div>
+  <fieldset>
+    <legend>Devices</legend>
+    {%- for d in devices %}
+    <div class="check"><input id="device-{{ d }}" name="device" type="checkbox" value="{{ d }}"{% if add.has_device(d) %} checked{% endif %}><label for="device-{{ d }}">{{ d }}</label></div>
+    {%- endfor %}
+  </fieldset>
+  <fieldset>
+    <legend>Operating systems</legend>
+    {%- for d in oses %}
+    <div class="check"><input id="os-{{ d }}" name="os" type="checkbox" value="{{ d }}"{% if add.has_os(d) %} checked{% endif %}><label for="os-{{ d }}">{{ d }}</label></div>
+    {%- endfor %}
+  </fieldset>
+  <fieldset>
+    <legend>Browsers</legend>
+    {%- for d in browsers %}
+    <div class="check"><input id="browser-{{ d }}" name="browser" type="checkbox" value="{{ d }}"{% if add.has_browser(d) %} checked{% endif %}><label for="browser-{{ d }}">{{ d }}</label></div>
+    {%- endfor %}
+  </fieldset>
+  <div class="field">
+    <label for="languages">Languages</label>
+    <input id="languages" name="languages" type="text" value="{{ add.languages }}" aria-describedby="languages-hint">
+    <span id="languages-hint" class="hint">Tags such as de, en-GB; en also matches en-GB</span>
+  </div>
+  <div class="field">
+    <label for="referrers">Referring sites</label>
+    <input id="referrers" name="referrers" type="text" value="{{ add.referrers }}" aria-describedby="referrers-hint">
+    <span id="referrers-hint" class="hint">Hostnames; subdomains match too</span>
+  </div>
+  <div class="field">
+    <label for="query_name">Query parameter</label>
+    <input id="query_name" name="query_name" type="text" value="{{ add.query_name }}">
+  </div>
+  <div class="field">
+    <label for="query_values">Parameter values</label>
+    <input id="query_values" name="query_values" type="text" value="{{ add.query_values }}" aria-describedby="query-hint">
+    <span id="query-hint" class="hint">Comma-separated; empty if the parameter only has to be present</span>
+  </div>
+  <fieldset>
+    <legend>Days</legend>
+    {%- for d in days %}
+    <div class="check"><input id="day-{{ d }}" name="day" type="checkbox" value="{{ d }}"{% if add.has_day(d) %} checked{% endif %}><label for="day-{{ d }}">{{ d }}</label></div>
+    {%- endfor %}
+  </fieldset>
+  <div class="field">
+    <label for="hours_from">Hours from</label>
+    <input id="hours_from" name="hours_from" type="time" value="{{ add.hours_from }}">
+  </div>
+  <div class="field">
+    <label for="hours_to">Hours until</label>
+    <input id="hours_to" name="hours_to" type="time" value="{{ add.hours_to }}" aria-describedby="hours-hint">
+    <span id="hours-hint" class="hint">An end before the start wraps midnight</span>
+  </div>
+  <div class="field">
+    <label for="utc_offset">Time zone, minutes from UTC</label>
+    <input id="utc_offset" name="utc_offset" type="number" inputmode="numeric" value="{{ add.utc_offset }}" aria-describedby="offset-hint">
+    <span id="offset-hint" class="hint">For days and hours, such as 60 or -300; empty for UTC</span>
+  </div>
+  <div class="field">
+    <label for="after">From (UTC)</label>
+    <input id="after" name="after" type="datetime-local" value="{{ add.after }}">
+  </div>
+  <div class="field">
+    <label for="before">Until (UTC)</label>
+    <input id="before" name="before" type="datetime-local" value="{{ add.before }}">
+  </div>
+  <div class="actions"><button type="submit">Add rule</button></div>
+</form>
+</section>
+<section aria-labelledby="json-h">
+<h2 id="json-h">Rules as JSON</h2>
+<form method="post" action="{{ link.rules_href() }}" class="stack">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="version" value="{{ link.version }}">
+  <input type="hidden" name="action" value="replace">
+  <div class="field">
+    <label for="json">The whole list</label>
+    <textarea id="json" name="json" rows="12" spellcheck="false" aria-describedby="json-hint">{{ json }}</textarea>
+    <span id="json-hint" class="hint">For conditions the form above does not cover, in the API's rule grammar; empty removes every rule</span>
+  </div>
+  <div class="actions"><button type="submit">Replace rules</button></div>
+</form>
+</section>
+{%- else %}
+<p>Your role in this workspace is viewer, which can see rules but not change them.</p>
+{%- endif %}
+{% endblock %}

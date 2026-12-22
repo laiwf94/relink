@@ -1,0 +1,51 @@
+  <div class="field">
+    <label for="destinations">Destinations</label>
+    <textarea id="destinations" name="destinations" rows="3" required aria-describedby="destinations-hint">{{ f.destinations }}</textarea>
+    <span id="destinations-hint" class="hint">One URL per line. To split traffic, follow each URL with a space and its weight.</span>
+  </div>
+  <div class="field">
+    <label for="redirect_type">Redirect type</label>
+    <select id="redirect_type" name="redirect_type">
+      <option value="302"{% if f.redirect_is("302") %} selected{% endif %}>302 Found (temporary)</option>
+      <option value="301"{% if f.redirect_is("301") %} selected{% endif %}>301 Moved permanently</option>
+      <option value="307"{% if f.redirect_is("307") %} selected{% endif %}>307 Temporary redirect</option>
+      <option value="308"{% if f.redirect_is("308") %} selected{% endif %}>308 Permanent redirect</option>
+    </select>
+  </div>
+  <div class="field">
+    <label for="tags">Tags</label>
+    <input id="tags" name="tags" type="text" value="{{ f.tags }}" aria-describedby="tags-hint">
+    <span id="tags-hint" class="hint">Comma-separated</span>
+  </div>
+  <div class="field">
+    <label for="folder">Folder</label>
+    <input id="folder" name="folder" type="text" value="{{ f.folder }}">
+  </div>
+  <div class="field">
+    <label for="expires_at">Expires at (UTC)</label>
+    <input id="expires_at" name="expires_at" type="datetime-local" value="{{ f.expires_at }}" aria-describedby="expires-hint">
+    <span id="expires-hint" class="hint">Empty for never</span>
+  </div>
+  <div class="field">
+    <label for="max_clicks">Click limit</label>
+    <input id="max_clicks" name="max_clicks" type="number" min="1" inputmode="numeric" value="{{ f.max_clicks }}" aria-describedby="max-hint">
+    <span id="max-hint" class="hint">Stops redirecting after this many clicks; empty for no limit</span>
+  </div>
+  <div class="field">
+    <label for="fallback_url">Fallback URL</label>
+    <input id="fallback_url" name="fallback_url" type="url" value="{{ f.fallback_url }}" aria-describedby="fallback-hint">
+    <span id="fallback-hint" class="hint">Where visitors go once the link has expired or reached its limit</span>
+  </div>
+  <div class="field">
+    <label for="conversion_window_days">Conversion window (days)</label>
+    <input id="conversion_window_days" name="conversion_window_days" type="number" min="1" inputmode="numeric" value="{{ f.conversion_window_days }}" aria-describedby="window-hint">
+    <span id="window-hint" class="hint">Attributes conversions to clicks for this many days; empty to not track them</span>
+  </div>
+  <div class="check">
+    <input id="enabled" name="enabled" type="checkbox"{% if f.enabled.is_some() %} checked{% endif %}>
+    <label for="enabled">Redirecting (off answers 404)</label>
+  </div>
+  <div class="check">
+    <input id="health_check" name="health_check" type="checkbox"{% if f.health_check.is_some() %} checked{% endif %}>
+    <label for="health_check">Check destinations and skip ones that are down</label>
+  </div>

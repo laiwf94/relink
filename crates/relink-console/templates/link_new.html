@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block content %}
+<p><a href="/console/links">Back to links</a></p>
+{%- if let Some(e) = error %}
+<p class="error" role="alert">{{ e }}</p>
+{%- endif %}
+<form method="post" action="/console/links" class="stack">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <div class="field">
+    <label for="alias">Code</label>
+    <input id="alias" name="alias" type="text" value="{{ f.alias }}" autocomplete="off" aria-describedby="alias-hint">
+    <span id="alias-hint" class="hint">Empty for a random code</span>
+  </div>
+  {%- if !domains.is_empty() %}
+  <div class="field">
+    <label for="domain">Domain</label>
+    <select id="domain" name="domain">
+      <option value="">Default domain</option>
+      {%- for d in domains %}
+      <option value="{{ d }}"{% if f.domain.as_str() == d.as_str() %} selected{% endif %}>{{ d }}</option>
+      {%- endfor %}
+    </select>
+  </div>
+  {%- endif %}
+{% include "link_fields.html" %}
+  <div class="actions"><button type="submit">Create link</button></div>
+</form>
+{% endblock %}

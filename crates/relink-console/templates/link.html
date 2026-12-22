@@ -1,0 +1,89 @@
+{% extends "base.html" %}
+{% block content %}
+<p><a href="/console/links">Back to links</a></p>
+{%- if let Some(n) = notice %}
+<p class="notice" role="status">{{ n }}</p>
+{%- endif %}
+{%- if let Some(e) = error %}
+<p class="error" role="alert">{{ e }}</p>
+{%- endif %}
+<div class="split">
+<section aria-labelledby="about">
+<h2 id="about">About</h2>
+<dl class="facts">
+  <dt>Short link</dt><dd><a href="{{ link.short_url }}">{{ link.short_url }}</a></dd>
+  <dt>Status</dt><dd>{{ link.status() }}</dd>
+  <dt>Created</dt><dd><time datetime="{{ link.created_at }}">{{ link.created_at }}</time></dd>
+  <dt>Version</dt><dd>{{ link.version }}</dd>
+  {%- if link.protected %}
+  <dt>Protection</dt><dd>Password or consent page (set with the API)</dd>
+  {%- endif %}
+  {%- if link.has_app %}
+  <dt>Apps</dt><dd>Phones open an app (set with the API)</dd>
+  {%- endif %}
+</dl>
+</section>
+<section aria-labelledby="qr">
+<h2 id="qr">QR code</h2>
+<img class="qr" src="{{ link.qr_href("svg", false) }}" width="200" height="200" alt="QR code for {{ link.short_url }}">
+<form method="get" action="/console/links/{{ link.code }}/qr" class="inline">
+  {%- if let Some(d) = link.domain %}
+  <input type="hidden" name="domain" value="{{ d }}">
+  {%- endif %}
+  <input type="hidden" name="download" value="1">
+  <div class="field">
+    <label for="qr-format">Format</label>
+    <select id="qr-format" name="format">
+      <option value="svg">SVG (vector)</option>
+      <option value="png">PNG (image)</option>
+    </select>
+  </div>
+  <div class="field">
+    <label for="qr-ec">Error correction</label>
+    <select id="qr-ec" name="ec">
+      <option value="L">L, 7%</option>
+      <option value="M" selected>M, 15%</option>
+      <option value="Q">Q, 25%</option>
+      <option value="H">H, 30%</option>
+    </select>
+  </div>
+  <div class="actions"><button type="submit">Download QR code</button></div>
+</form>
+</section>
+</div>
+<section aria-labelledby="rules">
+<h2 id="rules">Targeting rules</h2>
+{%- if rules.is_empty() %}
+<p>No rules: every visitor goes to the destinations.</p>
+{%- else %}
+<ol>
+{%- for (when, to) in rules %}
+  <li>If {{ when }}, go to <span class="url">{{ to }}</span></li>
+{%- endfor %}
+</ol>
+{%- endif %}
+<p><a href="{{ link.rules_href() }}">{% if editable %}Edit rules{% else %}See rules{% endif %}</a></p>
+</section>
+<section aria-labelledby="settings">
+<h2 id="settings">Settings</h2>
+{%- if editable %}
+<form method="post" action="{{ link.href() }}" class="stack">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="version" value="{{ link.version }}">
+  <input type="hidden" name="expires_was" value="{{ f.expires_was }}">
+{% include "link_fields.html" %}
+  <div class="actions"><button type="submit">Save settings</button></div>
+</form>
+{%- else %}
+<dl class="facts">
+  <dt>Destinations</dt><dd>{% for d in link.destinations %}<span class="url">{{ d.url }}</span>{% if link.destinations.len() > 1 %} (weight {{ d.weight }}){% endif %}<br>{% endfor %}</dd>
+  <dt>Redirect type</dt><dd>{{ link.redirect_type }}</dd>
+  <dt>Tags</dt><dd>{% for t in link.tags %}<span class="tag">{{ t }}</span> {% endfor %}</dd>
+  <dt>Folder</dt><dd>{% if let Some(x) = link.folder %}{{ x }}{% else %}None{% endif %}</dd>
+  <dt>Expires</dt><dd>{% if let Some(x) = link.expires_at %}{{ x }}{% else %}Never{% endif %}</dd>
+  <dt>Click limit</dt><dd>{% if let Some(x) = link.max_clicks %}{{ x }}{% else %}None{% endif %}</dd>
+</dl>
+<p>Your role in this workspace is viewer, which can see links but not change them.</p>
+{%- endif %}
+</section>
+{% endblock %}
