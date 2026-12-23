@@ -35,6 +35,7 @@ use subtle::ConstantTimeEq;
 pub mod chart;
 mod dashboard;
 mod links;
+mod members;
 mod rules;
 
 pub use dashboard::{
@@ -43,6 +44,10 @@ pub use dashboard::{
 pub use links::{
     Destination, Expiry, Link, LinkInput, LinkKey, LinkPage, LinkQuery, NewLinkInput,
     parse_destinations, parse_expiry,
+};
+pub use members::{
+    CreatedInvitation, Invitation, InvitePreview, Invitee, Joined, Member, NewInvitation,
+    grantable, manages, parse_invitation,
 };
 pub use relink_core::rules_v2::{Condition, Rule};
 pub use rules::{AddRule, describe};
@@ -213,6 +218,80 @@ pub trait Backend: Send + Sync + 'static {
         workspace: i64,
         q: &StatsQuery,
     ) -> impl Future<Output = Result<Stats, BackendError>> + Send;
+
+    /// The workspace's members by name. Every member may see them.
+    fn members(
+        &self,
+        req: &Parts,
+        caller: &Self::Caller,
+        workspace: i64,
+    ) -> impl Future<Output = Result<Vec<Member>, BackendError>> + Send;
+
+    /// Gives `member` the role `role`, if the caller's role manages both
+    /// their present role and that one, and the workspace keeps an owner.
+    fn set_member_role(
+        &self,
+        req: &Parts,
+        caller: &Self::Caller,
+        workspace: i64,
+        member: &str,
+        role: &str,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    /// Removes `member`, under the same rules; anyone may remove themselves
+    /// (leave), except a workspace's last owner and a personal workspace's
+    /// owner.
+    fn remove_member(
+        &self,
+        req: &Parts,
+        caller: &Self::Caller,
+        workspace: i64,
+        member: &str,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    /// The workspace's invitations, pending first, as `GET /v1/invitations`
+    /// answers (admins and owners).
+    fn invitations(
+        &self,
+        req: &Parts,
+        caller: &Self::Caller,
+        workspace: i64,
+    ) -> impl Future<Output = Result<Vec<Invitation>, BackendError>> + Send;
+
+    /// Invites someone, checked as `POST /v1/invitations` checks it.
+    fn invite(
+        &self,
+        req: &Parts,
+        caller: &Self::Caller,
+        workspace: i64,
+        new: &NewInvitation,
+    ) -> impl Future<Output = Result<CreatedInvitation, BackendError>> + Send;
+
+    /// Revokes a pending invitation, as `DELETE /v1/invitations/{id}`.
+    fn revoke_invitation(
+        &self,
+        req: &Parts,
+        caller: &Self::Caller,
+        workspace: i64,
+        id: i64,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    /// The invitation behind the link with `token`, for the signed-in
+    /// person it was sent to.
+    fn invitation(
+        &self,
+        req: &Parts,
+        caller: &Self::Caller,
+        token: &str,
+    ) -> impl Future<Output = Result<InvitePreview, BackendError>> + Send;
+
+    /// Accepts the invitation with `token` for the signed-in person.
+    fn accept_invitation(
+        &self,
+        req: &Parts,
+        caller: &Self::Caller,
+        token: &str,
+    ) -> impl Future<Output = Result<Joined, BackendError>> + Send;
 }
 
 /// How the origin is set up, as far as the console's pages are concerned.
@@ -251,6 +330,15 @@ pub fn router<B: Backend>(backend: Arc<B>, cfg: ConsoleConfig) -> Router {
         )
         .route("/links/{code}/qr", get(links::qr::<B>))
         .route("/analytics", get(dashboard::show::<B>))
+        .route("/members", get(members::show::<B>))
+        .route("/members/role", post(members::set_role::<B>))
+        .route("/members/remove", post(members::remove::<B>))
+        .route("/invitations", post(members::invite::<B>))
+        .route("/invitations/revoke", post(members::revoke::<B>))
+        .route(
+            "/invites/{token}",
+            get(members::preview::<B>).post(members::accept::<B>),
+        )
         .route("/assets/console.css", get(stylesheet))
         .fallback(not_found)
         .with_state(Arc::new(Console { backend, cfg }))
@@ -261,8 +349,8 @@ pub fn router<B: Backend>(backend: Arc<B>, cfg: ConsoleConfig) -> Router {
 /// What the page frame shows about the person: their name, the workspace
 /// the page is about, and the token for the sign-out form.
 struct Chrome {
-    /// The navigation entry the page is under: `overview`, `links` or
-    /// `analytics`.
+    /// The navigation entry the page is under: `overview`, `links`,
+    /// `analytics` or `members`.
     section: &'static str,
     member: String,
     display_name: Option<String>,
@@ -355,9 +443,9 @@ async fn overview<B: Backend>(State(c): State<Arc<Console<B>>>, parts: Parts) ->
 }
 
 #[derive(Deserialize)]
-struct CsrfForm {
+pub(crate) struct CsrfForm {
     #[serde(default)]
-    csrf: String,
+    pub(crate) csrf: String,
 }
 
 #[derive(Deserialize)]

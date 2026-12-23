@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block content %}
+{%- if let Some(e) = error %}
+<p class="error" role="alert">{{ e }}</p>
+<p><a href="/console/">Back to the overview</a></p>
+{%- endif %}
+{%- if let Some(p) = preview %}
+<p>{{ p.invited_by }} invited you to the workspace <strong>{{ p.workspace_name }}</strong> as {{ p.role }}.</p>
+<dl class="facts">
+  <dt>Workspace</dt><dd>{{ p.workspace_name }}</dd>
+  <dt>Role</dt><dd>{{ p.role }}</dd>
+  <dt>Invited by</dt><dd>{{ p.invited_by }}</dd>
+  <dt>Expires</dt><dd><time datetime="{{ p.expires_at }}">{{ self.expires_day() }}</time></dd>
+</dl>
+<form method="post" action="/console/invites/{{ token }}">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button type="submit">Join {{ p.workspace_name }}</button>
+</form>
+{%- endif %}
+{% endblock %}

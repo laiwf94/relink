@@ -48,6 +48,7 @@ pub mod jobs;
 pub mod kvsync;
 pub mod limiter;
 pub mod live;
+pub mod members;
 pub mod metrics;
 pub mod oidc;
 pub mod partitions;

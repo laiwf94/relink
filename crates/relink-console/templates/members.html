@@ -1,0 +1,124 @@
+{% extends "base.html" %}
+{% block content %}
+{%- if let Some(n) = notice %}
+<p class="notice" role="status">{{ n }}</p>
+{%- endif %}
+{%- if let Some(e) = error %}
+<p class="error" role="alert">{{ e }}</p>
+{%- endif %}
+{%- if let Some(c) = created %}
+<div class="notice" role="status">
+  <p>Invitation for <strong>{{ c.invitation.invitee }}</strong> as {{ c.invitation.role }} created. Send them this link; it is shown only now, works once and only for them, and expires on <time datetime="{{ c.invitation.expires_at }}">{{ c.invitation.expires_day() }}</time>.</p>
+  <div class="field">
+    <label for="invite-url">Invitation link</label>
+    <input id="invite-url" type="text" value="{{ c.url }}" readonly>
+  </div>
+</div>
+{%- endif %}
+<section aria-labelledby="members">
+<h2 id="members">Members</h2>
+<table>
+<caption>People in this workspace and their roles</caption>
+<thead><tr><th scope="col">Member</th><th scope="col">Role</th><th scope="col">Joined</th><th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead>
+<tbody>
+{%- for m in members %}
+<tr>
+  <th scope="row">{{ m.member }}{% if m.member == me %} <span class="tag">you</span>{% endif %}</th>
+  <td>{{ m.role }}</td>
+  <td><time datetime="{{ m.joined_at }}">{{ m.joined_day() }}</time></td>
+  <td>
+    <div class="row-actions">
+    {%- if self.manages(m.role) && !grantable.is_empty() && !(m.member == me && personal) %}
+    <form method="post" action="/console/members/role" class="inline">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="member" value="{{ m.member }}">
+      <label class="visually-hidden" for="role-{{ loop.index }}">Role for {{ m.member }}</label>
+      <select id="role-{{ loop.index }}" name="role">
+        {%- for r in grantable %}
+        <option value="{{ r }}"{% if *r == m.role.as_str() %} selected{% endif %}>{{ r }}</option>
+        {%- endfor %}
+      </select>
+      <button type="submit" class="secondary">Change role<span class="visually-hidden"> of {{ m.member }}</span></button>
+    </form>
+    {%- endif %}
+    {%- if m.member == me %}
+    {%- if !personal %}
+    <form method="post" action="/console/members/remove">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="member" value="{{ m.member }}">
+      <button type="submit" class="secondary">Leave workspace</button>
+    </form>
+    {%- endif %}
+    {%- else if self.manages(m.role) %}
+    <form method="post" action="/console/members/remove">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="member" value="{{ m.member }}">
+      <button type="submit" class="secondary">Remove<span class="visually-hidden"> {{ m.member }}</span></button>
+    </form>
+    {%- endif %}
+    </div>
+  </td>
+</tr>
+{%- endfor %}
+</tbody>
+</table>
+{%- if grantable.is_empty() %}
+<p>Your role here is {{ role }}. Admins and owners invite people and change roles.</p>
+{%- endif %}
+</section>
+{%- if let Some(invitations) = invitations %}
+<section aria-labelledby="invite">
+<h2 id="invite">Invite someone</h2>
+<form method="post" action="/console/invitations" class="inline">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <div class="field">
+    <label for="invitee">Email address or member name</label>
+    <input id="invitee" name="invitee" type="text" value="{{ f.invitee }}" autocomplete="off" required aria-describedby="invitee-hint">
+    <span id="invitee-hint" class="hint">Only that person, signed in, can accept</span>
+  </div>
+  <div class="field">
+    <label for="invite-role">Role</label>
+    <select id="invite-role" name="role">
+      {%- for r in grantable %}
+      <option value="{{ r }}"{% if *r == f.role.as_str() %} selected{% endif %}>{{ r }}</option>
+      {%- endfor %}
+    </select>
+  </div>
+  <div class="field">
+    <label for="days">Expires after (days)</label>
+    <input id="days" name="days" type="number" min="1" max="{{ max_days }}" value="{{ f.days }}">
+  </div>
+  <div class="actions"><button type="submit">Invite</button></div>
+</form>
+<h2 id="invitations">Invitations</h2>
+{%- if invitations.is_empty() %}
+<p>No invitations yet.</p>
+{%- else %}
+<table aria-labelledby="invitations">
+<caption>Pending invitations first, then the newest others</caption>
+<thead><tr><th scope="col">Invited</th><th scope="col">Role</th><th scope="col">Status</th><th scope="col">Invited by</th><th scope="col">Expires</th><th scope="col"><span class="visually-hidden">Action</span></th></tr></thead>
+<tbody>
+{%- for i in invitations %}
+<tr>
+  <th scope="row">{{ i.invitee }}</th>
+  <td>{{ i.role }}</td>
+  <td>{{ i.status }}</td>
+  <td>{{ i.invited_by }}</td>
+  <td><time datetime="{{ i.expires_at }}">{{ i.expires_day() }}</time></td>
+  <td>
+    {%- if i.pending() && self.manages(i.role) %}
+    <form method="post" action="/console/invitations/revoke">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="id" value="{{ i.id }}">
+      <button type="submit" class="secondary">Revoke<span class="visually-hidden"> the invitation for {{ i.invitee }}</span></button>
+    </form>
+    {%- endif %}
+  </td>
+</tr>
+{%- endfor %}
+</tbody>
+</table>
+{%- endif %}
+</section>
+{%- endif %}
+{% endblock %}

@@ -673,3 +673,426 @@ async fn console_dashboard_matches_the_analytics_api() {
     );
     h.shutdown().await;
 }
+
+/// The invitation link in a members page that has just created one.
+fn invite_path_in(html: &str) -> String {
+    let at = html
+        .find("/console/invites/rli_")
+        .expect("an invitation link");
+    html[at..at + "/console/invites/".len() + 68].to_owned()
+}
+
+async fn member_rows(h: &Harness, ws: i64) -> Vec<(String, String)> {
+    sqlx::query_as(
+        "SELECT member, role FROM workspace_members WHERE workspace_id = $1 ORDER BY member",
+    )
+    .bind(ws)
+    .fetch_all(h.store.pool())
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn console_members_roles_and_invitations() {
+    let idp = Idp::start().await;
+    let Some(mut h) = start(&idp, &[]).await else {
+        return;
+    };
+    let session = sign_in(&h, &idp, grace()).await;
+    // A shared workspace: grace an admin, bob an editor, alice the owner.
+    let team: i64 =
+        sqlx::query_scalar("INSERT INTO workspaces (name) VALUES ('team') RETURNING id")
+            .fetch_one(h.store.pool())
+            .await
+            .unwrap();
+    for (member, role) in [("alice", "owner"), ("bob", "editor"), ("grace", "admin")] {
+        sqlx::query(
+            "INSERT INTO workspace_members (workspace_id, member, role) VALUES ($1, $2, $3)",
+        )
+        .bind(team)
+        .bind(member)
+        .bind(role)
+        .execute(h.store.pool())
+        .await
+        .unwrap();
+    }
+    let jar = format!("relink_session={session}; relink_console_ws={team}");
+
+    let (status, _, html) = page(&h, "/console/members", Some(&jar)).await;
+    assert_eq!(status, 200, "{html}");
+    assert!(
+        html.contains("<th scope=\"row\">alice</th>\n  <td>owner</td>"),
+        "{html}"
+    );
+    assert!(html.contains("<th scope=\"row\">grace <span class=\"tag\">you</span></th>"));
+    assert!(html.contains("No invitations yet."));
+    let csrf = csrf_in(&html);
+
+    // An admin moves an editor to viewer: in the table, and in the audit
+    // chain as grace through her session.
+    let resp = form(
+        &h,
+        "/console/members/role",
+        &jar,
+        &format!("csrf={csrf}&member=bob&role=viewer"),
+    )
+    .await;
+    assert_eq!(resp.status(), 303, "{}", resp.text().await.unwrap());
+    assert_eq!(resp.headers()["location"], "/console/members?done=role");
+    assert!(
+        member_rows(&h, team)
+            .await
+            .contains(&("bob".into(), "viewer".into()))
+    );
+
+    // What an admin may not do, refused by the origin.
+    for (path, body, status, message) in [
+        (
+            "/console/members/role",
+            "member=alice&role=editor",
+            403,
+            "the admin role cannot manage an owner",
+        ),
+        (
+            "/console/members/role",
+            "member=bob&role=admin",
+            403,
+            "the admin role cannot manage an admin",
+        ),
+        (
+            "/console/members/remove",
+            "member=alice",
+            403,
+            "the admin role cannot manage an owner",
+        ),
+        (
+            "/console/members/role",
+            "member=nobody&role=viewer",
+            404,
+            "this workspace has no such member",
+        ),
+        (
+            "/console/invitations",
+            "invitee=dan%40example.com&role=admin&days=7",
+            403,
+            "the admin role cannot invite an admin",
+        ),
+        (
+            "/console/invitations",
+            "invitee=nobody-at-all&role=viewer&days=7",
+            400,
+            "nobody with the member name",
+        ),
+    ] {
+        let resp = form(&h, path, &jar, &format!("csrf={csrf}&{body}")).await;
+        assert_eq!(resp.status(), status, "{path} {body}");
+        let html = resp.text().await.unwrap();
+        assert!(html.contains(message), "{path} {body}: {html}");
+    }
+
+    // Inviting carol by email: the console's link, shown once.
+    let resp = form(
+        &h,
+        "/console/invitations",
+        &jar,
+        &format!("csrf={csrf}&invitee=Carol%40Example.com&role=editor&days=3"),
+    )
+    .await;
+    assert_eq!(resp.status(), 201);
+    let html = resp.text().await.unwrap();
+    assert!(
+        html.contains("Invitation for <strong>carol@example.com</strong> as editor created."),
+        "{html}"
+    );
+    let carol_link = invite_path_in(&html);
+    assert!(
+        html.contains(&format!(
+            "value=\"http://localhost:8080{carol_link}\" readonly"
+        )),
+        "{html}"
+    );
+    let (_, body) = with_session(
+        &h,
+        reqwest::Method::GET,
+        "/v1/invitations",
+        &session,
+        None,
+        Some(&team.to_string()),
+        None,
+    )
+    .await;
+    assert_eq!(body["invitations"][0]["email"], "carol@example.com");
+    assert_eq!(body["invitations"][0]["status"], "pending");
+    let expires: chrono::DateTime<chrono::Utc> = body["invitations"][0]["expires_at"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let days = (expires - chrono::Utc::now()).num_hours();
+    assert!((71..=72).contains(&days), "{days}");
+
+    // A second invitation, revoked.
+    let resp = form(
+        &h,
+        "/console/invitations",
+        &jar,
+        &format!("csrf={csrf}&invitee=dan%40example.com&role=viewer"),
+    )
+    .await;
+    assert_eq!(resp.status(), 201);
+    let dan_link = invite_path_in(&resp.text().await.unwrap());
+    let (_, body) = with_session(
+        &h,
+        reqwest::Method::GET,
+        "/v1/invitations",
+        &session,
+        None,
+        Some(&team.to_string()),
+        None,
+    )
+    .await;
+    let dan = body["invitations"][0]["id"].as_i64().unwrap();
+    let resp = form(
+        &h,
+        "/console/invitations/revoke",
+        &jar,
+        &format!("csrf={csrf}&id={dan}"),
+    )
+    .await;
+    assert_eq!(resp.status(), 303);
+    let resp = form(
+        &h,
+        "/console/invitations/revoke",
+        &jar,
+        &format!("csrf={csrf}&id={dan}"),
+    )
+    .await;
+    assert_eq!(resp.status(), 409);
+    assert!(
+        resp.text()
+            .await
+            .unwrap()
+            .contains("cannot revoke: this invitation has been revoked")
+    );
+
+    // Carol signs in and accepts through the console.
+    let carol = sign_in(
+        &h,
+        &idp,
+        json!({"sub": "carol-1", "email": "carol@example.com", "email_verified": true,
+               "preferred_username": "carol"}),
+    )
+    .await;
+    let carol_jar = format!("relink_session={carol}");
+    let (status, _, html) = page(&h, &dan_link, Some(&carol_jar)).await;
+    assert_eq!(status, 404);
+    assert!(html.contains("this invitation has been revoked"), "{html}");
+    let (status, _, html) = page(&h, &carol_link, Some(&carol_jar)).await;
+    assert_eq!(status, 200, "{html}");
+    assert!(
+        html.contains("grace invited you to the workspace <strong>team</strong> as editor."),
+        "{html}"
+    );
+    let carol_csrf = csrf_in(&html);
+    let resp = form(&h, &carol_link, &carol_jar, &format!("csrf={carol_csrf}")).await;
+    assert_eq!(resp.status(), 303, "{}", resp.text().await.unwrap());
+    assert_eq!(
+        cookie_value(&set_cookies(&resp), "relink_console_ws"),
+        Some(team.to_string())
+    );
+    let (_, _, html) = page(
+        &h,
+        "/console/members",
+        Some(&format!("{carol_jar}; relink_console_ws={team}")),
+    )
+    .await;
+    assert!(
+        html.contains(
+            "<th scope=\"row\">carol <span class=\"tag\">you</span></th>\n  <td>editor</td>"
+        ),
+        "{html}"
+    );
+    assert!(html.contains("Leave workspace"));
+    assert!(
+        !html.contains("action=\"/console/invitations\""),
+        "editors do not invite"
+    );
+    let resp = form(&h, &carol_link, &carol_jar, &format!("csrf={carol_csrf}")).await;
+    assert_eq!(resp.status(), 404, "used once");
+
+    // Carol leaves; then grace removes bob.
+    let resp = form(
+        &h,
+        "/console/members/remove",
+        &format!("{carol_jar}; relink_console_ws={team}"),
+        &format!("csrf={carol_csrf}&member=carol"),
+    )
+    .await;
+    assert_eq!(resp.status(), 303);
+    assert_eq!(resp.headers()["location"], "/console/");
+    let resp = form(
+        &h,
+        "/console/members/remove",
+        &jar,
+        &format!("csrf={csrf}&member=bob"),
+    )
+    .await;
+    assert_eq!(resp.status(), 303);
+    assert_eq!(
+        member_rows(&h, team).await,
+        vec![
+            ("alice".into(), "owner".into()),
+            ("grace".into(), "admin".into())
+        ]
+    );
+
+    // The acting role is read when the change is made: grace, demoted
+    // behind the console's back, can no longer change anyone.
+    sqlx::query(
+        "INSERT INTO workspace_members (workspace_id, member, role) VALUES ($1, 'bob', 'viewer')",
+    )
+    .bind(team)
+    .execute(h.store.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE workspace_members SET role = 'editor' WHERE workspace_id = $1 AND member = 'grace'",
+    )
+    .bind(team)
+    .execute(h.store.pool())
+    .await
+    .unwrap();
+    let resp = form(
+        &h,
+        "/console/members/role",
+        &jar,
+        &format!("csrf={csrf}&member=bob&role=editor"),
+    )
+    .await;
+    assert_eq!(resp.status(), 403);
+    assert!(
+        resp.text()
+            .await
+            .unwrap()
+            .contains("the editor role cannot manage members")
+    );
+
+    // Every workspace keeps an owner, and a personal one its own.
+    sqlx::query(
+        "UPDATE workspace_members SET role = 'owner' WHERE workspace_id = $1 AND member = 'grace'",
+    )
+    .bind(team)
+    .execute(h.store.pool())
+    .await
+    .unwrap();
+    let resp = form(
+        &h,
+        "/console/members/role",
+        &jar,
+        &format!("csrf={csrf}&member=alice&role=admin"),
+    )
+    .await;
+    assert_eq!(resp.status(), 303);
+    let resp = form(
+        &h,
+        "/console/members/remove",
+        &jar,
+        &format!("csrf={csrf}&member=grace"),
+    )
+    .await;
+    assert_eq!(resp.status(), 409);
+    assert!(resp.text().await.unwrap().contains("only owner"));
+    let resp = form(
+        &h,
+        "/console/members/role",
+        &jar,
+        &format!("csrf={csrf}&member=grace&role=viewer"),
+    )
+    .await;
+    assert_eq!(resp.status(), 409);
+    let own = format!("relink_session={session}");
+    let resp = form(
+        &h,
+        "/console/members/remove",
+        &own,
+        &format!("csrf={csrf}&member=grace"),
+    )
+    .await;
+    assert_eq!(resp.status(), 409);
+    assert!(
+        resp.text()
+            .await
+            .unwrap()
+            .contains("always keeps them as its owner")
+    );
+
+    // The audit chain has each change, by whom and through what.
+    let rows = sqlx::query(
+        "SELECT actor, via, action, target, before, after FROM audit_log \
+          WHERE workspace_id = $1 AND action LIKE 'member.%' ORDER BY seq",
+    )
+    .bind(team)
+    .fetch_all(h.store.pool())
+    .await
+    .unwrap();
+    let got: Vec<(String, String, String, Value, Option<Value>)> = rows
+        .iter()
+        .map(|r| {
+            (
+                r.get::<String, _>("actor"),
+                r.get::<String, _>("action"),
+                r.get::<String, _>("target"),
+                r.get::<Value, _>("before"),
+                r.get::<Option<Value>, _>("after"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (
+                "grace".into(),
+                "member.role".into(),
+                "member:bob".into(),
+                json!({"member": "bob", "role": "editor"}),
+                Some(json!({"member": "bob", "role": "viewer"}))
+            ),
+            (
+                "carol".into(),
+                "member.remove".into(),
+                "member:carol".into(),
+                json!({"member": "carol", "role": "editor"}),
+                None
+            ),
+            (
+                "grace".into(),
+                "member.remove".into(),
+                "member:bob".into(),
+                json!({"member": "bob", "role": "viewer"}),
+                None
+            ),
+            (
+                "grace".into(),
+                "member.role".into(),
+                "member:alice".into(),
+                json!({"member": "alice", "role": "owner"}),
+                Some(json!({"member": "alice", "role": "admin"}))
+            ),
+        ]
+    );
+    assert!(
+        rows.iter()
+            .all(|r| r.get::<String, _>("via").starts_with("session:"))
+    );
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_relink"))
+        .arg("audit-verify")
+        .env("RELINK_DATABASE_URL", &h.db.url)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    h.shutdown().await;
+}

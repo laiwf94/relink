@@ -55,6 +55,11 @@ pub const INVITE_PREFIX: &str = "rli_";
 /// Where invitation links point; the token follows.
 pub const INVITE_PATH: &str = "/v1/invites/";
 
+/// The console's page for an invitation link, which the console hands out
+/// instead of [`INVITE_PATH`]: a browser opening it gets a page with a
+/// button rather than JSON. The token follows.
+pub const CONSOLE_INVITE_PATH: &str = "/console/invites/";
+
 /// Lifetime of an invitation when the inviter names none.
 pub const DEFAULT_INVITE_TTL: Duration = Duration::from_secs(7 * 86_400);
 /// Shortest lifetime an invitation may be given.
@@ -88,15 +93,19 @@ pub fn hash_invite(token: &str) -> [u8; 32] {
 }
 
 /// The request path as it may be logged: an invitation link's token is a
-/// credential, so it is replaced by `{token}`.
+/// credential, so it is replaced by `{token}`, in the API's links and the
+/// console's.
 pub fn loggable_path(path: &str) -> Cow<'_, str> {
-    match path.strip_prefix(INVITE_PATH) {
-        Some(rest) if !rest.is_empty() => {
-            let tail = rest.find('/').map_or("", |i| &rest[i..]);
-            Cow::Owned(format!("{INVITE_PATH}{{token}}{tail}"))
+    for prefix in [INVITE_PATH, CONSOLE_INVITE_PATH] {
+        match path.strip_prefix(prefix) {
+            Some(rest) if !rest.is_empty() => {
+                let tail = rest.find('/').map_or("", |i| &rest[i..]);
+                return Cow::Owned(format!("{prefix}{{token}}{tail}"));
+            }
+            _ => {}
         }
-        _ => Cow::Borrowed(path),
     }
+    Cow::Borrowed(path)
 }
 
 /// Who an invitation is for.
@@ -954,6 +963,10 @@ mod tests {
         assert_eq!(
             loggable_path(&format!("/v1/invites/{t}")),
             "/v1/invites/{token}"
+        );
+        assert_eq!(
+            loggable_path(&format!("/console/invites/{t}")),
+            "/console/invites/{token}"
         );
         assert_eq!(
             loggable_path(&format!("/v1/invites/{t}/accept")),

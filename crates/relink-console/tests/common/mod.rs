@@ -13,9 +13,10 @@ use axum::body::{Body, to_bytes};
 use axum::http::request::Parts;
 use axum::http::{Method, Request, StatusCode, header};
 pub use relink_console::{
-    Backend, BackendError, CONTENT_SECURITY_POLICY, ConsoleConfig, Destination, Expiry, Link,
-    LinkInput, LinkKey, LinkPage, LinkQuery, NewLinkInput, Person, Point, Rule, Share, Stats,
-    StatsQuery, Workspace, router,
+    Backend, BackendError, CONTENT_SECURITY_POLICY, ConsoleConfig, CreatedInvitation, Destination,
+    Expiry, Invitation, InvitePreview, Invitee, Joined, Link, LinkInput, LinkKey, LinkPage,
+    LinkQuery, Member, NewInvitation, NewLinkInput, Person, Point, Rule, Share, Stats, StatsQuery,
+    Workspace, manages, router,
 };
 use tower::ServiceExt;
 
@@ -46,6 +47,26 @@ pub struct Fake {
     pub stats: Mutex<Option<Stats>>,
     /// Answered by the stats call, when set.
     pub fail_stats: Mutex<Option<BackendError>>,
+    /// Members by workspace, beyond the people signed in: name and role.
+    pub members: Mutex<HashMap<i64, Vec<(String, String)>>>,
+    /// Invitations by workspace, newest last.
+    pub invitations: Mutex<HashMap<i64, Vec<Invitation>>>,
+    /// Pending invitation links by token: workspace and invitation ID.
+    pub tokens: Mutex<HashMap<String, (i64, i64)>>,
+}
+
+/// The workspace 11 that ada edits in, owned by lin with an admin and a
+/// viewer besides.
+pub fn team() -> Vec<(String, String)> {
+    [
+        ("ada", "editor"),
+        ("bo", "admin"),
+        ("lin", "owner"),
+        ("<vi>", "viewer"),
+    ]
+    .iter()
+    .map(|(m, r)| (m.to_string(), r.to_string()))
+    .collect()
 }
 
 /// The page size of the fake's list.
@@ -73,6 +94,23 @@ impl Fake {
             .find(|w| w.id == workspace)
             .map(|w| w.role.clone())
             .ok_or_else(|| rejected(403, "You are not a member of that workspace."))
+    }
+
+    /// The member name behind `token`.
+    fn me(&self, token: &str) -> String {
+        self.people.lock().unwrap()[token].member.clone()
+    }
+
+    /// Runs `f` on workspace's member list, with the caller's role there.
+    fn with_members<T>(
+        &self,
+        token: &str,
+        workspace: i64,
+        f: impl FnOnce(&str, &mut Vec<(String, String)>) -> Result<T, BackendError>,
+    ) -> Result<T, BackendError> {
+        let role = self.role(token, workspace)?;
+        let mut all = self.members.lock().unwrap();
+        f(&role, all.entry(workspace).or_default())
     }
 
     fn writer(&self, token: &str, workspace: i64) -> Result<(), BackendError> {
@@ -385,6 +423,249 @@ impl Backend for Fake {
             .unwrap()
             .clone()
             .unwrap_or_else(|| sample(q)))
+    }
+
+    async fn members(
+        &self,
+        _req: &Parts,
+        caller: &String,
+        workspace: i64,
+    ) -> Result<Vec<Member>, BackendError> {
+        self.with_members(caller, workspace, |_, list| {
+            let mut v: Vec<Member> = list
+                .iter()
+                .map(|(m, r)| Member {
+                    member: m.clone(),
+                    role: r.clone(),
+                    joined_at: "2026-12-01T09:00:00Z".into(),
+                })
+                .collect();
+            v.sort_by(|a, b| a.member.cmp(&b.member));
+            Ok(v)
+        })
+    }
+
+    async fn set_member_role(
+        &self,
+        _req: &Parts,
+        caller: &String,
+        workspace: i64,
+        member: &str,
+        role: &str,
+    ) -> Result<(), BackendError> {
+        self.with_members(caller, workspace, |acting, list| {
+            let entry = list
+                .iter_mut()
+                .find(|(m, _)| m == member)
+                .ok_or_else(|| rejected(404, "this workspace has no such member"))?;
+            if !manages(acting, &entry.1) || !manages(acting, role) {
+                return Err(rejected(
+                    403,
+                    &format!("the {acting} role cannot manage members"),
+                ));
+            }
+            entry.1 = role.to_owned();
+            Ok(())
+        })
+    }
+
+    async fn remove_member(
+        &self,
+        _req: &Parts,
+        caller: &String,
+        workspace: i64,
+        member: &str,
+    ) -> Result<(), BackendError> {
+        let me = self.me(caller);
+        self.with_members(caller, workspace, |acting, list| {
+            let i = list
+                .iter()
+                .position(|(m, _)| m == member)
+                .ok_or_else(|| rejected(404, "this workspace has no such member"))?;
+            if member != me && !manages(acting, &list[i].1) {
+                return Err(rejected(
+                    403,
+                    &format!("the {acting} role cannot manage members"),
+                ));
+            }
+            if list[i].1 == "owner" && list.iter().filter(|(_, r)| r == "owner").count() == 1 {
+                return Err(rejected(409, "this is the workspace's only owner"));
+            }
+            list.remove(i);
+            Ok(())
+        })?;
+        if member == me {
+            let mut people = self.people.lock().unwrap();
+            people
+                .get_mut(caller)
+                .unwrap()
+                .workspaces
+                .retain(|w| w.id != workspace);
+        }
+        Ok(())
+    }
+
+    async fn invitations(
+        &self,
+        _req: &Parts,
+        caller: &String,
+        workspace: i64,
+    ) -> Result<Vec<Invitation>, BackendError> {
+        let role = self.role(caller, workspace)?;
+        if !manages(&role, "viewer") {
+            return Err(rejected(403, "the role cannot manage invitations"));
+        }
+        let mut list = self
+            .invitations
+            .lock()
+            .unwrap()
+            .get(&workspace)
+            .cloned()
+            .unwrap_or_default();
+        list.reverse();
+        list.sort_by_key(|i| !i.pending());
+        Ok(list)
+    }
+
+    async fn invite(
+        &self,
+        _req: &Parts,
+        caller: &String,
+        workspace: i64,
+        new: &NewInvitation,
+    ) -> Result<CreatedInvitation, BackendError> {
+        let role = self.role(caller, workspace)?;
+        if !manages(&role, &new.role) {
+            return Err(rejected(
+                403,
+                &format!("the {role} role cannot invite an {}", new.role),
+            ));
+        }
+        let invitee = match &new.invitee {
+            Invitee::Email(e) if !e.contains('.') => {
+                return Err(rejected(400, "email: not a valid address"));
+            }
+            Invitee::Email(e) => e.to_lowercase(),
+            Invitee::Member(m) => m.clone(),
+        };
+        let mut all = self.invitations.lock().unwrap();
+        let list = all.entry(workspace).or_default();
+        let invitation = Invitation {
+            id: list.len() as i64 + 1,
+            invitee,
+            role: new.role.clone(),
+            status: "pending".into(),
+            invited_by: self.me(caller),
+            expires_at: format!("2027-01-{:02}T00:00:00Z", new.expires_in_days.min(31)),
+        };
+        list.push(invitation.clone());
+        let token = format!("rli_{workspace}_{}", invitation.id);
+        self.tokens
+            .lock()
+            .unwrap()
+            .insert(token.clone(), (workspace, invitation.id));
+        Ok(CreatedInvitation {
+            invitation,
+            url: format!("https://rl.example/console/invites/{token}"),
+        })
+    }
+
+    async fn revoke_invitation(
+        &self,
+        _req: &Parts,
+        caller: &String,
+        workspace: i64,
+        id: i64,
+    ) -> Result<(), BackendError> {
+        let role = self.role(caller, workspace)?;
+        let mut all = self.invitations.lock().unwrap();
+        let i = all
+            .get_mut(&workspace)
+            .and_then(|v| v.iter_mut().find(|i| i.id == id))
+            .ok_or_else(|| rejected(404, "no such invitation"))?;
+        if !manages(&role, &i.role) {
+            return Err(rejected(403, "the role cannot manage invitations"));
+        }
+        if !i.pending() {
+            return Err(rejected(409, "cannot revoke: it is not pending"));
+        }
+        i.status = "revoked".into();
+        Ok(())
+    }
+
+    async fn invitation(
+        &self,
+        _req: &Parts,
+        _caller: &String,
+        token: &str,
+    ) -> Result<InvitePreview, BackendError> {
+        let (ws, id) = *self
+            .tokens
+            .lock()
+            .unwrap()
+            .get(token)
+            .ok_or_else(|| rejected(404, "this invitation link is not valid"))?;
+        let all = self.invitations.lock().unwrap();
+        let i = all[&ws].iter().find(|i| i.id == id).unwrap();
+        if !i.pending() {
+            return Err(rejected(
+                404,
+                &format!("this invitation has been {}", i.status),
+            ));
+        }
+        Ok(InvitePreview {
+            workspace_name: format!("w{ws}"),
+            role: i.role.clone(),
+            invited_by: i.invited_by.clone(),
+            expires_at: i.expires_at.clone(),
+        })
+    }
+
+    async fn accept_invitation(
+        &self,
+        req: &Parts,
+        caller: &String,
+        token: &str,
+    ) -> Result<Joined, BackendError> {
+        let preview = self.invitation(req, caller, token).await?;
+        let (ws, id) = self.tokens.lock().unwrap()[token];
+        let me = self.me(caller);
+        {
+            let mut all = self.invitations.lock().unwrap();
+            let i = all
+                .get_mut(&ws)
+                .unwrap()
+                .iter_mut()
+                .find(|i| i.id == id)
+                .unwrap();
+            if i.invitee != me {
+                return Err(rejected(403, "this invitation is for another member"));
+            }
+            i.status = "accepted".into();
+        }
+        self.members
+            .lock()
+            .unwrap()
+            .entry(ws)
+            .or_default()
+            .push((me, preview.role.clone()));
+        self.people
+            .lock()
+            .unwrap()
+            .get_mut(caller)
+            .unwrap()
+            .workspaces
+            .push(Workspace {
+                id: ws,
+                name: preview.workspace_name.clone(),
+                role: preview.role.clone(),
+                personal: false,
+            });
+        Ok(Joined {
+            workspace_id: ws,
+            workspace_name: preview.workspace_name,
+            role: preview.role,
+        })
     }
 }
 

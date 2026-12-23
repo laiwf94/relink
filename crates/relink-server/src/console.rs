@@ -12,13 +12,18 @@ use relink_console::{
     Backend, BackendError, ConsoleConfig, Destination, Expiry, Link, LinkInput, LinkKey, LinkPage,
     LinkQuery, NewLinkInput, Person, Point, Rule, Share, Stats, StatsQuery, Workspace, link_param,
 };
+use relink_console::{
+    CreatedInvitation, Invitation, InvitePreview, Invitee, Joined, Member, NewInvitation,
+};
 
 use crate::analytics::{self, Dimension};
 use crate::api::{
     self, ApiError, CreateLink, DEFAULT_PAGE, LinkView, ListQuery, PatchLink, decode_cursor,
     domain_param, encode_cursor,
 };
-use crate::auth::Scope;
+use crate::auth::{Role, Scope};
+use crate::invite::{self, CreateInvitation, InviteError};
+use crate::members::MemberError;
 use crate::model;
 use crate::server::App;
 use crate::session::{SessionRow, auth_error, authenticate_session, hash_session};
@@ -181,6 +186,26 @@ impl ConsoleBackend {
         id: i64,
         scope: Scope,
     ) -> Result<tenant::Workspace, BackendError> {
+        let ws = self.member_of(req, session, id).await?;
+        if let Err(denied) = ws.principal.require(scope) {
+            self.0.metrics.permission_denied.inc();
+            return Err(BackendError::Rejected {
+                status: 403,
+                message: denied.to_string(),
+            });
+        }
+        Ok(ws)
+    }
+
+    /// `session` acting in workspace `id` with whatever role it has there,
+    /// for pages about the workspace itself (members, invitations) that
+    /// every role may open and whose changes check the role themselves.
+    async fn member_of(
+        &self,
+        req: &Parts,
+        session: &SessionRow,
+        id: i64,
+    ) -> Result<tenant::Workspace, BackendError> {
         let app = &self.0;
         let principal = app
             .auth
@@ -194,17 +219,72 @@ impl ConsoleBackend {
                 message: format!("You are not a member of workspace {id}."),
             });
         };
-        if let Err(denied) = principal.require(scope) {
-            app.metrics.permission_denied.inc();
-            return Err(BackendError::Rejected {
-                status: 403,
-                message: denied.to_string(),
-            });
-        }
         api::note_caller(req, app, &principal);
         Ok(tenant::Workspace {
             id: principal.workspace_id,
             principal,
+        })
+    }
+
+    /// Who may see a workspace's invitations: admins and owners, as for
+    /// `GET /v1/invitations`.
+    fn invitation_manager(&self, ws: &tenant::Workspace) -> Result<(), BackendError> {
+        let acting = ws.principal.role;
+        if acting.manages(Role::Viewer) {
+            return Ok(());
+        }
+        Err(from_api(&invite::api_error(
+            &self.0,
+            InviteError::Denied {
+                acting,
+                invited: Role::Viewer,
+            },
+        )))
+    }
+}
+
+/// A membership change's refusal, with the status the API uses for the
+/// same kinds of refusal.
+fn from_member(app: &App, e: MemberError) -> BackendError {
+    let status = match e {
+        MemberError::Db(e) => return from_store(e),
+        MemberError::NotFound => 404,
+        MemberError::Denied { .. } => {
+            app.metrics.permission_denied.inc();
+            403
+        }
+        MemberError::LastOwner | MemberError::PersonalOwner => 409,
+    };
+    BackendError::Rejected {
+        status,
+        message: e.to_string(),
+    }
+}
+
+fn console_invitation(i: &invite::Invitation) -> Invitation {
+    Invitation {
+        id: i.id,
+        invitee: i
+            .email
+            .clone()
+            .or_else(|| i.member.clone())
+            .unwrap_or_default(),
+        role: i.role.as_str().to_owned(),
+        status: i.status.as_str().to_owned(),
+        invited_by: i.invited_by.clone(),
+        expires_at: rfc3339(i.expires_at),
+    }
+}
+
+/// An invitation link's token, if it has the shape of one; anything else
+/// is "not valid", as the API says.
+fn invite_hash(token: &str) -> Result<[u8; 32], BackendError> {
+    if invite::is_well_formed_invite(token) {
+        Ok(invite::hash_invite(token))
+    } else {
+        Err(BackendError::Rejected {
+            status: 404,
+            message: "this invitation link is not valid".into(),
         })
     }
 }
@@ -490,6 +570,190 @@ impl Backend for ConsoleBackend {
             countries,
             devices,
             referrers,
+        })
+    }
+
+    async fn members(
+        &self,
+        req: &Parts,
+        caller: &Arc<SessionRow>,
+        workspace: i64,
+    ) -> Result<Vec<Member>, BackendError> {
+        let ws = self.member_of(req, caller, workspace).await?;
+        let members = ws.tenant(&self.0.db).members().await.map_err(from_store)?;
+        Ok(members
+            .into_iter()
+            .map(|m| Member {
+                member: m.member,
+                role: m.role.as_str().to_owned(),
+                joined_at: rfc3339(m.created_at),
+            })
+            .collect())
+    }
+
+    async fn set_member_role(
+        &self,
+        req: &Parts,
+        caller: &Arc<SessionRow>,
+        workspace: i64,
+        member: &str,
+        role: &str,
+    ) -> Result<(), BackendError> {
+        let role = Role::parse(role).ok_or_else(|| BackendError::Rejected {
+            status: 400,
+            message: format!("role must be one of owner, admin, editor and viewer, not {role:?}"),
+        })?;
+        let ws = self.member_of(req, caller, workspace).await?;
+        let change = ws
+            .tenant(&self.0.db)
+            .set_member_role(member, role)
+            .await
+            .map_err(|e| from_member(&self.0, e))?;
+        // Here at once; other instances within the role cache's 30 s.
+        self.0.auth.forget_role(member, ws.id);
+        tracing::info!(workspace = ws.id, before = %change.before, after = %role, "member role changed");
+        Ok(())
+    }
+
+    async fn remove_member(
+        &self,
+        req: &Parts,
+        caller: &Arc<SessionRow>,
+        workspace: i64,
+        member: &str,
+    ) -> Result<(), BackendError> {
+        let ws = self.member_of(req, caller, workspace).await?;
+        let change = ws
+            .tenant(&self.0.db)
+            .remove_member(member)
+            .await
+            .map_err(|e| from_member(&self.0, e))?;
+        self.0.auth.forget_role(member, ws.id);
+        tracing::info!(workspace = ws.id, role = %change.before, "member removed");
+        Ok(())
+    }
+
+    async fn invitations(
+        &self,
+        req: &Parts,
+        caller: &Arc<SessionRow>,
+        workspace: i64,
+    ) -> Result<Vec<Invitation>, BackendError> {
+        let ws = self.member_of(req, caller, workspace).await?;
+        self.invitation_manager(&ws)?;
+        let list = ws
+            .tenant(&self.0.db)
+            .invitations()
+            .await
+            .map_err(from_store)?;
+        Ok(list.iter().map(console_invitation).collect())
+    }
+
+    async fn invite(
+        &self,
+        req: &Parts,
+        caller: &Arc<SessionRow>,
+        workspace: i64,
+        new: &NewInvitation,
+    ) -> Result<CreatedInvitation, BackendError> {
+        let ws = self.member_of(req, caller, workspace).await?;
+        self.invitation_manager(&ws)?;
+        let (email, member) = match &new.invitee {
+            Invitee::Email(e) => (Some(e.clone()), None),
+            Invitee::Member(m) => (None, Some(m.clone())),
+        };
+        let checked = CreateInvitation {
+            email,
+            member,
+            role: new.role.clone(),
+            expires_in: Some(format!("{}d", new.expires_in_days)),
+        }
+        .validate()
+        .map_err(|message| BackendError::Rejected {
+            status: 400,
+            message,
+        })?;
+        let token = invite::generate_invite_token();
+        let invitation = ws
+            .tenant(&self.0.db)
+            .create_invitation(ws.principal.role, &checked, &invite::hash_invite(&token))
+            .await
+            .map_err(|e| from_api(&invite::api_error(&self.0, e)))?;
+        tracing::info!(invitation = invitation.id, role = %invitation.role, "invitation created");
+        Ok(CreatedInvitation {
+            invitation: console_invitation(&invitation),
+            url: format!(
+                "{}{}{token}",
+                self.0.cfg.public_base_url,
+                invite::CONSOLE_INVITE_PATH
+            ),
+        })
+    }
+
+    async fn revoke_invitation(
+        &self,
+        req: &Parts,
+        caller: &Arc<SessionRow>,
+        workspace: i64,
+        id: i64,
+    ) -> Result<(), BackendError> {
+        let ws = self.member_of(req, caller, workspace).await?;
+        ws.tenant(&self.0.db)
+            .revoke_invitation(ws.principal.role, id)
+            .await
+            .map_err(|e| match e {
+                InviteError::Accepted | InviteError::Revoked | InviteError::Expired => {
+                    BackendError::Rejected {
+                        status: 409,
+                        message: format!("cannot revoke: {e}"),
+                    }
+                }
+                e => from_api(&invite::api_error(&self.0, e)),
+            })?;
+        tracing::info!(invitation = id, "invitation revoked");
+        Ok(())
+    }
+
+    async fn invitation(
+        &self,
+        _req: &Parts,
+        _caller: &Arc<SessionRow>,
+        token: &str,
+    ) -> Result<InvitePreview, BackendError> {
+        let hash = invite_hash(token)?;
+        let p = self
+            .0
+            .db
+            .invitation_preview(&hash)
+            .await
+            .map_err(|e| from_api(&invite::api_error(&self.0, e)))?;
+        Ok(InvitePreview {
+            workspace_name: p.workspace_name,
+            role: p.role.as_str().to_owned(),
+            invited_by: p.invited_by,
+            expires_at: rfc3339(p.expires_at),
+        })
+    }
+
+    async fn accept_invitation(
+        &self,
+        _req: &Parts,
+        caller: &Arc<SessionRow>,
+        token: &str,
+    ) -> Result<Joined, BackendError> {
+        let hash = invite_hash(token)?;
+        let joined = self
+            .0
+            .db
+            .accept_invitation(&hash, caller.user_id)
+            .await
+            .map_err(|e| from_api(&invite::api_error(&self.0, e)))?;
+        self.0.auth.forget_role(&caller.member, joined.workspace_id);
+        tracing::info!(workspace = joined.workspace_id, role = %joined.role, "invitation accepted");
+        Ok(Joined {
+            workspace_id: joined.workspace_id,
+            workspace_name: joined.workspace_name,
+            role: joined.role.as_str().to_owned(),
         })
     }
 }

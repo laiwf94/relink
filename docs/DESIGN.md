@@ -417,6 +417,55 @@ change. A series of more than 96 points drops its per-point tooltips, so
 an hourly month stays a small page. Text from clicks (referrer hosts) is
 escaped in the SVG as in the rest of the page.
 
+#### Members
+
+`/console/members` lists the workspace's members by name with their role
+and the day they joined. Every member sees it. Next to each person the
+signed-in person's role manages (`Role::manages`: owners everyone, admins
+editors and viewers), it offers a role picker limited to the roles they may
+give and a Remove button. Next to the person themselves it offers Leave,
+except in their personal workspace.
+
+The changes are tenant queries in `src/members.rs`, shared by nothing else
+yet, because the API has no member routes. Each is one transaction. It
+locks the workspace row (`FOR NO KEY UPDATE`), locks and re-reads both the
+acting person's membership and the target's, and checks:
+
+- that the acting role manages the target's present role and, for a role
+  change, the new one (leaving needs no role);
+- that the target is not the owner of this personal workspace, where their
+  sign-ins are recorded;
+- that the target is not the workspace's last owner, if they are an owner.
+
+It then updates or deletes the row and appends `member.role` or
+`member.remove` to the audit chain, with the membership before and after.
+Reading the acting role inside the transaction, rather than using the one
+cached at authentication (30 s), means someone demoted a moment ago cannot
+act on the old role. The workspace lock means two owners demoting each
+other at once cannot leave the workspace without one. Giving someone the
+role they already have changes and records nothing. The instance that made
+the change forgets its cached copy of the target's role; other instances
+follow within the cache's 30 s. A member's API keys act with their role,
+read at authentication, so they narrow, widen or stop with the change,
+within the key cache's 30 s, and are not rewritten. Refusals are 403 for a
+role that does not manage the target, 404 for no such member and 409 for
+the last or personal owner, with the message shown above the page.
+
+Admins and owners also see the invitation form and the workspace's
+invitations, pending first, with Revoke on the pending ones whose role
+they manage. The form takes one field, read as an email address if it has
+an `@` and as a member name otherwise, a role they may give and a lifetime
+of 1 to 30 days. It goes through the same `CreateInvitation::validate` and
+`create_invitation` as `POST /v1/invitations`, so the same address checks,
+pending limit, role rules and audit entry apply. The link it shows, once,
+is the console's `/console/invites/rli_...` rather than the API's
+`/v1/invites/...`, so a browser gets a page and not JSON. That page shows
+the person invited, once signed in (the sign-in page brings them back),
+what accepting gives, with a Join button. Joining runs the API's
+`accept_invitation`, with the same check that they are the person invited,
+and makes the joined workspace the console's current one. Both invitation
+paths are logged with the token replaced by `{token}`.
+
 ### Audit log
 
 Every change made by a person or an operator is appended to an audit log
@@ -424,7 +473,8 @@ Every change made by a person or an operator is appended to an audit log
 an entry exists exactly when its change committed: a refused or rolled-back
 change leaves neither. That covers creating, changing and deleting links;
 creating, rotating and revoking keys; creating workspaces; creating,
-accepting and revoking invitations; signing in (the first sign-in creates
+accepting and revoking invitations; changing a member's role and removing
+a member (or leaving); signing in (the first sign-in creates
 the person) and signing out. Bookkeeping the server
 does on its own (click counts, leases, health results, the KV outbox) is
 not logged: nobody decided it, and it would bury the log.

@@ -149,6 +149,10 @@ pub enum Action {
     InvitationCreate,
     InvitationAccept,
     InvitationRevoke,
+    /// A member was given another role (src/members.rs).
+    MemberRole,
+    /// A member was removed, or left.
+    MemberRemove,
     DomainCreate,
     DomainVerify,
     DomainUpdate,
@@ -190,6 +194,8 @@ impl Action {
             Action::InvitationCreate => "invitation.create",
             Action::InvitationAccept => "invitation.accept",
             Action::InvitationRevoke => "invitation.revoke",
+            Action::MemberRole => "member.role",
+            Action::MemberRemove => "member.remove",
             Action::DomainCreate => "domain.create",
             Action::DomainVerify => "domain.verify",
             Action::DomainUpdate => "domain.update",
@@ -919,6 +925,8 @@ mod tests {
             Action::InvitationCreate,
             Action::InvitationAccept,
             Action::InvitationRevoke,
+            Action::MemberRole,
+            Action::MemberRemove,
             Action::DomainCreate,
             Action::DomainVerify,
             Action::DomainUpdate,
