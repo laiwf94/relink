@@ -124,6 +124,14 @@ impl Link {
         h
     }
 
+    /// The analytics dashboard for this link alone.
+    pub fn analytics_href(&self) -> String {
+        format!(
+            "/console/analytics?link={}",
+            query_escape(&crate::link_param(&self.key()))
+        )
+    }
+
     /// The first destination, which the list shows.
     pub fn first_url(&self) -> &str {
         self.destinations.first().map_or("", |d| d.url.as_str())

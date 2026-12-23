@@ -10,9 +10,10 @@ use axum::http::request::Parts;
 use chrono::{DateTime, SecondsFormat, Utc};
 use relink_console::{
     Backend, BackendError, ConsoleConfig, Destination, Expiry, Link, LinkInput, LinkKey, LinkPage,
-    LinkQuery, NewLinkInput, Person, Rule, Workspace,
+    LinkQuery, NewLinkInput, Person, Point, Rule, Share, Stats, StatsQuery, Workspace, link_param,
 };
 
+use crate::analytics::{self, Dimension};
 use crate::api::{
     self, ApiError, CreateLink, DEFAULT_PAGE, LinkView, ListQuery, PatchLink, decode_cursor,
     domain_param, encode_cursor,
@@ -409,6 +410,114 @@ impl Backend for ConsoleBackend {
         .map_err(|e| from_api(&e))?;
         Ok(console_link(&link, &self.0.cfg.public_base_url))
     }
+
+    /// The API's analytics, five times: the totals and series, the same
+    /// grouped by country, by device and by referrer (each with the
+    /// compared period's totals per group), and the compared period's own
+    /// series. Each is checked against the cost limit on its own. They
+    /// run one after another, so a dashboard holds one connection at a
+    /// time.
+    async fn stats(
+        &self,
+        req: &Parts,
+        caller: &Arc<SessionRow>,
+        workspace: i64,
+        q: &StatsQuery,
+    ) -> Result<Stats, BackendError> {
+        let ws = self
+            .workspace(req, caller, workspace, Scope::StatsRead)
+            .await?;
+        let app = &self.0;
+        let base = analytics::parse(
+            &stats_params(q),
+            Utc::now(),
+            app.cfg.click_hourly_retention_days,
+        )
+        .map_err(|m| from_api(&ApiError::invalid(m)))?;
+        let run = |q: analytics::Query| async move {
+            api::run_analytics(app, ws.id, &q)
+                .await
+                .map_err(|e| from_api(&e))
+        };
+        let main = run(base.clone()).await?;
+        let mut by = Vec::with_capacity(3);
+        for d in [Dimension::Country, Dimension::Device, Dimension::Referrer] {
+            let grouped = analytics::Query {
+                group_by: vec![d],
+                ..base.clone()
+            };
+            by.push(shares(&run(grouped).await?, d));
+        }
+        let previous_series = match base.previous {
+            None => None,
+            Some((from, to)) => {
+                let earlier = analytics::Query {
+                    from,
+                    to,
+                    compare: None,
+                    previous: None,
+                    ..base.clone()
+                };
+                Some(
+                    run(earlier)
+                        .await?
+                        .series
+                        .iter()
+                        .map(|p| p.clicks)
+                        .collect(),
+                )
+            }
+        };
+        let [countries, devices, referrers]: [Vec<Share>; 3] =
+            by.try_into().expect("three breakdowns");
+        Ok(Stats {
+            from: rfc3339(base.from),
+            to: rfc3339(base.to),
+            compared: base.previous.map(|(f, t)| (rfc3339(f), rfc3339(t))),
+            clicks: main.total.clicks,
+            visitors: main.total.visitors,
+            previous_clicks: main.total.previous.as_ref().map(|c| c.clicks),
+            previous_visitors: main.total.previous.as_ref().and_then(|c| c.visitors),
+            series: main
+                .series
+                .iter()
+                .map(|p| Point {
+                    t: rfc3339(p.t),
+                    clicks: p.clicks,
+                })
+                .collect(),
+            previous_series,
+            countries,
+            devices,
+            referrers,
+        })
+    }
+}
+
+/// The API's analytics query string for a dashboard.
+fn stats_params(q: &StatsQuery) -> analytics::Params {
+    analytics::Params {
+        from: Some(q.from.to_string()),
+        to: Some(q.to.to_string()),
+        granularity: Some(q.granularity.as_str().to_owned()),
+        link: q.link.as_ref().map(link_param),
+        limit: Some(q.top),
+        compare: q.compare.map(|c| c.as_str().to_owned()),
+        include_bots: Some(q.include_bots.to_string()),
+        ..analytics::Params::default()
+    }
+}
+
+/// A breakdown's groups as the console shows them.
+fn shares(r: &analytics::Report, by: Dimension) -> Vec<Share> {
+    r.groups
+        .iter()
+        .map(|g| Share {
+            key: g.key.get(&by).cloned().unwrap_or_default(),
+            clicks: g.clicks,
+            previous: g.previous.as_ref().map(|c| c.clicks),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -494,6 +603,43 @@ mod tests {
             tags: vec!["a".into()],
             folder: None,
         }
+    }
+
+    #[test]
+    fn dashboards_become_the_apis_query() {
+        let q = StatsQuery {
+            from: "2026-12-01".parse().unwrap(),
+            to: "2026-12-07".parse().unwrap(),
+            granularity: relink_console::Granularity::Week,
+            compare: Some(relink_console::Compare::Year),
+            link: Some(LinkKey {
+                code: "a".into(),
+                domain: Some("go.example.com".into()),
+            }),
+            include_bots: true,
+            top: 10,
+        };
+        let p = stats_params(&q);
+        assert_eq!(p.from.as_deref(), Some("2026-12-01"));
+        assert_eq!(p.to.as_deref(), Some("2026-12-07"));
+        assert_eq!(p.granularity.as_deref(), Some("week"));
+        assert_eq!(p.link.as_deref(), Some("go.example.com/a"));
+        assert_eq!(p.limit, Some(10));
+        assert_eq!(p.compare.as_deref(), Some("year"));
+        assert_eq!(p.include_bots.as_deref(), Some("true"));
+        assert!(p.group_by.is_none() && p.country.is_none());
+        let now = "2026-12-23T00:00:00Z".parse().unwrap();
+        let parsed = analytics::parse(&p, now, 92).unwrap();
+        assert_eq!(parsed.links.len(), 1);
+        assert!(parsed.include_bots);
+        let plain = stats_params(&StatsQuery {
+            compare: None,
+            link: None,
+            include_bots: false,
+            ..q
+        });
+        assert!(plain.compare.is_none() && plain.link.is_none());
+        assert_eq!(plain.include_bots.as_deref(), Some("false"));
     }
 
     #[test]

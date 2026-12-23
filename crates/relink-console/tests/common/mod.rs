@@ -14,7 +14,8 @@ use axum::http::request::Parts;
 use axum::http::{Method, Request, StatusCode, header};
 pub use relink_console::{
     Backend, BackendError, CONTENT_SECURITY_POLICY, ConsoleConfig, Destination, Expiry, Link,
-    LinkInput, LinkKey, LinkPage, LinkQuery, NewLinkInput, Person, Rule, Workspace, router,
+    LinkInput, LinkKey, LinkPage, LinkQuery, NewLinkInput, Person, Point, Rule, Share, Stats,
+    StatsQuery, Workspace, router,
 };
 use tower::ServiceExt;
 
@@ -39,6 +40,12 @@ pub struct Fake {
     pub queries: Mutex<Vec<LinkQuery>>,
     /// Every settings change the pages sent.
     pub updates: Mutex<Vec<LinkInput>>,
+    /// Every dashboard query the pages made.
+    pub stats_queries: Mutex<Vec<StatsQuery>>,
+    /// Answered by the stats call instead of [`sample`], when set.
+    pub stats: Mutex<Option<Stats>>,
+    /// Answered by the stats call, when set.
+    pub fail_stats: Mutex<Option<BackendError>>,
 }
 
 /// The page size of the fake's list.
@@ -347,6 +354,75 @@ impl Backend for Fake {
             l.rules = rules.to_vec();
             l.version += 1;
         })
+    }
+
+    async fn stats(
+        &self,
+        _req: &Parts,
+        caller: &String,
+        workspace: i64,
+        q: &StatsQuery,
+    ) -> Result<Stats, BackendError> {
+        self.role(caller, workspace)?;
+        self.stats_queries.lock().unwrap().push(q.clone());
+        if let Some(k) = &q.link {
+            let known = self
+                .links
+                .lock()
+                .unwrap()
+                .get(&workspace)
+                .is_some_and(|v| v.iter().any(|l| l.code == k.code && l.domain == k.domain));
+            if !known {
+                return Err(rejected(400, &format!("link: no link {}", k.code)));
+            }
+        }
+        if let Some(e) = self.fail_stats.lock().unwrap().clone() {
+            return Err(e);
+        }
+        Ok(self
+            .stats
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| sample(q)))
+    }
+}
+
+/// What the fake answers without canned stats: a day per point, one more
+/// click each day, and fixed breakdowns.
+pub fn sample(q: &StatsQuery) -> Stats {
+    let days = (q.to - q.from).num_days() + 1;
+    let series: Vec<Point> = (0..days)
+        .map(|i| Point {
+            t: format!("{}T00:00:00Z", q.from + chrono::Duration::days(i)),
+            clicks: i + 1,
+        })
+        .collect();
+    let clicks = series.iter().map(|p| p.clicks).sum();
+    let cmp = q.compare.is_some();
+    let share = |key: &str, clicks: i64| Share {
+        key: key.into(),
+        clicks,
+        previous: cmp.then_some(clicks / 2),
+    };
+    Stats {
+        from: format!("{}T00:00:00Z", q.from),
+        to: format!("{}T00:00:00Z", q.to + chrono::Duration::days(1)),
+        compared: cmp.then(|| {
+            (
+                format!("{}T00:00:00Z", q.from - chrono::Duration::days(days)),
+                format!("{}T00:00:00Z", q.from),
+            )
+        }),
+        clicks,
+        visitors: q.link.is_some().then_some(3),
+        previous_clicks: cmp.then_some(clicks / 2),
+        previous_visitors: (cmp && q.link.is_some()).then_some(2),
+        previous_series: cmp.then(|| series.iter().map(|p| p.clicks / 2).collect()),
+        series,
+        countries: vec![share("US", clicks - 1), share("XX", 1)],
+        devices: vec![share("desktop", clicks)],
+        referrers: vec![share("(direct)", clicks - 1), share("<evil>.example", 1)],
     }
 }
 

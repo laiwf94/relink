@@ -476,6 +476,7 @@ $ curl -s localhost:8080/v1/domains/go.example.com -H "Authorization: Bearer $KE
 | `POST /v1/auth/logout` | Sign out (with `X-CSRF-Token`). |
 | `GET /console/` | The web console: sign in with the provider, see your workspaces and your role in each, switch between them and sign out. Server-rendered HTML with no script. |
 | `GET /console/links` | The console's links: list, search by code or URL, filter by tag and folder, create, change settings, edit targeting rules (in a form or as JSON) and download QR codes as SVG or PNG. Every change goes through the API's checks with your role in the workspace, and a form from an older version of a link is refused rather than undoing someone else's change. |
+| `GET /console/analytics` | The console's dashboards: clicks over a chosen period as a server-drawn SVG time series, and the top countries, devices and referrers, for the workspace or one link, compared with the period before or a year earlier, each with the same numbers in a table. Answered by the API's analytics with your `stats:read` role. |
 | `POST /v1/invitations` | Invite by `email` or `member` with a `role` and optional `expires_in`; answers with the one-time `url`, shown only then. Signed-in admins and owners only. |
 | `GET /v1/invitations` | The workspace's invitations, pending first. |
 | `DELETE /v1/invitations/{id}` | Revoke a pending invitation. |

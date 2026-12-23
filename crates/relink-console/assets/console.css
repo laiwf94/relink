@@ -51,7 +51,7 @@ code { font-family: ui-monospace, monospace; }
 .field { display: grid; gap: .25rem; }
 .field label, legend { font-weight: 600; }
 .hint { font-size: .875rem; color: var(--muted); }
-input[type="text"], input[type="search"], input[type="url"], input[type="number"], input[type="datetime-local"], input[type="time"], select, textarea {
+input[type="text"], input[type="search"], input[type="url"], input[type="number"], input[type="datetime-local"], input[type="date"], input[type="time"], select, textarea {
   font: inherit; min-height: 2.75rem; padding: .375rem .5rem; color: var(--fg); background: var(--bg);
   border: 1px solid var(--line); border-radius: .25rem;
 }
@@ -69,3 +69,29 @@ fieldset legend { padding: 0 .25rem; }
 .inline { display: flex; flex-wrap: wrap; gap: 1rem; align-items: flex-end; }
 .row-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
 button.secondary { background: transparent; color: var(--accent); }
+/* Analytics. Chart marks are coloured here so they follow the scheme; the
+   compared period is dashed as well as a second colour (WCAG 1.4.1). */
+.presets { display: flex; flex-wrap: wrap; gap: .5rem 1.5rem; margin: 0 0 1.5rem; padding: 0; list-style: none; }
+.presets a[aria-current="true"] { font-weight: 700; }
+.figures { display: flex; flex-wrap: wrap; gap: 1rem 3rem; margin: 1rem 0 1.5rem; }
+.figures dt { color: var(--muted); }
+.figures dd { margin: 0; }
+.figures .big { font-size: 2rem; font-weight: 700; line-height: 1.2; }
+.plot { margin: 0 0 1rem; }
+.chart { display: block; width: 100%; height: auto; }
+.chart text { font-size: 12px; fill: var(--muted); }
+.chart .label, .chart .value { fill: var(--fg); }
+.chart .grid { stroke: var(--line); stroke-width: 1; stroke-opacity: .5; }
+.chart .cur { fill: none; stroke: var(--accent); stroke-width: 2.5; stroke-linejoin: round; }
+.chart .area { fill: var(--accent); fill-opacity: .12; stroke: none; }
+.chart .prev { fill: none; stroke: var(--fg); stroke-width: 1.5; stroke-dasharray: 6 4; }
+.chart .dot { fill: var(--accent); }
+.chart .bar { fill: var(--accent); }
+.chart .prev-bar { fill: none; stroke: var(--fg); stroke-width: 1; stroke-dasharray: 4 3; }
+.legend { display: flex; align-items: center; gap: .5rem; color: var(--muted); }
+.legend .key { display: inline-block; width: 2rem; height: 0; border-top: 3px solid var(--accent); }
+.legend .key.prev { border-top: 2px dashed var(--fg); margin-left: 1rem; }
+td.num { text-align: right; font-variant-numeric: tabular-nums; }
+details { margin-bottom: 1.5rem; }
+summary { cursor: pointer; min-height: 2.75rem; display: flex; align-items: center; color: var(--accent); }
+summary:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }

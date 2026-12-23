@@ -1596,22 +1596,34 @@ pub async fn analytics(
 ) -> Result<Response, ApiError> {
     let q = analytics::parse(&p, Utc::now(), app.cfg.click_hourly_retention_days)
         .map_err(ApiError::invalid)?;
+    let report = run_analytics(&app, ws.id, &q).await?;
+    Ok(json(
+        StatusCode::OK,
+        &AnalyticsView {
+            from: q.from,
+            to: q.to,
+            granularity: q.granularity,
+            group_by: &q.group_by,
+            compare: q.previous.map(|(from, to)| Period { from, to }),
+            report,
+        },
+    ))
+}
+
+/// Answers a checked analytics query for workspace `workspace_id` within
+/// the cost limit, counting it in the metrics: the API's
+/// `GET /v1/analytics` and the console's dashboard.
+pub async fn run_analytics(
+    app: &App,
+    workspace_id: i64,
+    q: &analytics::Query,
+) -> Result<analytics::Report, ApiError> {
     let max_rows = app.cfg.analytics_max_rows;
-    match analytics::run(&app.db, ws.id, &q, max_rows).await {
+    match analytics::run(&app.db, workspace_id, q, max_rows).await {
         Ok(report) => {
             app.metrics.analytics_queries.inc();
             app.metrics.analytics_rows.add(report.rows_scanned);
-            Ok(json(
-                StatusCode::OK,
-                &AnalyticsView {
-                    from: q.from,
-                    to: q.to,
-                    granularity: q.granularity,
-                    group_by: &q.group_by,
-                    compare: q.previous.map(|(from, to)| Period { from, to }),
-                    report,
-                },
-            ))
+            Ok(report)
         }
         Err(analytics::QueryError::TooExpensive { max_rows }) => {
             app.metrics.analytics_refused.inc();

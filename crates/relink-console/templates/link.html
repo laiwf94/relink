@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% block content %}
-<p><a href="/console/links">Back to links</a></p>
+<p class="row-actions"><a href="/console/links">Back to links</a> <a href="{{ link.analytics_href() }}">Analytics for this link</a></p>
 {%- if let Some(n) = notice %}
 <p class="notice" role="status">{{ n }}</p>
 {%- endif %}

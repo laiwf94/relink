@@ -379,6 +379,44 @@ on its own domain, as SVG in the page and as an SVG or PNG download at a
 chosen error-correction level. It is sent with `no-store` and, being a
 document when opened on its own, a sandboxing content security policy.
 
+#### Dashboards
+
+`/console/analytics` shows a period's clicks as a time series and the top
+ten countries, devices and referrers, for the whole workspace or for one
+link (`link=code` or `link=host/code`; each link's page links to its own).
+The form is a GET, so a dashboard is a URL that can be bookmarked or sent
+to someone else in the workspace. It takes a first and last day (UTC, both
+included; the last 30 days by default, with links to the last 7, 30 and 90
+days and 12 months), hours, days, weeks or months (automatically hours for
+up to two days, days up to 92 and weeks beyond), a comparison with the
+period just before or the same dates a year earlier, and whether bots
+count.
+
+`src/console.rs` answers with the API's analytics, not a query of its own:
+the form becomes `GET /v1/analytics` parameters, checked by the same
+`analytics::parse` (period, points, hourly retention) and run by the same
+`api::run_analytics` (cost limit, metrics) with the person's `stats:read`
+in the workspace, so a viewer sees dashboards and a refusal reads as the
+API's would. A dashboard is five queries, run one after another so a page
+holds one connection at a time: the totals and series, the same grouped by
+country, by device and by referrer (each group with the compared period's
+clicks), and the compared period's own series, which is drawn point for
+point under the current one.
+
+Charts are SVG drawn on the server (`relink-console`'s `chart` module) and
+put inline in the page, so they need no script, no image requests and no
+charting library: a few kilobytes of markup per chart. They carry no
+colours or inline styles of their own; every mark has a class the
+stylesheet colours, so charts follow the light or dark scheme, and the
+compared period is dashed as well as a second colour so it does not depend
+on colour alone. Each chart is an image with a title and a description
+that sums it up (total, peak, the compared total) for screen readers, and
+the same numbers follow it in a table: the series in a disclosure, each
+breakdown with its share and, when comparing, the earlier clicks and the
+change. A series of more than 96 points drops its per-point tooltips, so
+an hourly month stays a small page. Text from clicks (referrer hosts) is
+escaped in the SVG as in the rest of the page.
+
 ### Audit log
 
 Every change made by a person or an operator is appended to an audit log

@@ -32,9 +32,14 @@ use axum::routing::{get, post};
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
 
+pub mod chart;
+mod dashboard;
 mod links;
 mod rules;
 
+pub use dashboard::{
+    Compare, Granularity, Point, Share, Stats, StatsQuery, link_param, parse_link,
+};
 pub use links::{
     Destination, Expiry, Link, LinkInput, LinkKey, LinkPage, LinkQuery, NewLinkInput,
     parse_destinations, parse_expiry,
@@ -196,6 +201,18 @@ pub trait Backend: Send + Sync + 'static {
         rules: &[Rule],
         version: i32,
     ) -> impl Future<Output = Result<Link, BackendError>> + Send;
+
+    /// Clicks over the period `q` names, as a series and by country,
+    /// device and referrer, answered as the API's `GET /v1/analytics`
+    /// answers (`stats:read`, its limits on period and cost). A link the
+    /// workspace does not have is a refusal.
+    fn stats(
+        &self,
+        req: &Parts,
+        caller: &Self::Caller,
+        workspace: i64,
+        q: &StatsQuery,
+    ) -> impl Future<Output = Result<Stats, BackendError>> + Send;
 }
 
 /// How the origin is set up, as far as the console's pages are concerned.
@@ -233,6 +250,7 @@ pub fn router<B: Backend>(backend: Arc<B>, cfg: ConsoleConfig) -> Router {
             get(rules::show::<B>).post(rules::save::<B>),
         )
         .route("/links/{code}/qr", get(links::qr::<B>))
+        .route("/analytics", get(dashboard::show::<B>))
         .route("/assets/console.css", get(stylesheet))
         .fallback(not_found)
         .with_state(Arc::new(Console { backend, cfg }))
@@ -243,7 +261,8 @@ pub fn router<B: Backend>(backend: Arc<B>, cfg: ConsoleConfig) -> Router {
 /// What the page frame shows about the person: their name, the workspace
 /// the page is about, and the token for the sign-out form.
 struct Chrome {
-    /// The navigation entry the page is under: `overview` or `links`.
+    /// The navigation entry the page is under: `overview`, `links` or
+    /// `analytics`.
     section: &'static str,
     member: String,
     display_name: Option<String>,

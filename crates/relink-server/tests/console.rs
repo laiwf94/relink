@@ -477,3 +477,199 @@ async fn console_link_pages_go_through_the_apis_checks() {
     assert_eq!(status, 404);
     h.shutdown().await;
 }
+
+/// One rollup row: days before today, hour, country, device, referrer,
+/// clicks. Written to click_hourly and summed per day into click_daily, as
+/// the rollup job writes them.
+type Rollup = (i64, u32, &'static str, &'static str, &'static str, i64);
+
+async fn insert_rollups(h: &Harness, link: i64, workspace: i64, rows: &[Rollup]) {
+    let today = chrono::Utc::now().date_naive();
+    for (days_ago, hour, country, device, referrer, clicks) in rows {
+        let at = (today - chrono::Duration::days(*days_ago))
+            .and_hms_opt(*hour, 0, 0)
+            .unwrap()
+            .and_utc();
+        sqlx::query(
+            "INSERT INTO click_hourly (link_id, workspace_id, hour, country, device, referrer_host, clicks)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(link)
+        .bind(workspace)
+        .bind(at)
+        .bind(country)
+        .bind(device)
+        .bind(referrer)
+        .bind(clicks)
+        .execute(h.store.pool())
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO click_daily (link_id, day, country, device, referrer_host, clicks)
+         SELECT link_id, (hour AT TIME ZONE 'UTC')::date, country, device, referrer_host, sum(clicks)
+           FROM click_hourly WHERE link_id = $1 GROUP BY 1, 2, 3, 4, 5",
+    )
+    .bind(link)
+    .execute(h.store.pool())
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn console_dashboard_matches_the_analytics_api() {
+    let idp = Idp::start().await;
+    let Some(mut h) = start(&idp, &[("RELINK_CLICK_HOURLY_RETENTION_DAYS", "30")]).await else {
+        return;
+    };
+    let session = sign_in(&h, &idp, grace()).await;
+    // Grace only views alice's workspace: stats:read is enough.
+    let team = h.store.personal_workspace("alice").await.unwrap();
+    sqlx::query(
+        "INSERT INTO workspace_members (workspace_id, member, role) VALUES ($1, 'grace', 'viewer')",
+    )
+    .bind(team)
+    .execute(h.store.pool())
+    .await
+    .unwrap();
+    let jar = format!("relink_session={session}; relink_console_ws={team}");
+    h.create(json!({"url": "https://example.com/", "alias": "dash"}))
+        .await;
+    h.create(json!({"url": "https://example.com/", "alias": "other"}))
+        .await;
+    let ids: Vec<(i64, String)> =
+        sqlx::query_as("SELECT id, code FROM links WHERE code IN ('dash', 'other') ORDER BY code")
+            .fetch_all(h.store.pool())
+            .await
+            .unwrap();
+    let (dash, other) = (ids[0].0, ids[1].0);
+    insert_rollups(
+        &h,
+        dash,
+        team,
+        &[
+            // This week.
+            (2, 10, "US", "desktop", "news.example", 5),
+            (1, 11, "DE", "mobile", "(direct)", 3),
+            (1, 12, "XX", "bot", "(direct)", 50),
+            // The week before.
+            (9, 10, "US", "desktop", "(direct)", 4),
+        ],
+    )
+    .await;
+    insert_rollups(&h, other, team, &[(0, 9, "FR", "tablet", "(direct)", 2)]).await;
+
+    let today = chrono::Utc::now().date_naive();
+    let from = today - chrono::Duration::days(6);
+    let query = format!("from={from}&to={today}&granularity=day&compare=previous");
+
+    // One link: bots left out, compared with the week before.
+    let (status, _, html) = page(
+        &h,
+        &format!("/console/analytics?{query}&link=dash"),
+        Some(&jar),
+    )
+    .await;
+    assert_eq!(status, 200, "{html}");
+    let (status, api) = h
+        .api(
+            reqwest::Method::GET,
+            &format!("/v1/analytics?{query}&link=dash"),
+            &h.alice,
+            None,
+        )
+        .await;
+    assert_eq!(status, 200, "{api}");
+    assert_eq!(api["total"]["clicks"], 8);
+    assert_eq!(api["total"]["previous"]["clicks"], 4);
+    assert!(
+        html.contains("<dt>Clicks</dt>\n    <dd class=\"big\">8</dd>\n    <dd>+100.0% from 4</dd>"),
+        "{html}"
+    );
+    assert!(html.contains(&format!(
+        "Clicks on <a href=\"/console/links/dash\">dash</a>, {from} to {today}, compared with"
+    )));
+    // The series, its comparison and its table agree with the API's.
+    for (i, p) in api["series"].as_array().unwrap().iter().enumerate() {
+        let day = &p["t"].as_str().unwrap()[..10];
+        let clicks = p["clicks"].as_i64().unwrap();
+        // The week before had its clicks nine days ago, its fifth day.
+        let before = if i == 4 { 4 } else { 0 };
+        assert!(
+            html.contains(&format!(
+                "<tr><th scope=\"row\">{day}</th><td class=\"num\">{clicks}</td><td class=\"num\">{before}</td></tr>"
+            )),
+            "{day}: {html}"
+        );
+    }
+    assert!(html.contains("<path class=\"prev\""));
+    // The breakdowns, each with the compared week's clicks.
+    assert!(html.contains(
+        "<th scope=\"row\" class=\"url\">US</th><td class=\"num\">5</td><td class=\"num\">62.5%</td>\
+         <td class=\"num\">4</td><td class=\"num\">+25.0%</td>"
+    ));
+    assert!(html.contains(
+        "<th scope=\"row\" class=\"url\">DE</th><td class=\"num\">3</td><td class=\"num\">37.5%</td>\
+         <td class=\"num\">0</td><td class=\"num\">new</td>"
+    ));
+    assert!(html.contains("<th scope=\"row\" class=\"url\">desktop</th><td class=\"num\">5</td>"));
+    assert!(
+        html.contains("<th scope=\"row\" class=\"url\">news.example</th><td class=\"num\">5</td>")
+    );
+    assert!(!html.contains(">bot<"), "bots are left out");
+
+    // With bots, and for every link: the unknown country is named.
+    let (status, _, html) = page(
+        &h,
+        &format!("/console/analytics?{query}&bots=on"),
+        Some(&jar),
+    )
+    .await;
+    assert_eq!(status, 200, "{html}");
+    assert!(html.contains("<dd class=\"big\">60</dd>"), "{html}");
+    assert!(html.contains("<th scope=\"row\" class=\"url\">Unknown</th><td class=\"num\">50</td>"));
+    assert!(html.contains("<th scope=\"row\" class=\"url\">bot</th>"));
+    assert!(html.contains("<th scope=\"row\" class=\"url\">FR</th><td class=\"num\">2</td>"));
+
+    // The API's refusals are shown above the form.
+    let (status, _, html) = page(&h, "/console/analytics?link=nope", Some(&jar)).await;
+    assert_eq!(status, 404, "{html}");
+    assert!(html.contains("no link nope in this workspace"), "{html}");
+    let old = today - chrono::Duration::days(40);
+    let (status, _, html) = page(
+        &h,
+        &format!("/console/analytics?from={old}&to={old}"),
+        Some(&jar),
+    )
+    .await;
+    assert_eq!(status, 400, "{html}");
+    assert!(
+        html.contains("hourly analytics are kept for 30 days"),
+        "{html}"
+    );
+    // The same day by the day reads the daily rollups.
+    let (status, _, html) = page(
+        &h,
+        &format!("/console/analytics?from={old}&to={old}&granularity=day"),
+        Some(&jar),
+    )
+    .await;
+    assert_eq!(status, 200, "{html}");
+    assert!(html.contains("<dd class=\"big\">0</dd>"));
+
+    // Someone who is not a member gets no dashboard for the workspace.
+    let bob = h.store.personal_workspace("bob").await.unwrap();
+    let (_, _, html) = page(
+        &h,
+        "/console/analytics",
+        Some(&format!(
+            "relink_session={session}; relink_console_ws={bob}"
+        )),
+    )
+    .await;
+    assert!(
+        html.contains("Workspace <strong>grace</strong>"),
+        "falls back to her own"
+    );
+    h.shutdown().await;
+}

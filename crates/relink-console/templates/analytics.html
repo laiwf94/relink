@@ -1,0 +1,110 @@
+{% extends "base.html" %}
+{% block content %}
+<form method="get" action="/console/analytics" class="filters" aria-label="Period">
+  <div class="field">
+    <label for="from">From</label>
+    <input id="from" name="from" type="date" value="{{ from }}" required>
+  </div>
+  <div class="field">
+    <label for="to">To</label>
+    <input id="to" name="to" type="date" value="{{ to }}" required aria-describedby="to-hint">
+    <span id="to-hint" class="hint">Included; days are in UTC</span>
+  </div>
+  <div class="field">
+    <label for="granularity">Show by</label>
+    <select id="granularity" name="granularity">
+      {%- for (v, name) in [("auto", "Automatic"), ("hour", "Hours"), ("day", "Days"), ("week", "Weeks"), ("month", "Months")] %}
+      <option value="{{ v }}"{% if granularity == *v %} selected{% endif %}>{{ name }}</option>
+      {%- endfor %}
+    </select>
+  </div>
+  <div class="field">
+    <label for="compare">Compare with</label>
+    <select id="compare" name="compare">
+      {%- for (v, name) in [("none", "Nothing"), ("previous", "The period before"), ("year", "A year earlier")] %}
+      <option value="{{ v }}"{% if compare == *v %} selected{% endif %}>{{ name }}</option>
+      {%- endfor %}
+    </select>
+  </div>
+  <div class="field">
+    <label for="link">Link</label>
+    <input id="link" name="link" type="text" value="{{ link }}" aria-describedby="link-hint">
+    <span id="link-hint" class="hint">A code, or domain/code; empty for every link</span>
+  </div>
+  <label class="check"><input type="checkbox" name="bots"{% if bots %} checked{% endif %}> Include bots</label>
+  <div class="actions">
+    <button type="submit">Show</button>
+  </div>
+</form>
+<nav aria-label="Ready-made periods">
+  <ul class="presets">
+    {%- for p in presets %}
+    <li><a href="{{ p.href }}"{% if p.current %} aria-current="true"{% endif %}>{{ p.name }}</a></li>
+    {%- endfor %}
+  </ul>
+</nav>
+{%- if let Some(e) = error %}
+<p class="error" role="alert">{{ e }}</p>
+{%- endif %}
+{%- if let Some(r) = report %}
+<p role="status">
+  {%- if let Some((name, href)) = r.link %}Clicks on <a href="{{ href }}">{{ name }}</a>{% else %}Clicks on every link{% endif %}, {{ r.period }}
+  {%- if let Some(c) = r.compared %}, compared with {{ c }}{% endif %}.
+</p>
+<dl class="figures">
+  {%- for f in r.figures %}
+  <div>
+    <dt>{{ f.name }}</dt>
+    <dd class="big">{{ f.value }}</dd>
+    {%- if let Some(p) = f.previous %}
+    <dd>{% if let Some(ch) = f.change %}{{ ch }}{% endif %} from {{ p }}</dd>
+    {%- endif %}
+  </div>
+  {%- endfor %}
+</dl>
+<section aria-labelledby="series-h">
+<h2 id="series-h">{{ r.series_title }}</h2>
+{%- if r.compared.is_some() %}
+<p class="legend"><span class="key cur"></span> This period <span class="key prev"></span> Compared period (dashed)</p>
+{%- endif %}
+<figure class="plot">
+{{ r.series_svg|safe }}
+</figure>
+<details>
+<summary>{{ r.series_title }} as a table</summary>
+<table>
+<caption>{{ r.series_title }}</caption>
+<thead><tr><th scope="col">Period</th><th scope="col">Clicks</th>{% if r.compared.is_some() %}<th scope="col">Compared</th>{% endif %}</tr></thead>
+<tbody>
+{%- for row in r.series_rows %}
+<tr><th scope="row">{{ row.label }}</th><td class="num">{{ row.clicks }}</td>{% if let Some(p) = row.previous %}<td class="num">{{ p }}</td>{% endif %}</tr>
+{%- endfor %}
+</tbody>
+</table>
+</details>
+</section>
+<div class="split">
+{%- for b in r.breakdowns %}
+<section aria-labelledby="{{ b.id }}-h">
+<h2 id="{{ b.id }}-h">{{ b.title }}</h2>
+<figure class="plot">
+{{ b.svg|safe }}
+</figure>
+{%- if !b.rows.is_empty() %}
+<table>
+<caption>Top {{ b.title|lower }} by clicks</caption>
+<thead><tr><th scope="col">{{ b.noun }}</th><th scope="col">Clicks</th><th scope="col">Share</th>{% if r.compared.is_some() %}<th scope="col">Before</th><th scope="col">Change</th>{% endif %}</tr></thead>
+<tbody>
+{%- for row in b.rows %}
+<tr><th scope="row" class="url">{{ row.label }}</th><td class="num">{{ row.clicks }}</td><td class="num">{{ row.share }}</td>
+{%- if let Some(p) = row.previous %}<td class="num">{{ p }}</td>{% endif %}
+{%- if let Some(ch) = row.change %}<td class="num">{{ ch }}</td>{% endif %}</tr>
+{%- endfor %}
+</tbody>
+</table>
+{%- endif %}
+</section>
+{%- endfor %}
+</div>
+{%- endif %}
+{% endblock %}
