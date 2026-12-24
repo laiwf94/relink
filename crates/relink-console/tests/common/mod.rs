@@ -19,6 +19,7 @@ pub use relink_console::{
     LinkQuery, Member, NewInvitation, NewLinkInput, Person, Point, Rule, Share, Stats, StatsQuery,
     Workspace, manages, router,
 };
+pub use relink_console::{Certificate, CustomDomain};
 use tower::ServiceExt;
 
 pub const TOKEN: &str = "rls_good";
@@ -56,6 +57,11 @@ pub struct Fake {
     pub tokens: Mutex<HashMap<String, (i64, i64)>>,
     /// Active keys by workspace, oldest first.
     pub keys: Mutex<HashMap<i64, Vec<ApiKey>>>,
+    /// Custom domains by workspace, by hostname, verified or not. The
+    /// verified ones are offered for new links, besides `domains`.
+    pub custom: Mutex<HashMap<i64, Vec<CustomDomain>>>,
+    /// The TXT records a domain check finds, by hostname.
+    pub txt: Mutex<HashMap<String, String>>,
 }
 
 /// The workspace 11 that ada edits in, owned by lin with an admin and a
@@ -114,6 +120,19 @@ impl Fake {
         let role = self.role(token, workspace)?;
         let mut all = self.members.lock().unwrap();
         f(&role, all.entry(workspace).or_default())
+    }
+
+    /// Managing domains is for admins and owners, as the origin says.
+    fn domain_admin(&self, token: &str, workspace: i64) -> Result<(), BackendError> {
+        let role = self.role(token, workspace)?;
+        if manages(&role, "editor") {
+            Ok(())
+        } else {
+            Err(rejected(
+                403,
+                &format!("managing domains needs the admin or owner role; this member is {role}"),
+            ))
+        }
     }
 
     fn writer(&self, token: &str, workspace: i64) -> Result<(), BackendError> {
@@ -319,13 +338,22 @@ impl Backend for Fake {
         workspace: i64,
     ) -> Result<Vec<String>, BackendError> {
         self.role(caller, workspace)?;
-        Ok(self
+        let mut hosts = self
             .domains
             .lock()
             .unwrap()
             .get(&workspace)
             .cloned()
-            .unwrap_or_default())
+            .unwrap_or_default();
+        if let Some(custom) = self.custom.lock().unwrap().get(&workspace) {
+            hosts.extend(
+                custom
+                    .iter()
+                    .filter(|d| d.verified_at.is_some())
+                    .map(|d| d.hostname.clone()),
+            );
+        }
+        Ok(hosts)
     }
 
     async fn create_link(
@@ -678,6 +706,122 @@ impl Backend for Fake {
         Ok(())
     }
 
+    async fn custom_domains(
+        &self,
+        _req: &Parts,
+        caller: &String,
+        workspace: i64,
+    ) -> Result<Vec<CustomDomain>, BackendError> {
+        self.role(caller, workspace)?;
+        Ok(self
+            .custom
+            .lock()
+            .unwrap()
+            .get(&workspace)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn add_domain(
+        &self,
+        _req: &Parts,
+        caller: &String,
+        workspace: i64,
+        hostname: &str,
+    ) -> Result<CustomDomain, BackendError> {
+        self.domain_admin(caller, workspace)?;
+        let host = hostname.to_ascii_lowercase();
+        if !host.contains('.') || host.contains(' ') {
+            return Err(rejected(
+                400,
+                "hostname must be labels of letters, digits and hyphens",
+            ));
+        }
+        let mut all = self.custom.lock().unwrap();
+        let list = all.entry(workspace).or_default();
+        if list.iter().any(|d| d.hostname == host) {
+            return Err(rejected(
+                409,
+                &format!("this workspace already has the domain {host}"),
+            ));
+        }
+        let d = custom_domain(&host, &self.me(caller));
+        list.push(d.clone());
+        list.sort_by(|a, b| a.hostname.cmp(&b.hostname));
+        Ok(d)
+    }
+
+    async fn verify_domain(
+        &self,
+        _req: &Parts,
+        caller: &String,
+        workspace: i64,
+        hostname: &str,
+    ) -> Result<CustomDomain, BackendError> {
+        self.domain_admin(caller, workspace)?;
+        let found = self.txt.lock().unwrap().get(hostname).cloned();
+        let mut all = self.custom.lock().unwrap();
+        let d = all
+            .entry(workspace)
+            .or_default()
+            .iter_mut()
+            .find(|d| d.hostname == hostname)
+            .ok_or_else(|| rejected(404, &format!("no domain {hostname} in this workspace")))?;
+        if d.verified_at.is_some() {
+            return Ok(d.clone());
+        }
+        d.checked_at = Some("2026-12-24T03:00:00Z".into());
+        if found.as_deref() == Some(d.record_value.as_str()) {
+            d.verified_at = d.checked_at.clone();
+            d.check_error = None;
+            d.certificate = Some(Certificate {
+                status: "pending".into(),
+                not_after: None,
+                renew_at: None,
+                error: None,
+                next_attempt_at: None,
+            });
+        } else {
+            d.check_error = Some(match found {
+                None => "no TXT record found".into(),
+                Some(_) => {
+                    "a relink-domain-verification= record was found, but with another token".into()
+                }
+            });
+        }
+        Ok(d.clone())
+    }
+
+    async fn delete_domain(
+        &self,
+        _req: &Parts,
+        caller: &String,
+        workspace: i64,
+        hostname: &str,
+    ) -> Result<(), BackendError> {
+        self.domain_admin(caller, workspace)?;
+        let in_use = self
+            .links
+            .lock()
+            .unwrap()
+            .get(&workspace)
+            .is_some_and(|v| v.iter().any(|l| l.domain.as_deref() == Some(hostname)));
+        if in_use {
+            return Err(rejected(
+                409,
+                &format!("{hostname} still has links; delete them before the domain"),
+            ));
+        }
+        let mut all = self.custom.lock().unwrap();
+        let list = all.entry(workspace).or_default();
+        let i = list
+            .iter()
+            .position(|d| d.hostname == hostname)
+            .ok_or_else(|| rejected(404, &format!("no domain {hostname} in this workspace")))?;
+        list.remove(i);
+        Ok(())
+    }
+
     async fn invitation(
         &self,
         _req: &Parts,
@@ -751,6 +895,22 @@ impl Backend for Fake {
             workspace_name: preview.workspace_name,
             role: preview.role,
         })
+    }
+}
+
+/// A domain as the fake adds it: unverified, never checked.
+pub fn custom_domain(host: &str, by: &str) -> CustomDomain {
+    CustomDomain {
+        hostname: host.into(),
+        verified_at: None,
+        record_name: format!("_relink-challenge.{host}"),
+        record_value: format!("relink-domain-verification=tok-{host}"),
+        checked_at: None,
+        check_error: None,
+        certificate: None,
+        root_url: None,
+        created_by: by.into(),
+        created_at: "2026-12-23T09:00:00Z".into(),
     }
 }
 

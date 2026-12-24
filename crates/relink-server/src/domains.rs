@@ -55,7 +55,7 @@ use crate::destination::{Policy, normalize};
 use crate::quota;
 use crate::server::App;
 use crate::store::{Db, DbError};
-use crate::tenant::{Allowed, LinksRead, LinksWrite, Tenant};
+use crate::tenant::{Allowed, LinksRead, LinksWrite, Tenant, Workspace};
 use crate::util::{hex_encode, secure_random};
 use relink_core::deeplink::{AndroidApp, Apps, IosApp};
 use relink_core::host::custom_host;
@@ -968,16 +968,11 @@ struct DomainList {
     domains: Vec<DomainView>,
 }
 
-/// `POST /v1/domains`: adds an unverified domain and returns the record to
-/// publish.
-pub async fn create_domain(
-    State(app): State<Arc<App>>,
-    ws: Allowed<LinksWrite>,
-    StrictJson(req): StrictJson<CreateDomain>,
-) -> Result<Response, ApiError> {
-    require_admin(&app, ws.principal.role)?;
-    let hostname =
-        parse_hostname(&req.hostname, &app.cfg.default_host).map_err(ApiError::invalid)?;
+/// Adds the domain `raw` names to the workspace, unverified, checked as
+/// `POST /v1/domains` checks it; the console adds domains through this too.
+pub async fn add(app: &App, ws: &Workspace, raw: &str) -> Result<Domain, ApiError> {
+    require_admin(app, ws.principal.role)?;
+    let hostname = parse_hostname(raw, &app.cfg.default_host).map_err(ApiError::invalid)?;
     let domain = ws
         .tenant(&app.db)
         .add_domain(&hostname, &ws.principal.owner)
@@ -993,6 +988,17 @@ pub async fn create_domain(
             other => ApiError::from(other),
         })?;
     tracing::info!(domain = domain.id, "domain added");
+    Ok(domain)
+}
+
+/// `POST /v1/domains`: adds an unverified domain and returns the record to
+/// publish.
+pub async fn create_domain(
+    State(app): State<Arc<App>>,
+    ws: Allowed<LinksWrite>,
+    StrictJson(req): StrictJson<CreateDomain>,
+) -> Result<Response, ApiError> {
+    let domain = add(&app, &ws, &req.hostname).await?;
     let mut resp = json(StatusCode::CREATED, &DomainView::from(&domain));
     if let Ok(v) = HeaderValue::from_str(&format!("/v1/domains/{}", domain.hostname)) {
         resp.headers_mut().insert(header::LOCATION, v);
@@ -1029,24 +1035,20 @@ pub async fn get_domain(
     Ok(json(StatusCode::OK, &DomainView::from(&domain)))
 }
 
-/// `POST /v1/domains/{hostname}/verify`: looks the TXT record up now. The
-/// answer is the domain, verified or with `check_error` saying what was
-/// found instead; a hostname another workspace verified first is
-/// `already_exists`.
-pub async fn verify_domain(
-    State(app): State<Arc<App>>,
-    ws: Allowed<LinksWrite>,
-    Path(hostname): Path<String>,
-) -> Result<Response, ApiError> {
-    require_admin(&app, ws.principal.role)?;
-    let hostname = path_hostname(&hostname);
+/// Looks the TXT record for the workspace's domain `hostname` up now, as
+/// `POST /v1/domains/{hostname}/verify` does: the domain comes back
+/// verified, or with `check_error` saying what was found instead. A
+/// domain that is already verified is returned as it is.
+pub async fn verify(app: &App, ws: &Workspace, hostname: &str) -> Result<Domain, ApiError> {
+    require_admin(app, ws.principal.role)?;
+    let hostname = path_hostname(hostname);
     let tenant = ws.tenant(&app.db);
     let domain = tenant
         .domain(&hostname)
         .await
         .map_err(|e| domain_error(e, &hostname))?;
     if domain.verified_at.is_some() {
-        return Ok(json(StatusCode::OK, &DomainView::from(&domain)));
+        return Ok(domain);
     }
     let outcome = match app.dns.txt(&challenge_name(&hostname)).await {
         Ok(records) => check_records(&records, &domain.verification_token),
@@ -1071,7 +1073,20 @@ pub async fn verify_domain(
         app.acme_wake.notify_one();
         tracing::info!(domain = checked.id, "domain verified");
     }
-    Ok(json(StatusCode::OK, &DomainView::from(&checked)))
+    Ok(checked)
+}
+
+/// `POST /v1/domains/{hostname}/verify`: looks the TXT record up now. The
+/// answer is the domain, verified or with `check_error` saying what was
+/// found instead; a hostname another workspace verified first is
+/// `already_exists`.
+pub async fn verify_domain(
+    State(app): State<Arc<App>>,
+    ws: Allowed<LinksWrite>,
+    Path(hostname): Path<String>,
+) -> Result<Response, ApiError> {
+    let domain = verify(&app, &ws, &hostname).await?;
+    Ok(json(StatusCode::OK, &DomainView::from(&domain)))
 }
 
 /// `PATCH /v1/domains/{hostname}`: changes the domain's settings. A root
@@ -1106,14 +1121,11 @@ pub async fn update_domain(
     Ok(json(StatusCode::OK, &DomainView::from(&domain)))
 }
 
-/// `DELETE /v1/domains/{hostname}`: only once it has no links.
-pub async fn delete_domain(
-    State(app): State<Arc<App>>,
-    ws: Allowed<LinksWrite>,
-    Path(hostname): Path<String>,
-) -> Result<Response, ApiError> {
-    require_admin(&app, ws.principal.role)?;
-    let hostname = path_hostname(&hostname);
+/// Deletes the workspace's domain `hostname`, as
+/// `DELETE /v1/domains/{hostname}` does: only once it has no links.
+pub async fn remove(app: &App, ws: &Workspace, hostname: &str) -> Result<Domain, ApiError> {
+    require_admin(app, ws.principal.role)?;
+    let hostname = path_hostname(hostname);
     let domain = ws
         .tenant(&app.db)
         .delete_domain(&hostname)
@@ -1125,6 +1137,16 @@ pub async fn delete_domain(
         tracing::warn!(error = %e, "could not reload verified domains");
     }
     tracing::info!(domain = domain.id, "domain deleted");
+    Ok(domain)
+}
+
+/// `DELETE /v1/domains/{hostname}`: only once it has no links.
+pub async fn delete_domain(
+    State(app): State<Arc<App>>,
+    ws: Allowed<LinksWrite>,
+    Path(hostname): Path<String>,
+) -> Result<Response, ApiError> {
+    remove(&app, &ws, &hostname).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

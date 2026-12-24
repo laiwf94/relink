@@ -34,6 +34,7 @@ use subtle::ConstantTimeEq;
 
 pub mod chart;
 mod dashboard;
+mod domains;
 mod keys;
 mod links;
 mod members;
@@ -42,6 +43,7 @@ mod rules;
 pub use dashboard::{
     Compare, Granularity, Point, Share, Stats, StatsQuery, link_param, parse_link,
 };
+pub use domains::{Certificate, CustomDomain, MAX_DOMAIN_INPUT, parse_new_domain};
 pub use keys::{
     ApiKey, CreatedKey, MAX_KEY_DAYS, NewKey, SCOPES, may_revoke, parse_new_key, role_scopes,
 };
@@ -309,6 +311,46 @@ pub trait Backend: Send + Sync + 'static {
         id: i64,
     ) -> impl Future<Output = Result<(), BackendError>> + Send;
 
+    /// The workspace's custom domains by hostname, verified or not, as
+    /// `GET /v1/domains` gives them (`links:read`, so every role).
+    fn custom_domains(
+        &self,
+        req: &Parts,
+        caller: &Self::Caller,
+        workspace: i64,
+    ) -> impl Future<Output = Result<Vec<CustomDomain>, BackendError>> + Send;
+
+    /// Adds a domain, unverified, checked as `POST /v1/domains` checks it
+    /// (admins and owners, the plan's limit on domains).
+    fn add_domain(
+        &self,
+        req: &Parts,
+        caller: &Self::Caller,
+        workspace: i64,
+        hostname: &str,
+    ) -> impl Future<Output = Result<CustomDomain, BackendError>> + Send;
+
+    /// Looks a domain's TXT record up now, as
+    /// `POST /v1/domains/{hostname}/verify`; the domain comes back
+    /// verified or with what the lookup found instead.
+    fn verify_domain(
+        &self,
+        req: &Parts,
+        caller: &Self::Caller,
+        workspace: i64,
+        hostname: &str,
+    ) -> impl Future<Output = Result<CustomDomain, BackendError>> + Send;
+
+    /// Deletes a domain that has no links, as
+    /// `DELETE /v1/domains/{hostname}`.
+    fn delete_domain(
+        &self,
+        req: &Parts,
+        caller: &Self::Caller,
+        workspace: i64,
+        hostname: &str,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send;
+
     /// The invitation behind the link with `token`, for the signed-in
     /// person it was sent to.
     fn invitation(
@@ -363,6 +405,9 @@ pub fn router<B: Backend>(backend: Arc<B>, cfg: ConsoleConfig) -> Router {
         )
         .route("/links/{code}/qr", get(links::qr::<B>))
         .route("/analytics", get(dashboard::show::<B>))
+        .route("/domains", get(domains::show::<B>).post(domains::add::<B>))
+        .route("/domains/verify", post(domains::verify::<B>))
+        .route("/domains/delete", post(domains::delete::<B>))
         .route("/keys", get(keys::show::<B>).post(keys::create::<B>))
         .route("/keys/revoke", post(keys::revoke::<B>))
         .route("/members", get(members::show::<B>))
@@ -385,7 +430,7 @@ pub fn router<B: Backend>(backend: Arc<B>, cfg: ConsoleConfig) -> Router {
 /// the page is about, and the token for the sign-out form.
 struct Chrome {
     /// The navigation entry the page is under: `overview`, `links`,
-    /// `analytics`, `members` or `keys`.
+    /// `analytics`, `domains`, `members` or `keys`.
     section: &'static str,
     member: String,
     display_name: Option<String>,

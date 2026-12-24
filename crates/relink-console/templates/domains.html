@@ -1,0 +1,82 @@
+{% extends "base.html" %}
+{% block content %}
+{%- if let Some(n) = notice %}
+<p class="notice" role="status">{{ n }}</p>
+{%- endif %}
+{%- if let Some(e) = error %}
+<p class="error" role="alert">{{ e }}</p>
+{%- endif %}
+<section aria-labelledby="domains">
+<h2 id="domains">Custom domains</h2>
+{%- if domains.is_empty() %}
+<p>This workspace has no custom domains. Its links use the server's own domain.</p>
+{%- else %}
+<table aria-labelledby="domains">
+<caption>Custom domains by name, with the record that proves each is yours</caption>
+<thead><tr><th scope="col">Domain</th><th scope="col">State</th><th scope="col">Certificate</th><th scope="col">Added</th>{% if manage %}<th scope="col"><span class="visually-hidden">Actions</span></th>{% endif %}</tr></thead>
+<tbody>
+{%- for d in domains %}
+<tr id="{{ d.anchor() }}">
+  <th scope="row">{{ d.hostname }}{% if let Some(root) = d.root_url %}<br><span class="hint url">root goes to {{ root }}</span>{% endif %}</th>
+  <td>
+    <strong>{{ d.state() }}</strong>
+    {%- if let Some(v) = d.verified_day() %} <span class="hint">on <time datetime="{{ d.verified_at.as_deref().unwrap_or_default() }}">{{ v }}</time></span>
+    {%- else %}
+    <dl class="facts">
+      <dt>Record type</dt><dd><code>TXT</code></dd>
+      <dt>Name</dt><dd><code class="url">{{ d.record_name }}</code></dd>
+      <dt>Value</dt><dd><code class="url">{{ d.record_value }}</code></dd>
+      {%- if let Some(c) = d.checked_day() %}
+      <dt>Last checked</dt><dd><time datetime="{{ d.checked_at.as_deref().unwrap_or_default() }}">{{ c }}</time></dd>
+      {%- endif %}
+      {%- if let Some(e) = d.check_error %}
+      <dt>Found</dt><dd>{{ e }}</dd>
+      {%- endif %}
+    </dl>
+    {%- endif %}
+  </td>
+  <td>{% if let Some(c) = d.certificate %}{{ c.summary() }}{% if let Some(e) = c.error %}<br><span class="hint">{{ e }}</span>{% endif %}{% else %}<span class="hint">after verification</span>{% endif %}</td>
+  <td><time datetime="{{ d.created_at }}">{{ d.created_day() }}</time><br><span class="hint">by {{ d.created_by }}</span></td>
+  {%- if manage %}
+  <td>
+    <div class="row-actions">
+    {%- if !d.verified() %}
+    <form method="post" action="/console/domains/verify">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="hostname" value="{{ d.hostname }}">
+      <button type="submit">Check now<span class="visually-hidden"> for {{ d.hostname }}</span></button>
+    </form>
+    {%- endif %}
+    <form method="post" action="/console/domains/delete">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="hostname" value="{{ d.hostname }}">
+      <button type="submit" class="secondary">Delete<span class="visually-hidden"> {{ d.hostname }}</span></button>
+    </form>
+    </div>
+  </td>
+  {%- endif %}
+</tr>
+{%- endfor %}
+</tbody>
+</table>
+{%- endif %}
+</section>
+{%- if manage %}
+<section aria-labelledby="new-domain">
+<h2 id="new-domain">Add a domain</h2>
+<p>Add a hostname you control, publish the TXT record it is given, then check it. Once it is verified, links can be created on it and relink orders its certificate. A domain with links cannot be deleted.</p>
+<form method="post" action="/console/domains" class="inline">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <div class="field">
+    <label for="hostname">Hostname</label>
+    <input id="hostname" name="hostname" type="text" maxlength="{{ max_input }}" value="{{ hostname }}" autocomplete="off" spellcheck="false" aria-describedby="hostname-hint" required>
+    <span id="hostname-hint" class="hint">Such as go.example.com, without https:// or a path</span>
+  </div>
+  <div class="actions"><button type="submit">Add domain</button></div>
+</form>
+<p class="hint">Root redirects, 404 and 410 pages, prefixes and app links for a domain are set with <code>PATCH /v1/domains/{hostname}</code>.</p>
+</section>
+{%- else %}
+<p class="hint">Admins and owners add, check and delete domains.</p>
+{%- endif %}
+{% endblock %}

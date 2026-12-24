@@ -500,6 +500,33 @@ actor, as the command line's changes appear with `cli`. The instance that
 revoked a key drops it from its key cache at once; other instances follow
 within the cache's 30 s, as for `relink revoke-key`.
 
+#### Domains
+
+`/console/domains` lists the workspace's custom domains by hostname, as
+`GET /v1/domains` does, and every member may open it. Each row says where
+the domain stands: verified (and on which day), waiting for its first
+check, or not verified, with the TXT record to publish (its name and
+value), the day of the last check and what that lookup found instead of
+the record. A verified domain shows its certificate (issued until a day,
+being ordered, or not issued with the day it is tried again, and the last
+renewal error if there was one) and its root redirect if it has one.
+
+Admins and owners also get the forms: add a hostname, Check now for an
+unverified domain, and Delete. They call the same functions as the API
+(`domains::add`, `domains::verify`, `domains::remove` in
+`src/domains.rs`), which the API's handlers now call too, so the console
+gets the API's hostname rules (IDNA, public names only, not the server's
+own), the plan's limit on domains, the first-to-prove rule, routing the
+domain on this instance at once and waking the certificate worker, and the
+refusal to delete a domain that still has links. A refusal is shown above
+the page with what was typed kept in the form; a change goes back to the
+list with a notice. A hostname in a check or delete form that no stored
+domain could have is "no such domain" (404) before the origin is asked.
+Each change is in the audit chain as `domain.create`, `domain.verify` or
+`domain.delete` with the session as the actor. A domain's other settings
+(root redirect, pages, prefixes, case, apps) are still set with
+`PATCH /v1/domains/{hostname}`.
+
 ### Audit log
 
 Every change made by a person or an operator is appended to an audit log

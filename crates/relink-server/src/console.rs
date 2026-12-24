@@ -9,8 +9,8 @@ use axum::Router;
 use axum::http::request::Parts;
 use chrono::{DateTime, SecondsFormat, Utc};
 use relink_console::{
-    ApiKey, CreatedInvitation, CreatedKey, Invitation, InvitePreview, Invitee, Joined, Member,
-    NewInvitation, NewKey,
+    ApiKey, Certificate, CreatedInvitation, CreatedKey, CustomDomain, Invitation, InvitePreview,
+    Invitee, Joined, Member, NewInvitation, NewKey,
 };
 use relink_console::{
     Backend, BackendError, ConsoleConfig, Destination, Expiry, Link, LinkInput, LinkKey, LinkPage,
@@ -23,6 +23,7 @@ use crate::api::{
     domain_param, encode_cursor,
 };
 use crate::auth::{self, Role, Scope, Scopes};
+use crate::domains::{self, DomainView};
 use crate::invite::{self, CreateInvitation, InviteError};
 use crate::keys::{self, KeyChangeError, KeySummary};
 use crate::members::MemberError;
@@ -303,6 +304,29 @@ fn key_scopes(names: &[String]) -> Result<Scopes, BackendError> {
         status: 400,
         message: format!("scopes: {message}"),
     })
+}
+
+/// A domain as the console shows it, from what `GET /v1/domains` returns.
+fn console_domain(d: &domains::Domain) -> CustomDomain {
+    let v = DomainView::from(d);
+    CustomDomain {
+        hostname: v.hostname,
+        verified_at: v.verified_at.map(rfc3339),
+        record_name: v.verification.name,
+        record_value: v.verification.value,
+        checked_at: v.checked_at.map(rfc3339),
+        check_error: v.check_error,
+        certificate: v.certificate.map(|c| Certificate {
+            status: c.status.to_owned(),
+            not_after: c.not_after.map(rfc3339),
+            renew_at: c.renew_at.map(rfc3339),
+            error: c.error,
+            next_attempt_at: c.next_attempt_at.map(rfc3339),
+        }),
+        root_url: v.settings.root_url,
+        created_by: v.created_by,
+        created_at: rfc3339(v.created_at),
+    }
 }
 
 fn console_invitation(i: &invite::Invitation) -> Invitation {
@@ -818,6 +842,67 @@ impl Backend for ConsoleBackend {
         // Here at once; other instances within the key cache's 30 s.
         self.0.auth.forget_key(&revoked.hash);
         tracing::info!(key = id, workspace = ws.id, "API key revoked");
+        Ok(())
+    }
+
+    async fn custom_domains(
+        &self,
+        req: &Parts,
+        caller: &Arc<SessionRow>,
+        workspace: i64,
+    ) -> Result<Vec<CustomDomain>, BackendError> {
+        let ws = self
+            .workspace(req, caller, workspace, Scope::LinksRead)
+            .await?;
+        let domains = ws.tenant(&self.0.db).domains().await.map_err(from_store)?;
+        Ok(domains.iter().map(console_domain).collect())
+    }
+
+    async fn add_domain(
+        &self,
+        req: &Parts,
+        caller: &Arc<SessionRow>,
+        workspace: i64,
+        hostname: &str,
+    ) -> Result<CustomDomain, BackendError> {
+        let ws = self
+            .workspace(req, caller, workspace, Scope::LinksWrite)
+            .await?;
+        let d = domains::add(&self.0, &ws, hostname)
+            .await
+            .map_err(|e| from_api(&e))?;
+        Ok(console_domain(&d))
+    }
+
+    async fn verify_domain(
+        &self,
+        req: &Parts,
+        caller: &Arc<SessionRow>,
+        workspace: i64,
+        hostname: &str,
+    ) -> Result<CustomDomain, BackendError> {
+        let ws = self
+            .workspace(req, caller, workspace, Scope::LinksWrite)
+            .await?;
+        let d = domains::verify(&self.0, &ws, hostname)
+            .await
+            .map_err(|e| from_api(&e))?;
+        Ok(console_domain(&d))
+    }
+
+    async fn delete_domain(
+        &self,
+        req: &Parts,
+        caller: &Arc<SessionRow>,
+        workspace: i64,
+        hostname: &str,
+    ) -> Result<(), BackendError> {
+        let ws = self
+            .workspace(req, caller, workspace, Scope::LinksWrite)
+            .await?;
+        domains::remove(&self.0, &ws, hostname)
+            .await
+            .map_err(|e| from_api(&e))?;
         Ok(())
     }
 

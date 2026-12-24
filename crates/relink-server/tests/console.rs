@@ -7,7 +7,7 @@ mod common;
 #[path = "common/idp.rs"]
 mod idp;
 
-use common::{Harness, admin_url};
+use common::{FakeDns, Harness, admin_url};
 use idp::*;
 use reqwest::header;
 use serde_json::{Value, json};
@@ -1401,6 +1401,294 @@ async fn console_api_keys_are_created_and_revoked_as_the_session() {
     assert_eq!(
         rows[2].get::<Value, _>("scopes"),
         json!(["links:read", "stats:read"])
+    );
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_relink"))
+        .arg("audit-verify")
+        .env("RELINK_DATABASE_URL", &h.db.url)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    h.shutdown().await;
+}
+
+/// The hostnames in a domains page's forms for `action`.
+fn domain_forms(html: &str, action: &str) -> Vec<String> {
+    let needle = format!("action=\"/console/domains/{action}\"");
+    html.match_indices(&needle)
+        .map(|(i, _)| {
+            let rest = &html[i..];
+            let at = rest.find("name=\"hostname\" value=\"").unwrap() + 23;
+            rest[at..at + rest[at..].find('"').unwrap()].to_owned()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn console_domains_are_added_verified_and_deleted_through_the_apis_checks() {
+    const HOST: &str = "go.relink-docs.net";
+    let idp = Idp::start().await;
+    let dns = FakeDns::start().await;
+    let addr = dns.addr.to_string();
+    let Some(mut h) = start(&idp, &[("RELINK_DNS_SERVERS", &addr)]).await else {
+        return;
+    };
+    let session = sign_in(&h, &idp, grace()).await;
+    let mut teams = Vec::new();
+    for (name, grace_role) in [("team", "admin"), ("readers", "editor")] {
+        let id: i64 = sqlx::query_scalar("INSERT INTO workspaces (name) VALUES ($1) RETURNING id")
+            .bind(name)
+            .fetch_one(h.store.pool())
+            .await
+            .unwrap();
+        for (member, role) in [("alice", "owner"), ("grace", grace_role)] {
+            sqlx::query(
+                "INSERT INTO workspace_members (workspace_id, member, role) VALUES ($1, $2, $3)",
+            )
+            .bind(id)
+            .bind(member)
+            .bind(role)
+            .execute(h.store.pool())
+            .await
+            .unwrap();
+        }
+        teams.push(id);
+    }
+    let (team, readers) = (teams[0], teams[1]);
+    let (_, alice_secret) = cli_key(&h, "alice", team, "alice's").await;
+    let jar = format!("relink_session={session}; relink_console_ws={team}");
+
+    // No domains yet; an admin is offered the form.
+    let (status, _, html) = page(&h, "/console/domains", Some(&jar)).await;
+    assert_eq!(status, 200, "{html}");
+    assert!(html.contains("This workspace has no custom domains."));
+    assert!(html.contains("Add domain"));
+    let csrf = csrf_in(&html);
+
+    // Adding: the API's hostname rules, IDNA and all, then its record.
+    let resp = form(
+        &h,
+        "/console/domains",
+        &jar,
+        &format!("csrf={csrf}&hostname=localhost"),
+    )
+    .await;
+    assert_eq!(resp.status(), 400);
+    let html = resp.text().await.unwrap();
+    assert!(html.contains("role=\"alert\">hostname:"), "{html}");
+    assert!(html.contains("value=\"localhost\""));
+    let resp = form(
+        &h,
+        "/console/domains",
+        &jar,
+        &format!("csrf={csrf}&hostname=+Go.Relink-Docs.NET.+"),
+    )
+    .await;
+    assert_eq!(resp.status(), 303);
+    assert_eq!(resp.headers()["location"], "/console/domains?done=added");
+    let resp = form(
+        &h,
+        "/console/domains",
+        &jar,
+        &format!("csrf={csrf}&hostname={HOST}"),
+    )
+    .await;
+    assert_eq!(resp.status(), 409);
+    assert!(
+        resp.text()
+            .await
+            .unwrap()
+            .contains("this workspace already has the domain go.relink-docs.net")
+    );
+    let (_, api) = h
+        .api(reqwest::Method::GET, "/v1/domains", &alice_secret, None)
+        .await;
+    let d = &api["domains"][0];
+    assert_eq!(d["hostname"], HOST);
+    assert_eq!(d["created_by"], "grace");
+    assert_eq!(d["verified"], false);
+    let record = d["verification"]["value"].as_str().unwrap().to_owned();
+    let (_, _, html) = page(&h, "/console/domains", Some(&jar)).await;
+    assert!(html.contains("<strong>Waiting for its record</strong>"));
+    assert!(html.contains(&format!(
+        "<code class=\"url\">_relink-challenge.{HOST}</code>"
+    )));
+    assert!(html.contains(&format!("<code class=\"url\">{record}</code>")));
+    assert_eq!(domain_forms(&html, "verify"), vec![HOST]);
+
+    // Checking before the record is published, then after.
+    dns.set_txt(&format!("_relink-challenge.{HOST}"), &["v=spf1 -all"]);
+    let resp = form(
+        &h,
+        "/console/domains/verify",
+        &jar,
+        &format!("csrf={csrf}&hostname={HOST}"),
+    )
+    .await;
+    assert_eq!(resp.headers()["location"], "/console/domains?done=checked");
+    let (_, _, html) = page(&h, "/console/domains?done=checked", Some(&jar)).await;
+    assert!(html.contains("<strong>Not verified</strong>"));
+    assert!(html.contains(
+        "<dt>Found</dt><dd>1 TXT record(s) found, none starting with relink-domain-verification=</dd>"
+    ), "{html}");
+    dns.set_txt(&format!("_relink-challenge.{HOST}"), &[&record]);
+    let resp = form(
+        &h,
+        "/console/domains/verify",
+        &jar,
+        &format!("csrf={csrf}&hostname={HOST}"),
+    )
+    .await;
+    assert_eq!(resp.headers()["location"], "/console/domains?done=verified");
+    let (_, _, html) = page(&h, "/console/domains?done=verified", Some(&jar)).await;
+    assert!(html.contains("Domain verified."));
+    assert!(html.contains("<strong>Verified</strong>"));
+    assert!(html.contains("Being ordered"), "{html}");
+    assert!(domain_forms(&html, "verify").is_empty());
+    // Routed at once, and offered for new links.
+    let (status, _, html) = page(&h, "/console/links/new", Some(&jar)).await;
+    assert_eq!(status, 200);
+    assert!(html.contains(&format!("<option value=\"{HOST}\">{HOST}</option>")));
+    let (status, link) = h
+        .api(
+            reqwest::Method::POST,
+            "/v1/links",
+            &alice_secret,
+            Some(json!({"url": "https://example.com/promo", "alias": "promo", "domain": HOST})),
+        )
+        .await;
+    assert_eq!(status, 201, "{link}");
+    let r = h
+        .http
+        .get(format!("{}/promo", h.base))
+        .header("host", HOST)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 302);
+    assert_eq!(r.headers()["location"], "https://example.com/promo");
+
+    // An editor sees the domains of a workspace but cannot manage them,
+    // even with a forged form: the API's role check.
+    let readers_jar = format!("relink_session={session}; relink_console_ws={readers}");
+    sqlx::query(
+        "INSERT INTO domains (workspace_id, hostname, verification_token, created_by) \
+         VALUES ($1, 'r.relink-docs.net', repeat('ab', 16), 'alice')",
+    )
+    .bind(readers)
+    .execute(h.store.pool())
+    .await
+    .unwrap();
+    let (status, _, html) = page(&h, "/console/domains", Some(&readers_jar)).await;
+    assert_eq!(status, 200);
+    assert!(html.contains("r.relink-docs.net"));
+    assert!(!html.contains(HOST), "another workspace's domain");
+    assert!(!html.contains("Add domain"));
+    for (path, host) in [
+        ("/console/domains", "x.relink-docs.net"),
+        ("/console/domains/verify", "r.relink-docs.net"),
+        ("/console/domains/delete", "r.relink-docs.net"),
+    ] {
+        let resp = form(
+            &h,
+            path,
+            &readers_jar,
+            &format!("csrf={csrf}&hostname={host}"),
+        )
+        .await;
+        assert_eq!(resp.status(), 403, "{path}");
+        assert!(
+            resp.text()
+                .await
+                .unwrap()
+                .contains("managing domains needs the admin or owner role; this member is editor")
+        );
+    }
+    // Nor reach another workspace's domain from its own.
+    let resp = form(
+        &h,
+        "/console/domains/delete",
+        &jar,
+        &format!("csrf={csrf}&hostname=r.relink-docs.net"),
+    )
+    .await;
+    assert_eq!(resp.status(), 404);
+    assert!(
+        resp.text()
+            .await
+            .unwrap()
+            .contains("no domain r.relink-docs.net in this workspace")
+    );
+
+    // A domain with links stays; without them it goes, and stops routing.
+    let resp = form(
+        &h,
+        "/console/domains/delete",
+        &jar,
+        &format!("csrf={csrf}&hostname={HOST}"),
+    )
+    .await;
+    assert_eq!(resp.status(), 409);
+    assert!(resp.text().await.unwrap().contains("still has links"));
+    let (status, _) = h
+        .api(
+            reqwest::Method::DELETE,
+            &format!("/v1/links/promo?domain={HOST}"),
+            &alice_secret,
+            None,
+        )
+        .await;
+    assert_eq!(status, 204);
+    let resp = form(
+        &h,
+        "/console/domains/delete",
+        &jar,
+        &format!("csrf={csrf}&hostname={HOST}"),
+    )
+    .await;
+    assert_eq!(resp.headers()["location"], "/console/domains?done=deleted");
+    let (_, _, html) = page(&h, "/console/domains?done=deleted", Some(&jar)).await;
+    assert!(html.contains("Domain deleted."));
+    assert!(html.contains("This workspace has no custom domains."));
+    let r = h
+        .http
+        .get(format!("{}/promo", h.base))
+        .header("host", HOST)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+
+    // The audit chain: grace through her session for each change.
+    let rows = sqlx::query(
+        "SELECT actor, via, action FROM audit_log \
+          WHERE workspace_id = $1 AND action LIKE 'domain.%' ORDER BY seq",
+    )
+    .bind(team)
+    .fetch_all(h.store.pool())
+    .await
+    .unwrap();
+    let got: Vec<(Option<String>, String, String)> = rows
+        .iter()
+        .map(|r| {
+            let via: String = r.get("via");
+            (
+                r.get("actor"),
+                via.split(':').next().unwrap().to_owned(),
+                r.get("action"),
+            )
+        })
+        .collect();
+    let g = || (Some("grace".to_owned()), "session".to_owned());
+    assert_eq!(
+        got,
+        ["domain.create", "domain.verify", "domain.delete"]
+            .iter()
+            .map(|a| (g().0, g().1, a.to_string()))
+            .collect::<Vec<_>>()
     );
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_relink"))
         .arg("audit-verify")
