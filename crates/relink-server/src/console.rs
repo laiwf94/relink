@@ -9,11 +9,12 @@ use axum::Router;
 use axum::http::request::Parts;
 use chrono::{DateTime, SecondsFormat, Utc};
 use relink_console::{
-    Backend, BackendError, ConsoleConfig, Destination, Expiry, Link, LinkInput, LinkKey, LinkPage,
-    LinkQuery, NewLinkInput, Person, Point, Rule, Share, Stats, StatsQuery, Workspace, link_param,
+    ApiKey, CreatedInvitation, CreatedKey, Invitation, InvitePreview, Invitee, Joined, Member,
+    NewInvitation, NewKey,
 };
 use relink_console::{
-    CreatedInvitation, Invitation, InvitePreview, Invitee, Joined, Member, NewInvitation,
+    Backend, BackendError, ConsoleConfig, Destination, Expiry, Link, LinkInput, LinkKey, LinkPage,
+    LinkQuery, NewLinkInput, Person, Point, Rule, Share, Stats, StatsQuery, Workspace, link_param,
 };
 
 use crate::analytics::{self, Dimension};
@@ -21,8 +22,9 @@ use crate::api::{
     self, ApiError, CreateLink, DEFAULT_PAGE, LinkView, ListQuery, PatchLink, decode_cursor,
     domain_param, encode_cursor,
 };
-use crate::auth::{Role, Scope};
+use crate::auth::{self, Role, Scope, Scopes};
 use crate::invite::{self, CreateInvitation, InviteError};
+use crate::keys::{self, KeyChangeError, KeySummary};
 use crate::members::MemberError;
 use crate::model;
 use crate::server::App;
@@ -259,6 +261,48 @@ fn from_member(app: &App, e: MemberError) -> BackendError {
         status,
         message: e.to_string(),
     }
+}
+
+/// A key change's refusal, with the status the API uses for the same
+/// kinds of refusal.
+fn from_key_change(app: &App, e: KeyChangeError) -> BackendError {
+    let status = match e {
+        KeyChangeError::Db(e) => return from_store(e),
+        KeyChangeError::NotFound => 404,
+        KeyChangeError::NotMember | KeyChangeError::Denied { .. } => {
+            app.metrics.permission_denied.inc();
+            403
+        }
+        KeyChangeError::BadName
+        | KeyChangeError::BadLifetime
+        | KeyChangeError::ScopesExceedRole { .. } => 400,
+    };
+    BackendError::Rejected {
+        status,
+        message: e.to_string(),
+    }
+}
+
+fn console_key(k: &KeySummary) -> ApiKey {
+    ApiKey {
+        id: k.id,
+        owner: k.owner.clone(),
+        name: k.name.clone(),
+        scopes: k.scopes.names().into_iter().map(str::to_owned).collect(),
+        created_at: rfc3339(k.created_at),
+        expires_at: k.expires_at.map(rfc3339),
+        rotated_to: k.rotated_to,
+        owner_role: k.owner_role.map(|r| r.as_str().to_owned()),
+    }
+}
+
+/// The console's scope names as the origin's set; the console sends only
+/// names it lists, so an unknown one is a refusal, not a panic.
+fn key_scopes(names: &[String]) -> Result<Scopes, BackendError> {
+    Scopes::from_names(names).map_err(|message| BackendError::Rejected {
+        status: 400,
+        message: format!("scopes: {message}"),
+    })
 }
 
 fn console_invitation(i: &invite::Invitation) -> Invitation {
@@ -711,6 +755,69 @@ impl Backend for ConsoleBackend {
                 e => from_api(&invite::api_error(&self.0, e)),
             })?;
         tracing::info!(invitation = id, "invitation revoked");
+        Ok(())
+    }
+
+    async fn api_keys(
+        &self,
+        req: &Parts,
+        caller: &Arc<SessionRow>,
+        workspace: i64,
+    ) -> Result<Vec<ApiKey>, BackendError> {
+        let ws = self.member_of(req, caller, workspace).await?;
+        let list = ws
+            .tenant(&self.0.db)
+            .api_keys(ws.principal.role)
+            .await
+            .map_err(from_store)?;
+        Ok(list.iter().map(console_key).collect())
+    }
+
+    async fn create_api_key(
+        &self,
+        req: &Parts,
+        caller: &Arc<SessionRow>,
+        workspace: i64,
+        new: &NewKey,
+    ) -> Result<CreatedKey, BackendError> {
+        let ws = self.member_of(req, caller, workspace).await?;
+        let secret = auth::generate_key();
+        let key = keys::NewKey {
+            name: &new.name,
+            scopes: key_scopes(&new.scopes)?,
+            lifetime: new
+                .expires_in_days
+                .map(|d| std::time::Duration::from_secs(u64::from(d) * 86_400)),
+            hash: auth::hash_key(&secret),
+        };
+        let created = ws
+            .tenant(&self.0.db)
+            .create_own_api_key(&key)
+            .await
+            .map_err(|e| from_key_change(&self.0, e))?;
+        tracing::info!(key = created.id, workspace = ws.id, scopes = %created.scopes, "API key created");
+        Ok(CreatedKey {
+            key: console_key(&created),
+            secret,
+        })
+    }
+
+    async fn revoke_api_key(
+        &self,
+        req: &Parts,
+        caller: &Arc<SessionRow>,
+        workspace: i64,
+        id: i64,
+    ) -> Result<(), BackendError> {
+        let ws = self.member_of(req, caller, workspace).await?;
+        let revoked = ws
+            .tenant(&self.0.db)
+            .revoke_workspace_api_key(id)
+            .await
+            .map_err(|e| from_key_change(&self.0, e))?;
+        // Here at once; other instances within the key cache's 30 s.
+        self.0.auth.forget_key(&revoked.hash);
+        tracing::info!(key = id, workspace = ws.id, "API key revoked");
         Ok(())
     }
 

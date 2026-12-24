@@ -249,7 +249,7 @@ fn notice(done: Option<&str>) -> Option<&'static str> {
 
 #[derive(Deserialize)]
 pub(crate) struct DoneParams {
-    done: Option<String>,
+    pub(crate) done: Option<String>,
 }
 
 /// The members page for `ws`, with what a form left behind.

@@ -1,0 +1,75 @@
+{% extends "base.html" %}
+{% block content %}
+{%- if let Some(n) = notice %}
+<p class="notice" role="status">{{ n }}</p>
+{%- endif %}
+{%- if let Some(e) = error %}
+<p class="error" role="alert">{{ e }}</p>
+{%- endif %}
+{%- if let Some(c) = created %}
+<div class="notice" role="status">
+  <p>Key <strong>{% if c.key.name.is_empty() %}{{ c.key.id }}{% else %}{{ c.key.name }}{% endif %}</strong> created with {{ c.key.scope_list() }}{% if let Some(d) = c.key.expires_day() %}, until <time datetime="{{ c.key.expires_at.as_deref().unwrap_or_default() }}">{{ d }}</time>{% else %}, with no expiry{% endif %}. Copy it now: it is shown only this once, and relink keeps only its hash.</p>
+  <div class="field">
+    <label for="key-secret">API key</label>
+    <input id="key-secret" type="text" value="{{ c.secret }}" readonly aria-describedby="key-secret-hint">
+    <span id="key-secret-hint" class="hint">Send it in an <code>Authorization: Bearer</code> header. It works only in this workspace</span>
+  </div>
+</div>
+{%- endif %}
+<section aria-labelledby="keys">
+<h2 id="keys">{% if all %}Keys in this workspace{% else %}Your keys{% endif %}</h2>
+{%- if keys.is_empty() %}
+<p>No active keys{% if !all %} of yours{% endif %} here.</p>
+{%- else %}
+<table aria-labelledby="keys">
+<caption>Active keys, newest first{% if !all %}. Admins and owners see everyone's.{% endif %}</caption>
+<thead><tr><th scope="col">Key</th><th scope="col">Owner</th><th scope="col">Scopes</th><th scope="col">Created</th><th scope="col">Expires</th><th scope="col"><span class="visually-hidden">Action</span></th></tr></thead>
+<tbody>
+{%- for k in keys %}
+<tr>
+  <th scope="row">{% if k.name.is_empty() %}<span class="hint">unnamed</span>{% else %}{{ k.name }}{% endif %} <span class="hint">#{{ k.id }}</span>{% if let Some(next) = k.rotated_to %} <span class="tag">rotated to #{{ next }}</span>{% endif %}</th>
+  <td>{{ k.owner }}{% if k.owner == me %} <span class="tag">you</span>{% endif %}{% if k.owner_role.is_none() %} <span class="tag">left, key disabled</span>{% endif %}</td>
+  <td>{{ k.scope_list() }}</td>
+  <td><time datetime="{{ k.created_at }}">{{ k.created_day() }}</time></td>
+  <td>{% if let Some(d) = k.expires_day() %}<time datetime="{{ k.expires_at.as_deref().unwrap_or_default() }}">{{ d }}</time>{% else %}never{% endif %}</td>
+  <td>
+    {%- if self.may_revoke(k) %}
+    <form method="post" action="/console/keys/revoke">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="id" value="{{ k.id }}">
+      <button type="submit" class="secondary">Revoke<span class="visually-hidden"> key #{{ k.id }}</span></button>
+    </form>
+    {%- endif %}
+  </td>
+</tr>
+{%- endfor %}
+</tbody>
+</table>
+{%- endif %}
+</section>
+<section aria-labelledby="new-key">
+<h2 id="new-key">Create a key</h2>
+<p>A key acts as you, in this workspace only, with the scopes chosen here within your role ({{ role }}). If your role changes, every key of yours follows it; if you leave, they stop working.</p>
+<form method="post" action="/console/keys">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <div class="field">
+    <label for="name">Name</label>
+    <input id="name" name="name" type="text" maxlength="{{ max_name }}" value="{{ f.name }}" autocomplete="off" aria-describedby="name-hint">
+    <span id="name-hint" class="hint">What uses it, such as "deploy pipeline"</span>
+  </div>
+  <fieldset>
+    <legend>Scopes</legend>
+    {%- for s in choices %}
+    <div class="check"><input id="{{ s.id }}" name="scope" type="checkbox" value="{{ s.name }}"{% if f.has(s.name) %} checked{% endif %} aria-describedby="{{ s.id }}-hint"><label for="{{ s.id }}"><code>{{ s.name }}</code></label> <span id="{{ s.id }}-hint" class="hint">{{ s.hint }}</span></div>
+    {%- endfor %}
+  </fieldset>
+  <div class="field">
+    <label for="days">Expires after (days)</label>
+    <input id="days" name="days" type="number" min="1" max="{{ max_days }}" value="{{ f.days }}" aria-describedby="days-hint">
+    <span id="days-hint" class="hint">Leave empty for a key that never expires</span>
+  </div>
+  <div class="actions"><button type="submit">Create key</button></div>
+</form>
+<p class="hint">Rotating a key with an overlap is done on the command line: <code>relink rotate-key ID</code>.</p>
+</section>
+{% endblock %}

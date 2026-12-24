@@ -45,6 +45,7 @@ pub mod domains;
 pub mod health;
 pub mod invite;
 pub mod jobs;
+pub mod keys;
 pub mod kvsync;
 pub mod limiter;
 pub mod live;

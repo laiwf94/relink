@@ -581,6 +581,12 @@ impl Authenticator {
         self.roles.invalidate(&format!("{member}/{workspace_id}"));
     }
 
+    /// Forgets a key that has just been revoked here, so it stops working
+    /// on this instance at once; others within [`AUTH_CACHE_TTL`].
+    pub fn forget_key(&self, hash: &[u8; 32]) {
+        self.known.invalidate(&hex_encode(hash));
+    }
+
     /// Forgets a session that has just been ended here.
     pub fn forget_session(&self, hash: &[u8; 32]) {
         self.sessions.invalidate(&hex_encode(hash));

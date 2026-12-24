@@ -34,12 +34,16 @@ use subtle::ConstantTimeEq;
 
 pub mod chart;
 mod dashboard;
+mod keys;
 mod links;
 mod members;
 mod rules;
 
 pub use dashboard::{
     Compare, Granularity, Point, Share, Stats, StatsQuery, link_param, parse_link,
+};
+pub use keys::{
+    ApiKey, CreatedKey, MAX_KEY_DAYS, NewKey, SCOPES, may_revoke, parse_new_key, role_scopes,
 };
 pub use links::{
     Destination, Expiry, Link, LinkInput, LinkKey, LinkPage, LinkQuery, NewLinkInput,
@@ -276,6 +280,35 @@ pub trait Backend: Send + Sync + 'static {
         id: i64,
     ) -> impl Future<Output = Result<(), BackendError>> + Send;
 
+    /// The workspace's active keys, newest first: every key for admins
+    /// and owners, only the caller's own for other roles.
+    fn api_keys(
+        &self,
+        req: &Parts,
+        caller: &Self::Caller,
+        workspace: i64,
+    ) -> impl Future<Output = Result<Vec<ApiKey>, BackendError>> + Send;
+
+    /// Creates a key for the caller in the workspace, with scopes their
+    /// role grants, and returns its secret, which is not kept.
+    fn create_api_key(
+        &self,
+        req: &Parts,
+        caller: &Self::Caller,
+        workspace: i64,
+        new: &NewKey,
+    ) -> impl Future<Output = Result<CreatedKey, BackendError>> + Send;
+
+    /// Revokes a key: the caller's own, or one whose owner the caller's
+    /// role manages or who has left.
+    fn revoke_api_key(
+        &self,
+        req: &Parts,
+        caller: &Self::Caller,
+        workspace: i64,
+        id: i64,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send;
+
     /// The invitation behind the link with `token`, for the signed-in
     /// person it was sent to.
     fn invitation(
@@ -330,6 +363,8 @@ pub fn router<B: Backend>(backend: Arc<B>, cfg: ConsoleConfig) -> Router {
         )
         .route("/links/{code}/qr", get(links::qr::<B>))
         .route("/analytics", get(dashboard::show::<B>))
+        .route("/keys", get(keys::show::<B>).post(keys::create::<B>))
+        .route("/keys/revoke", post(keys::revoke::<B>))
         .route("/members", get(members::show::<B>))
         .route("/members/role", post(members::set_role::<B>))
         .route("/members/remove", post(members::remove::<B>))
@@ -350,7 +385,7 @@ pub fn router<B: Backend>(backend: Arc<B>, cfg: ConsoleConfig) -> Router {
 /// the page is about, and the token for the sign-out form.
 struct Chrome {
     /// The navigation entry the page is under: `overview`, `links`,
-    /// `analytics` or `members`.
+    /// `analytics`, `members` or `keys`.
     section: &'static str,
     member: String,
     display_name: Option<String>,

@@ -12,6 +12,7 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::request::Parts;
 use axum::http::{Method, Request, StatusCode, header};
+pub use relink_console::{ApiKey, CreatedKey, NewKey, may_revoke, role_scopes};
 pub use relink_console::{
     Backend, BackendError, CONTENT_SECURITY_POLICY, ConsoleConfig, CreatedInvitation, Destination,
     Expiry, Invitation, InvitePreview, Invitee, Joined, Link, LinkInput, LinkKey, LinkPage,
@@ -53,6 +54,8 @@ pub struct Fake {
     pub invitations: Mutex<HashMap<i64, Vec<Invitation>>>,
     /// Pending invitation links by token: workspace and invitation ID.
     pub tokens: Mutex<HashMap<String, (i64, i64)>>,
+    /// Active keys by workspace, oldest first.
+    pub keys: Mutex<HashMap<i64, Vec<ApiKey>>>,
 }
 
 /// The workspace 11 that ada edits in, owned by lin with an admin and a
@@ -593,6 +596,88 @@ impl Backend for Fake {
         Ok(())
     }
 
+    async fn api_keys(
+        &self,
+        _req: &Parts,
+        caller: &String,
+        workspace: i64,
+    ) -> Result<Vec<ApiKey>, BackendError> {
+        let role = self.role(caller, workspace)?;
+        let me = self.me(caller);
+        let mut list = self
+            .keys
+            .lock()
+            .unwrap()
+            .get(&workspace)
+            .cloned()
+            .unwrap_or_default();
+        list.retain(|k| manages(&role, "viewer") || k.owner == me);
+        list.reverse();
+        Ok(list)
+    }
+
+    async fn create_api_key(
+        &self,
+        _req: &Parts,
+        caller: &String,
+        workspace: i64,
+        new: &NewKey,
+    ) -> Result<CreatedKey, BackendError> {
+        let role = self.role(caller, workspace)?;
+        let grants = role_scopes(&role);
+        if let Some(s) = new.scopes.iter().find(|s| !grants.contains(&s.as_str())) {
+            return Err(rejected(
+                400,
+                &format!("the {role} role grants only {}, not {s}", grants.join(", ")),
+            ));
+        }
+        let mut all = self.keys.lock().unwrap();
+        let list = all.entry(workspace).or_default();
+        let id = list.iter().map(|k| k.id).max().unwrap_or(100) + 1;
+        let key = ApiKey {
+            id,
+            owner: self.me(caller),
+            name: new.name.clone(),
+            scopes: new.scopes.clone(),
+            created_at: "2026-12-24T02:00:00Z".into(),
+            expires_at: new
+                .expires_in_days
+                .map(|d| format!("2027-01-{:02}T02:00:00Z", d.min(31))),
+            rotated_to: None,
+            owner_role: Some(role),
+        };
+        list.push(key.clone());
+        Ok(CreatedKey {
+            key,
+            secret: format!("rlk_{id:064}"),
+        })
+    }
+
+    async fn revoke_api_key(
+        &self,
+        _req: &Parts,
+        caller: &String,
+        workspace: i64,
+        id: i64,
+    ) -> Result<(), BackendError> {
+        let role = self.role(caller, workspace)?;
+        let me = self.me(caller);
+        let mut all = self.keys.lock().unwrap();
+        let list = all.entry(workspace).or_default();
+        let i = list
+            .iter()
+            .position(|k| k.id == id && (k.owner == me || manages(&role, "viewer")))
+            .ok_or_else(|| rejected(404, "this workspace has no such active key"))?;
+        if !may_revoke(&role, &me, &list[i]) {
+            return Err(rejected(
+                403,
+                &format!("the {role} role cannot revoke an owner's key"),
+            ));
+        }
+        list.remove(i);
+        Ok(())
+    }
+
     async fn invitation(
         &self,
         _req: &Parts,
@@ -666,6 +751,20 @@ impl Backend for Fake {
             workspace_name: preview.workspace_name,
             role: preview.role,
         })
+    }
+}
+
+/// A key as the fake stores it.
+pub fn key(id: i64, owner: &str, role: Option<&str>) -> ApiKey {
+    ApiKey {
+        id,
+        owner: owner.into(),
+        name: format!("key of {owner}"),
+        scopes: vec!["links:read".into(), "stats:read".into()],
+        created_at: "2026-12-20T08:00:00Z".into(),
+        expires_at: None,
+        rotated_to: None,
+        owner_role: role.map(str::to_owned),
     }
 }
 

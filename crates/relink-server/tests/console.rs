@@ -1096,3 +1096,321 @@ async fn console_members_roles_and_invitations() {
     );
     h.shutdown().await;
 }
+
+/// The secret in a page that has just created a key.
+fn secret_in(html: &str) -> String {
+    let at = html
+        .find("id=\"key-secret\" type=\"text\" value=\"")
+        .expect("a new key")
+        + 35;
+    html[at..at + 68].to_owned()
+}
+
+/// A key for `owner` in `workspace`, made as the command line makes one.
+async fn cli_key(h: &Harness, owner: &str, workspace: i64, name: &str) -> (i64, String) {
+    let secret = relink_server::auth::generate_key();
+    let info = h
+        .store
+        .create_api_key(&relink_server::store::NewApiKey {
+            owner,
+            name,
+            hash: relink_server::auth::hash_key(&secret),
+            workspace_id: Some(workspace),
+            scopes: relink_server::auth::Scopes::ALL,
+            lifetime: None,
+        })
+        .await
+        .unwrap();
+    (info.id, secret)
+}
+
+#[tokio::test]
+async fn console_api_keys_are_created_and_revoked_as_the_session() {
+    let idp = Idp::start().await;
+    let Some(mut h) = start(&idp, &[]).await else {
+        return;
+    };
+    let session = sign_in(&h, &idp, grace()).await;
+    let team: i64 =
+        sqlx::query_scalar("INSERT INTO workspaces (name) VALUES ('team') RETURNING id")
+            .fetch_one(h.store.pool())
+            .await
+            .unwrap();
+    for (member, role) in [("alice", "owner"), ("bob", "editor"), ("grace", "admin")] {
+        sqlx::query(
+            "INSERT INTO workspace_members (workspace_id, member, role) VALUES ($1, $2, $3)",
+        )
+        .bind(team)
+        .bind(member)
+        .bind(role)
+        .execute(h.store.pool())
+        .await
+        .unwrap();
+    }
+    let (alice_key, _) = cli_key(&h, "alice", team, "alice's").await;
+    let (bob_key, bob_secret) = cli_key(&h, "bob", team, "bob's <ci>").await;
+    // Alice's personal key, in another workspace, from the harness.
+    let elsewhere: i64 =
+        sqlx::query_scalar("SELECT id FROM api_keys WHERE owner = 'alice' AND workspace_id <> $1")
+            .bind(team)
+            .fetch_one(h.store.pool())
+            .await
+            .unwrap();
+    let jar = format!("relink_session={session}; relink_console_ws={team}");
+
+    // An admin sees every key here, and may revoke bob's but not alice's.
+    let (status, _, html) = page(&h, "/console/keys", Some(&jar)).await;
+    assert_eq!(status, 200, "{html}");
+    assert!(html.contains("bob&#39;s &#60;ci&#62;"), "{html}");
+    assert!(html.contains("alice&#39;s"));
+    assert!(!html.contains(&format!("#{elsewhere}<")));
+    assert!(html.contains(&format!("name=\"id\" value=\"{bob_key}\"")));
+    assert!(!html.contains(&format!("name=\"id\" value=\"{alice_key}\"")));
+    let csrf = csrf_in(&html);
+
+    // Bob's key works, and is cached.
+    let (status, _) = h
+        .api(reqwest::Method::GET, "/v1/links", &bob_secret, None)
+        .await;
+    assert_eq!(status, 200);
+
+    // Grace creates a key for herself: shown once, working at once, in
+    // this workspace only, with the scopes and lifetime asked for.
+    let resp = form(
+        &h,
+        "/console/keys",
+        &jar,
+        &format!("csrf={csrf}&name=deploy&scope=links%3Aread&scope=stats%3Aread&days=30"),
+    )
+    .await;
+    assert_eq!(resp.status(), 201);
+    let html = resp.text().await.unwrap();
+    let secret = secret_in(&html);
+    assert!(secret.starts_with("rlk_"), "{secret}");
+    assert!(html.contains("<strong>deploy</strong> created with links:read, stats:read, until"));
+    let row = sqlx::query(
+        "SELECT id, owner, workspace_id, scopes, extract(epoch FROM expires_at - created_at)::float8 AS life, key_hash \
+           FROM api_keys WHERE name = 'deploy'",
+    )
+    .fetch_one(h.store.pool())
+    .await
+    .unwrap();
+    let grace_key: i64 = row.get("id");
+    assert_eq!(row.get::<String, _>("owner"), "grace");
+    assert_eq!(row.get::<i64, _>("workspace_id"), team);
+    assert_eq!(
+        row.get::<Vec<String>, _>("scopes"),
+        vec!["links:read", "stats:read"]
+    );
+    assert_eq!(row.get::<f64, _>("life"), 30.0 * 86_400.0);
+    assert_eq!(
+        row.get::<Vec<u8>, _>("key_hash"),
+        relink_server::auth::hash_key(&secret).to_vec()
+    );
+    let (status, body) = h
+        .api(reqwest::Method::GET, "/v1/links", &secret, None)
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, _) = h
+        .api(
+            reqwest::Method::POST,
+            "/v1/links",
+            &secret,
+            Some(json!({"url": "https://example.com/"})),
+        )
+        .await;
+    assert_eq!(status, 403, "links:write was not asked for");
+    let (_, _, html) = page(&h, "/console/keys", Some(&jar)).await;
+    assert!(!html.contains(&secret), "shown once");
+
+    // The role is read when the key is made: grace, made a viewer behind
+    // the console's back, cannot give a key more than a viewer has.
+    sqlx::query(
+        "UPDATE workspace_members SET role = 'viewer' WHERE workspace_id = $1 AND member = 'grace'",
+    )
+    .bind(team)
+    .execute(h.store.pool())
+    .await
+    .unwrap();
+    let resp = form(
+        &h,
+        "/console/keys",
+        &jar,
+        &format!("csrf={csrf}&name=more&scope=links%3Awrite"),
+    )
+    .await;
+    assert_eq!(resp.status(), 400);
+    assert!(
+        resp.text()
+            .await
+            .unwrap()
+            .contains("the viewer role grants only links:read, stats:read, not links:write")
+    );
+    // As a viewer she no longer sees bob's key, and cannot tell it exists.
+    let resp = form(
+        &h,
+        "/console/keys/revoke",
+        &jar,
+        &format!("csrf={csrf}&id={bob_key}"),
+    )
+    .await;
+    assert_eq!(resp.status(), 404);
+    sqlx::query(
+        "UPDATE workspace_members SET role = 'admin' WHERE workspace_id = $1 AND member = 'grace'",
+    )
+    .bind(team)
+    .execute(h.store.pool())
+    .await
+    .unwrap();
+
+    // Refusals: the owner's key, a key in another workspace, a bad lifetime.
+    for (body, status, message) in [
+        (
+            format!("id={alice_key}"),
+            403,
+            "the admin role cannot revoke an owner's key",
+        ),
+        (
+            format!("id={elsewhere}"),
+            404,
+            "this workspace has no such active key",
+        ),
+    ] {
+        let resp = form(
+            &h,
+            "/console/keys/revoke",
+            &jar,
+            &format!("csrf={csrf}&{body}"),
+        )
+        .await;
+        assert_eq!(resp.status(), status, "{body}");
+        let html = resp.text().await.unwrap();
+        assert!(
+            html.contains(&message.replace('\'', "&#39;")),
+            "{body}: {html}"
+        );
+    }
+
+    // Revoking bob's key ends it here at once, although it was cached.
+    let resp = form(
+        &h,
+        "/console/keys/revoke",
+        &jar,
+        &format!("csrf={csrf}&id={bob_key}"),
+    )
+    .await;
+    assert_eq!(resp.status(), 303);
+    assert_eq!(resp.headers()["location"], "/console/keys?done=revoked");
+    let (status, _) = h
+        .api(reqwest::Method::GET, "/v1/links", &bob_secret, None)
+        .await;
+    assert_eq!(status, 401);
+    let resp = form(
+        &h,
+        "/console/keys/revoke",
+        &jar,
+        &format!("csrf={csrf}&id={bob_key}"),
+    )
+    .await;
+    assert_eq!(resp.status(), 404, "already revoked");
+    // And her own.
+    let resp = form(
+        &h,
+        "/console/keys/revoke",
+        &jar,
+        &format!("csrf={csrf}&id={grace_key}"),
+    )
+    .await;
+    assert_eq!(resp.status(), 303);
+    let (status, _) = h
+        .api(reqwest::Method::GET, "/v1/links", &secret, None)
+        .await;
+    assert_eq!(status, 401);
+    let (_, _, html) = page(&h, "/console/keys", Some(&jar)).await;
+    assert!(
+        !html.contains("<th scope=\"row\">deploy") && !html.contains("bob&#39;s"),
+        "{html}"
+    );
+    assert!(html.contains("alice&#39;s"));
+
+    // The audit chain: grace through her session for the console's
+    // changes, the command line for the keys made there.
+    let rows = sqlx::query(
+        "SELECT actor, via, action, target, after->'scopes' AS scopes, \
+                after ? 'revoked_at' AS revoked FROM audit_log \
+          WHERE workspace_id = $1 AND action LIKE 'key.%' ORDER BY seq",
+    )
+    .bind(team)
+    .fetch_all(h.store.pool())
+    .await
+    .unwrap();
+    let got: Vec<(Option<String>, String, String, String, bool)> = rows
+        .iter()
+        .map(|r| {
+            let via: String = r.get("via");
+            (
+                r.get("actor"),
+                via.split(':').next().unwrap().to_owned(),
+                r.get("action"),
+                r.get("target"),
+                r.get("revoked"),
+            )
+        })
+        .collect();
+    let g = Some("grace".to_owned());
+    assert_eq!(
+        got,
+        vec![
+            (
+                None,
+                "cli".into(),
+                "key.create".into(),
+                format!("key:{alice_key}"),
+                false
+            ),
+            (
+                None,
+                "cli".into(),
+                "key.create".into(),
+                format!("key:{bob_key}"),
+                false
+            ),
+            (
+                g.clone(),
+                "session".into(),
+                "key.create".into(),
+                format!("key:{grace_key}"),
+                false
+            ),
+            (
+                g.clone(),
+                "session".into(),
+                "key.revoke".into(),
+                format!("key:{bob_key}"),
+                true
+            ),
+            (
+                g,
+                "session".into(),
+                "key.revoke".into(),
+                format!("key:{grace_key}"),
+                true
+            ),
+        ]
+    );
+    assert_eq!(
+        rows[2].get::<Value, _>("scopes"),
+        json!(["links:read", "stats:read"])
+    );
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_relink"))
+        .arg("audit-verify")
+        .env("RELINK_DATABASE_URL", &h.db.url)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    h.shutdown().await;
+}
