@@ -737,6 +737,31 @@ async fn reconciliation_repairs_domain_drift() {
     assert_eq!(kv.hostnames(), ["a.relink-docs.net", "b.relink-docs.net"]);
     assert_eq!(sync.reconcile_once().await.unwrap(), 0);
 
+    // Republishing queues every published key even though KV has them all,
+    // and each is written again with a newer version in front. The link on
+    // the unverified domain stays out.
+    let before = kv.values.lock().unwrap().clone();
+    assert_eq!(
+        relink_server::kvsync::republish_all(&store).await.unwrap(),
+        6
+    );
+    assert_eq!(store.outbox_len().await.unwrap(), 6);
+    assert_eq!(sync.round().await, 6);
+    let after = kv.values.lock().unwrap().clone();
+    assert_eq!(kv.keys(), all);
+    let rv = |v: &str| -> u64 {
+        serde_json::from_str::<serde_json::Value>(v).unwrap()["rv"]
+            .as_u64()
+            .unwrap()
+    };
+    for key in all {
+        assert!(
+            rv(&after[key]) > rv(&before[key]),
+            "{key} was not written again with a newer version"
+        );
+    }
+    assert_eq!(sync.reconcile_once().await.unwrap(), 0);
+
     // More hostnames than one page: listing pages through all of them.
     for i in 0..5 {
         kv.hostnames

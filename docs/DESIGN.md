@@ -1325,7 +1325,9 @@ Workers KV are another matter. KV reconciliation (`RELINK_KV_RECONCILE_S`,
 an hour) compares key lists, so keys of links the restore took away are
 deleted and links it brought back are published again; but a link that
 exists on both sides with different contents, `two` below, keeps its
-newer copy at the edge until it is next written.
+newer copy at the edge until it is next written. Run `relink
+kv-republish` once the restored database is serving to write every
+published record to KV again.
 
 `check-restore.sh` is the test, run nightly by
 `.github/workflows/restore-check.yml` and on every change to the
@@ -1960,6 +1962,16 @@ hold names relink did not add. If the hostname list fails, the whole
 reconciliation fails and runs again on the next tick, rather than queueing
 every domain. Domains verified before migration 0013 are published by the
 first reconciliation after it.
+
+After a point-in-time restore, or after the KV namespace is restored from an
+old copy, a key that exists on both sides can still hold older contents, and
+reconciliation does not look at contents. `relink kv-republish` repairs that:
+it queues every published link and every verified domain's `host:` key, in
+pages of 5,000, and prints `queued=N`. The running workers then write each
+record again with a new version, which the edge also hears of through the
+invalidation channel. Run it once the restored database is serving; it adds
+one KV write per published link, so on a large namespace the workers take a
+while to drain it, at the rate they always write.
 
 Disabled links are published with `enabled: false` rather than deleted, so
 the edge answers 404 itself instead of asking the origin every time. Publishing

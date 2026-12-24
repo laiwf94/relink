@@ -313,6 +313,10 @@ $ ./examples/pitr/prune.sh /backups/relink 7
 $ ./examples/pitr/restore.sh /backups/relink /var/lib/postgresql/restored "10 minutes ago" --start --port 5433
 ```
 
+Links the restore changed back keep serving their newer copy from Workers KV
+until written again; `relink kv-republish` queues every published link and
+verified domain for that, once the restored database is serving.
+
 `examples/pitr/check-restore.sh` runs all of it against a throwaway
 cluster: relink writes links, an accident deletes and changes some, the
 primary is lost, and restores to chosen seconds and to the archive's end

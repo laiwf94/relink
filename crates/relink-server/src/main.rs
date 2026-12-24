@@ -23,6 +23,10 @@
 //!                             elsewhere), also check those entries are
 //!                             unchanged. Exits non-zero at the first break
 //! relink kv-record CODE       print the JSON the edge would get for CODE
+//! relink kv-republish         queue every published link and verified
+//!                             domain for writing to KV again, with new
+//!                             versions; run it after restoring the
+//!                             database or the KV namespace
 //! relink plan-set NAME [--links N|unlimited] [--monthly-clicks N|unlimited]
 //!                  [--domains N|unlimited]
 //!                             create a plan or change its limits (omitted
@@ -172,7 +176,7 @@ use relink_server::store::{KeyInfo, NewApiKey};
 
 const USAGE: &str = "usage: relink [serve | migrate | create-key OWNER [NAME] [--workspace ID] \
                      [--scopes LIST] [--expires-in DURATION] | rotate-key ID [--overlap DURATION] \
-                     | revoke-key ID | kv-record CODE \
+                     | revoke-key ID | kv-record CODE | kv-republish \
                      | audit-verify [--workspace ID] [--anchors WORKSPACE:SEQ:HASH,...] \
                      | plan-set NAME [--links N|unlimited] [--monthly-clicks N|unlimited] \
                        [--domains N|unlimited] \
@@ -190,6 +194,7 @@ async fn main() -> ExitCode {
         ["rotate-key", rest @ ..] => rotate_key(rest).await,
         ["revoke-key", id] => revoke_key(id).await,
         ["kv-record", code] => kv_record(code).await,
+        ["kv-republish"] => kv_republish().await,
         ["audit-verify", rest @ ..] => audit_verify(rest).await,
         ["plan-set", rest @ ..] => plan_set(rest).await,
         ["plan-assign", rest @ ..] => plan_assign(rest).await,
@@ -389,6 +394,15 @@ async fn plan_assign(args: &[&str]) -> Result<(), String> {
         describe_plan(&new),
         old.name
     );
+    Ok(())
+}
+
+async fn kv_republish() -> Result<(), String> {
+    let (_, db) = prepare().await?;
+    let queued = relink_server::kvsync::republish_all(&db)
+        .await
+        .map_err(|e| e.to_string())?;
+    println!("queued={queued}");
     Ok(())
 }
 

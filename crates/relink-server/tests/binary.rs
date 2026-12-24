@@ -70,6 +70,7 @@ fn usage_and_configuration_errors() {
         &["plan-assign", "1"],
         &["plan-assign", "x", "free"],
         &["plan-list", "extra"],
+        &["kv-republish", "extra"],
         &["workspace-trust"],
         &["workspace-trust", "x"],
         &["workspace-trust", "1", "2"],
@@ -341,4 +342,61 @@ fn free_port() -> u16 {
         .local_addr()
         .unwrap()
         .port()
+}
+
+#[tokio::test]
+async fn kv_republish_queues_every_published_link() {
+    let Some(admin) = admin_url() else { return };
+    let db = TestDb::create(&admin).await;
+    let out = relink(&db.url, &["create-key", "alice"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut conn = <sqlx::PgConnection as sqlx::Connection>::connect(&db.url)
+        .await
+        .unwrap();
+    let count = |sql: &'static str| {
+        let url = db.url.clone();
+        async move {
+            let mut conn = <sqlx::PgConnection as sqlx::Connection>::connect(&url)
+                .await
+                .unwrap();
+            sqlx::query_scalar::<_, i64>(sql)
+                .fetch_one(&mut conn)
+                .await
+                .unwrap()
+        }
+    };
+    let out = relink(&db.url, &["kv-republish"]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "queued=0\n");
+
+    let ws: i64 = sqlx::query_scalar("SELECT id FROM workspaces WHERE personal_owner = 'alice'")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    for code in ["one", "two"] {
+        sqlx::query(
+            "INSERT INTO links (code, owner, workspace_id, destinations)
+             VALUES ($1, 'alice', $2, '[{\"url\":\"https://example.com/\",\"weight\":1}]')",
+        )
+        .bind(code)
+        .bind(ws)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
+    sqlx::query("DELETE FROM kv_outbox")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let out = relink(&db.url, &["kv-republish"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "queued=2\n");
+    assert_eq!(count("SELECT count(*) FROM kv_outbox").await, 2);
 }

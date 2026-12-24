@@ -705,6 +705,41 @@ impl KvSync {
     }
 }
 
+/// Queues every published link and every verified domain's `host:` record,
+/// whether or not KV already holds it, so the workers write each again with
+/// a new version. Reconciliation only compares key sets; this is the repair
+/// after the database or the namespace was restored to older contents.
+/// Returns how many keys were queued.
+pub async fn republish_all(db: &Db) -> Result<usize, KvError> {
+    let mut queued = 0;
+    let mut after = (0, String::new());
+    loop {
+        let (keys, next) = db
+            .published_links_after(&after, 5_000)
+            .await
+            .map_err(|e| KvError(format!("listing links: {e}")))?;
+        db.enqueue_outbox(&keys)
+            .await
+            .map_err(|e| KvError(format!("queueing links: {e}")))?;
+        queued += keys.len();
+        match next {
+            Some(n) => after = n,
+            None => break,
+        }
+    }
+    let hosts: Vec<String> = db
+        .verified_domains()
+        .await
+        .map_err(|e| KvError(format!("listing domains: {e}")))?
+        .into_iter()
+        .map(|d| host_kv_key(&d.hostname))
+        .collect();
+    db.enqueue_outbox(&hosts)
+        .await
+        .map_err(|e| KvError(format!("queueing domains: {e}")))?;
+    Ok(queued + hosts.len())
+}
+
 /// What the edge is sent for `link`, if anything. A link that was taken
 /// down is sent as its tombstone, protected or not: the edge answers it
 /// with the warning page and the destination never reaches KV. A protected
