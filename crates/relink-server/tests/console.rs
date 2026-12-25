@@ -2113,3 +2113,317 @@ async fn console_webhooks_and_audit_log_go_through_the_apis_checks() {
     );
     h.shutdown().await;
 }
+
+const BOUNDARY: &str = "----relinkConsoleTest";
+
+/// The import form as a browser sends it: the token, the format and the
+/// file, as `multipart/form-data`.
+fn import_form(csrf: &str, format: &str, filename: &str, file: &[u8]) -> Vec<u8> {
+    let mut body = format!(
+        "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"csrf\"\r\n\r\n{csrf}\r\n\
+         --{BOUNDARY}\r\nContent-Disposition: form-data; name=\"format\"\r\n\r\n{format}\r\n\
+         --{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n\
+         Content-Type: text/csv\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(file);
+    body.extend_from_slice(format!("\r\n--{BOUNDARY}--\r\n").as_bytes());
+    body
+}
+
+async fn send_import(h: &Harness, jar: &str, body: Vec<u8>) -> reqwest::Response {
+    h.http
+        .post(format!("{}/console/jobs/import", h.base))
+        .header(header::COOKIE, jar)
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={BOUNDARY}"),
+        )
+        .body(body)
+        .send()
+        .await
+        .unwrap()
+}
+
+/// The job a form's redirect names: `/console/jobs/{id}?done=...`.
+fn job_in(resp: &reqwest::Response) -> i64 {
+    let location = resp.headers()[header::LOCATION].to_str().unwrap();
+    let rest = location.strip_prefix("/console/jobs/").expect(location);
+    rest.split('?').next().unwrap().parse().unwrap()
+}
+
+/// Runs the job queue until no job is left to run.
+async fn drain_jobs(h: &Harness) {
+    let worker = relink_server::jobs::JobWorker::new(h.app().clone());
+    for _ in 0..10_000 {
+        if !worker.round().await {
+            return;
+        }
+    }
+    panic!("jobs never finished");
+}
+
+#[tokio::test]
+async fn console_imports_and_exports_run_on_the_job_queue() {
+    let idp = Idp::start().await;
+    let Some(h) = start(
+        &idp,
+        &[
+            ("RELINK_JOBS_ENABLED", "false"),
+            ("RELINK_ALLOW_PRIVATE_DESTINATIONS", "true"),
+            ("RELINK_JOB_MAX_UPLOAD_MB", "1"),
+        ],
+    )
+    .await
+    else {
+        return;
+    };
+    let session = sign_in(&h, &idp, grace()).await;
+    let mut teams = Vec::new();
+    for (name, grace_role) in [("team", "editor"), ("readers", "viewer")] {
+        let id: i64 = sqlx::query_scalar("INSERT INTO workspaces (name) VALUES ($1) RETURNING id")
+            .bind(name)
+            .fetch_one(h.store.pool())
+            .await
+            .unwrap();
+        for (member, role) in [("alice", "owner"), ("grace", grace_role)] {
+            sqlx::query(
+                "INSERT INTO workspace_members (workspace_id, member, role) VALUES ($1, $2, $3)",
+            )
+            .bind(id)
+            .bind(member)
+            .bind(role)
+            .execute(h.store.pool())
+            .await
+            .unwrap();
+        }
+        teams.push(id);
+    }
+    let (team, readers) = (teams[0], teams[1]);
+    let (_, alice_secret) = cli_key(&h, "alice", team, "alice's").await;
+    let jar = format!("relink_session={session}; relink_console_ws={team}");
+
+    let (status, _, html) = page(&h, "/console/jobs", Some(&jar)).await;
+    assert_eq!(status, 200, "{html}");
+    assert!(html.contains("This workspace has no jobs yet."));
+    assert!(html.contains("enctype=\"multipart/form-data\""));
+    let csrf = csrf_in(&html);
+
+    // An import: two good rows and one the API refuses, by number.
+    let file = b"code,url,tags\r\nfromcsv1,https://one.example/a,\"x,y\"\r\nfromcsv2,notaurl,\r\nfromcsv3,https://three.example/,\r\n";
+    let resp = send_import(&h, &jar, import_form(&csrf, "auto", "links.csv", file)).await;
+    assert_eq!(resp.status(), 303, "{:?}", resp.text().await);
+    let import = job_in(&resp);
+    let queued = resp.headers()[header::LOCATION]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(queued, format!("/console/jobs/{import}?done=queued"));
+    let (_, _, html) = page(&h, &queued, Some(&jar)).await;
+    assert!(html.contains("Job queued."), "{html}");
+    assert!(html.contains(&format!("#{import} Import (CSV)")));
+    assert!(html.contains("<strong>queued</strong>"));
+    assert!(html.contains("0 of 3 rows (0%)"));
+    assert!(html.contains("Cancel the job"));
+    drain_jobs(&h).await;
+    let (_, _, html) = page(&h, &format!("/console/jobs/{import}"), Some(&jar)).await;
+    assert!(html.contains("<strong>succeeded</strong>"), "{html}");
+    assert!(html.contains("3 of 3 rows (100%)"));
+    assert!(html.contains("<dt>Succeeded</dt><dd>2</dd>"));
+    assert!(html.contains("<dt>Failed</dt><dd>1</dd>"));
+    assert!(html.contains("Every row that failed"));
+    assert!(html.contains("<tr><th scope=\"row\">2</th><td><code>invalid_argument</code>"));
+    assert!(!html.contains("Cancel the job"));
+    // The API sees the same job, made by grace, and its links.
+    let (_, api) = h
+        .api(
+            reqwest::Method::GET,
+            &format!("/v1/jobs/{import}"),
+            &alice_secret,
+            None,
+        )
+        .await;
+    assert_eq!(api["created_by"], "grace");
+    assert_eq!(api["succeeded"], 2);
+    assert_eq!(api["errors"][0]["row"], 2);
+    let (status, link) = h
+        .api(
+            reqwest::Method::GET,
+            "/v1/links/fromcsv1",
+            &alice_secret,
+            None,
+        )
+        .await;
+    assert_eq!(status, 200, "{link}");
+    assert_eq!(link["tags"], json!(["x", "y"]));
+    let via: String = sqlx::query_scalar(
+        "SELECT via FROM audit_log WHERE workspace_id = $1 AND action = 'job.create' \
+          ORDER BY seq LIMIT 1",
+    )
+    .bind(team)
+    .fetch_one(h.store.pool())
+    .await
+    .unwrap();
+    assert!(via.starts_with("session:"), "{via}");
+
+    // An export of every link, downloaded as the API would give it.
+    let resp = form(
+        &h,
+        "/console/jobs/export",
+        &jar,
+        &format!("csrf={csrf}&format=csv&domain="),
+    )
+    .await;
+    assert_eq!(resp.status(), 303);
+    let export = job_in(&resp);
+    let (status, _, html) = page(&h, &format!("/console/jobs/{export}/download"), Some(&jar)).await;
+    assert_eq!(status, 409, "not finished yet");
+    assert!(html.contains("the export has not succeeded; it is queued"));
+    drain_jobs(&h).await;
+    let (_, _, html) = page(&h, &format!("/console/jobs/{export}"), Some(&jar)).await;
+    assert!(html.contains(&format!(
+        "href=\"/console/jobs/{export}/download\" download"
+    )));
+    let resp = h
+        .http
+        .get(format!("{}/console/jobs/{export}/download", h.base))
+        .header(header::COOKIE, &jar)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers()[header::CONTENT_DISPOSITION],
+        format!("attachment; filename=\"links-{export}.csv\"").as_str()
+    );
+    assert_eq!(
+        resp.headers()[header::CONTENT_TYPE],
+        "text/csv; charset=utf-8"
+    );
+    assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+    let console_file = resp.bytes().await.unwrap();
+    let api_file = h
+        .http
+        .get(format!("{}/v1/jobs/{export}/output", h.base))
+        .bearer_auth(&alice_secret)
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(console_file, api_file);
+    let text = String::from_utf8(console_file.to_vec()).unwrap();
+    assert!(text.starts_with("code,domain,short_url,url,"), "{text}");
+    assert!(text.contains("fromcsv1,") && text.contains("fromcsv3,"));
+    assert!(!text.contains("fromcsv2"));
+    // An export limited to a domain the workspace does not have.
+    let resp = form(
+        &h,
+        "/console/jobs/export",
+        &jar,
+        &format!("csrf={csrf}&format=ndjson&domain=nowhere.example"),
+    )
+    .await;
+    assert_eq!(resp.status(), 400);
+    assert!(
+        resp.text()
+            .await
+            .unwrap()
+            .contains("domain: nowhere.example is not a domain of this workspace")
+    );
+
+    // Cancelled before it ran.
+    let resp = form(
+        &h,
+        "/console/jobs/export",
+        &jar,
+        &format!("csrf={csrf}&format=ndjson"),
+    )
+    .await;
+    let cancelled = job_in(&resp);
+    let resp = form(
+        &h,
+        &format!("/console/jobs/{cancelled}/cancel"),
+        &jar,
+        &format!("csrf={csrf}"),
+    )
+    .await;
+    assert_eq!(resp.status(), 303);
+    let (_, _, html) = page(&h, &format!("/console/jobs/{cancelled}"), Some(&jar)).await;
+    assert!(html.contains("<strong>cancelled</strong>"), "{html}");
+    let resp = form(
+        &h,
+        &format!("/console/jobs/{cancelled}/cancel"),
+        &jar,
+        &format!("csrf={csrf}"),
+    )
+    .await;
+    assert!(resp.status().is_client_error());
+
+    // The list, newest first.
+    let (_, _, html) = page(&h, "/console/jobs", Some(&jar)).await;
+    let at = |id: i64| {
+        html.find(&format!("<a href=\"/console/jobs/{id}\">"))
+            .unwrap()
+    };
+    assert!(at(cancelled) < at(export) && at(export) < at(import));
+
+    // Refused whole: too big, cut short, no header row; nothing is queued.
+    let jobs_now = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM jobs WHERE workspace_id = $1")
+            .bind(team)
+            .fetch_one(h.store.pool())
+            .await
+            .unwrap()
+    };
+    let before = jobs_now().await;
+    let mut big = b"url\n".to_vec();
+    while big.len() <= 1 << 20 {
+        big.extend_from_slice(b"https://example.com/a/long/enough/path\n");
+    }
+    let resp = send_import(&h, &jar, import_form(&csrf, "csv", "big.csv", &big)).await;
+    assert_eq!(resp.status(), 413);
+    assert!(
+        resp.text()
+            .await
+            .unwrap()
+            .contains("an import is at most 1 MB")
+    );
+    let mut cut = import_form(&csrf, "csv", "a.csv", b"url\nhttps://a.example/\n");
+    cut.truncate(cut.len() - 20);
+    let resp = send_import(&h, &jar, cut).await;
+    assert_eq!(resp.status(), 400);
+    assert!(
+        resp.text()
+            .await
+            .unwrap()
+            .contains("could not read the request body")
+    );
+    let resp = send_import(&h, &jar, import_form(&csrf, "csv", "a.csv", b"")).await;
+    assert_eq!(resp.status(), 400);
+    assert_eq!(jobs_now().await, before);
+
+    // A viewer exports but may not import.
+    let viewer = format!("relink_session={session}; relink_console_ws={readers}");
+    let (_, _, html) = page(&h, "/console/jobs", Some(&viewer)).await;
+    assert!(!html.contains("/console/jobs/import"));
+    let resp = send_import(
+        &h,
+        &viewer,
+        import_form(&csrf, "csv", "a.csv", b"url\nhttps://a.example/\n"),
+    )
+    .await;
+    assert_eq!(resp.status(), 403);
+    let resp = form(
+        &h,
+        "/console/jobs/export",
+        &viewer,
+        &format!("csrf={csrf}&format=csv"),
+    )
+    .await;
+    assert_eq!(resp.status(), 303);
+    // Another workspace's job is not there.
+    let (status, _, _) = page(&h, &format!("/console/jobs/{import}"), Some(&viewer)).await;
+    assert_eq!(status, 404);
+}

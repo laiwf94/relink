@@ -579,6 +579,49 @@ statement timeout. A filter no entry could match (an action that is not
 lowercase words, a member name that is not one) is refused with what is
 wrong, rather than answered with nothing.
 
+#### Import and export
+
+`/console/jobs` lists the workspace's jobs (imports, exports and bulk
+changes) newest first, 50 to a page, each with its state, rows done out of
+the total as a bar and in words, and failed rows. It has the export form,
+for every member as `links:read` allows (CSV or NDJSON, every link or only
+those on one of the workspace's custom domains), and the import form, for
+every role but viewer. `/console/jobs/{id}` shows one job: its counts, when
+it was created, started and finished, why it failed, the first 100 rows
+that failed with the API's error code and message for each, a Cancel
+button while it is queued or running, and for a finished export a download
+of its file (`/console/jobs/{id}/download`, sent as an attachment with
+`no-store` and a sandboxing content security policy). The pages run no
+script, so a running job's page offers a Reload link rather than
+refreshing itself, which WCAG 2.2.1 would count against it.
+
+They call the job queue's own functions ("Bulk jobs", below):
+`Tenant::create_export`, `create_import` and `cancel_job` with the
+session's role in the workspace, and `jobs::list` and `jobs::output`,
+which `GET /v1/jobs` and `GET /v1/jobs/{id}/output` now call too. So the
+console gets the same limit of 10 active jobs a workspace, the same audit
+entry (`job.create`, with the session as the actor), the same cursor
+paging and the same refusal to download an export that has not succeeded.
+
+A browser sends a file only as `multipart/form-data`, and an import can be
+hundreds of megabytes, so the console reads that format itself as a stream
+(`relink-console`'s `multipart` module) rather than through a form
+extractor that would hold the body. The session is checked before any of
+the body is read. The fields before the file, the CSRF token and the
+format, are read whole but bounded (1 KiB each, at most eight); the token
+is checked before any of the file is read, so a forged form uploads
+nothing. The file's part is then handed to `create_import` as the body
+stream it reads for `POST /v1/jobs/import`: pieces of about 16 KiB, which
+end where the part's closing boundary begins. Up to the boundary's length
+less one byte is held back between pieces in case it is the start of the
+boundary, so memory stays a few kilobytes whatever the size of the file,
+and `RELINK_JOB_MAX_UPLOAD_MB` bounds it as it does an API upload. A body
+that ends, or a connection that breaks, before that boundary is an error
+in the stream, not a shorter file: `create_import` then rolls back its
+transaction and nothing is queued. The format is the one chosen in the
+form, or else the file name's extension (`.csv`, `.ndjson`, `.jsonl`) or
+the part's content type. Fields after the file are not read.
+
 ### Audit log
 
 Every change made by a person or an operator is appended to an audit log

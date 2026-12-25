@@ -1,0 +1,52 @@
+{% extends "base.html" %}
+{% block content %}
+{%- if let Some(n) = notice %}
+<p class="notice" role="status">{{ n }}</p>
+{%- endif %}
+<p><a href="/console/jobs">All jobs</a></p>
+<h2>#{{ job.id }} {{ job.label() }}</h2>
+<dl class="facts">
+  <dt>State</dt><dd><strong>{{ job.state }}</strong></dd>
+  <dt>Progress</dt><dd><progress max="100" value="{{ job.percent() }}" aria-hidden="true"></progress> {{ job.progress() }}</dd>
+  <dt>Succeeded</dt><dd>{{ job.succeeded }}</dd>
+  <dt>Failed</dt><dd>{{ job.failed }}</dd>
+  <dt>Created</dt><dd><time datetime="{{ job.created_at }}">{{ job.created() }}</time> by {{ job.created_by }}</dd>
+  {%- if let Some(t) = job.started() %}
+  <dt>Started</dt><dd><time datetime="{{ job.started_at.as_deref().unwrap_or_default() }}">{{ t }}</time></dd>
+  {%- endif %}
+  {%- if let Some(t) = job.finished() %}
+  <dt>Finished</dt><dd><time datetime="{{ job.finished_at.as_deref().unwrap_or_default() }}">{{ t }}</time></dd>
+  {%- endif %}
+</dl>
+{%- if let Some(e) = job.error %}
+<p class="error">The job failed: {{ e }}</p>
+{%- endif %}
+<div class="row-actions">
+{%- if job.downloadable() %}
+<a class="button" href="{{ job.download_href() }}" download>Download the file</a>
+{%- endif %}
+{%- if job.active() %}
+<a class="button secondary" href="{{ job.href() }}">Reload</a>
+{%- if edit %}
+<form method="post" action="{{ job.href() }}/cancel">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button type="submit" class="secondary">Cancel the job</button>
+</form>
+{%- endif %}
+{%- endif %}
+</div>
+{%- if !job.errors.is_empty() %}
+<section aria-labelledby="failed-rows">
+<h2 id="failed-rows">Rows that failed</h2>
+<table aria-labelledby="failed-rows">
+<caption>{% if job.more_errors() %}The first {{ job.errors.len() }} of {{ job.failed }} rows that failed{% else %}Every row that failed{% endif %}, with the error the API gives for it. Row 1 is the first after a CSV file's header.</caption>
+<thead><tr><th scope="col">Row</th><th scope="col">Error</th><th scope="col">Why</th></tr></thead>
+<tbody>
+{%- for e in job.errors %}
+<tr><th scope="row">{{ e.row }}</th><td><code>{{ e.code }}</code></td><td>{{ e.message }}</td></tr>
+{%- endfor %}
+</tbody>
+</table>
+</section>
+{%- endif %}
+{% endblock %}

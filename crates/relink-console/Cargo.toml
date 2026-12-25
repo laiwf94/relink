@@ -17,6 +17,9 @@ axum = { version = "=0.8.9", default-features = false, features = ["http1", "tok
 # uses, with no I/O.
 relink-core = { path = "../relink-core" }
 chrono = { workspace = true }
+# Streams the import form's file to the origin as it arrives
+# (src/multipart.rs); already in the tree through the server.
+futures-util = { version = "=0.3.34", default-features = false, features = ["alloc"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 subtle = "=2.6.1"

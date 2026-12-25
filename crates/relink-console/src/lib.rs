@@ -36,9 +36,11 @@ mod audit;
 pub mod chart;
 mod dashboard;
 mod domains;
+mod jobs;
 mod keys;
 mod links;
 mod members;
+pub mod multipart;
 mod rules;
 mod webhooks;
 
@@ -47,6 +49,10 @@ pub use dashboard::{
     Compare, Granularity, Point, Share, Stats, StatsQuery, link_param, parse_link,
 };
 pub use domains::{Certificate, CustomDomain, MAX_DOMAIN_INPUT, parse_new_domain};
+pub use jobs::{
+    Download, ExportInput, IMPORT_COLUMNS, JOB_FORMATS, Job, JobPage, JobRowError, import_format,
+    parse_export,
+};
 pub use keys::{
     ApiKey, CreatedKey, MAX_KEY_DAYS, NewKey, SCOPES, may_revoke, parse_new_key, role_scopes,
 };
@@ -460,6 +466,65 @@ pub trait Backend: Send + Sync + 'static {
         q: &AuditQuery,
     ) -> impl Future<Output = Result<AuditPage, BackendError>> + Send;
 
+    /// A page of the workspace's jobs, newest first, after `cursor`, as
+    /// `GET /v1/jobs` lists them (`links:read`, so every role).
+    fn jobs(
+        &self,
+        req: &Parts,
+        caller: &Self::Caller,
+        workspace: i64,
+        cursor: Option<&str>,
+    ) -> impl Future<Output = Result<JobPage, BackendError>> + Send;
+
+    /// One job with the first rows that failed, as `GET /v1/jobs/{id}`.
+    fn job(
+        &self,
+        req: &Parts,
+        caller: &Self::Caller,
+        workspace: i64,
+        id: i64,
+    ) -> impl Future<Output = Result<Job, BackendError>> + Send;
+
+    /// Queues an export, as `POST /v1/jobs/export`.
+    fn create_export(
+        &self,
+        req: &Parts,
+        caller: &Self::Caller,
+        workspace: i64,
+        input: &ExportInput,
+    ) -> impl Future<Output = Result<Job, BackendError>> + Send;
+
+    /// Queues an import of `file` in `format` (`csv` or `ndjson`), read as
+    /// it arrives and checked as `POST /v1/jobs/import` checks its body:
+    /// the upload limit, the header, the active-job limit. A `file` that
+    /// ends with an error queues nothing.
+    fn create_import(
+        &self,
+        req: &Parts,
+        caller: &Self::Caller,
+        workspace: i64,
+        format: &str,
+        file: axum::body::Body,
+    ) -> impl Future<Output = Result<Job, BackendError>> + Send;
+
+    /// Cancels a queued or running job, as `POST /v1/jobs/{id}/cancel`.
+    fn cancel_job(
+        &self,
+        req: &Parts,
+        caller: &Self::Caller,
+        workspace: i64,
+        id: i64,
+    ) -> impl Future<Output = Result<Job, BackendError>> + Send;
+
+    /// A finished export's file, as `GET /v1/jobs/{id}/output` streams it.
+    fn job_output(
+        &self,
+        req: &Parts,
+        caller: &Self::Caller,
+        workspace: i64,
+        id: i64,
+    ) -> impl Future<Output = Result<Download, BackendError>> + Send;
+
     /// The invitation behind the link with `token`, for the signed-in
     /// person it was sent to.
     fn invitation(
@@ -535,6 +600,12 @@ pub fn router<B: Backend>(backend: Arc<B>, cfg: ConsoleConfig) -> Router {
             "/webhooks/{id}/deliveries/{delivery}/retry",
             post(webhooks::retry::<B>),
         )
+        .route("/jobs", get(jobs::list::<B>))
+        .route("/jobs/export", post(jobs::export::<B>))
+        .route("/jobs/import", post(jobs::import::<B>))
+        .route("/jobs/{id}", get(jobs::show::<B>))
+        .route("/jobs/{id}/cancel", post(jobs::cancel::<B>))
+        .route("/jobs/{id}/download", get(jobs::download::<B>))
         .route("/audit", get(audit::show::<B>))
         .route("/keys", get(keys::show::<B>).post(keys::create::<B>))
         .route("/keys/revoke", post(keys::revoke::<B>))
@@ -558,7 +629,8 @@ pub fn router<B: Backend>(backend: Arc<B>, cfg: ConsoleConfig) -> Router {
 /// the page is about, and the token for the sign-out form.
 struct Chrome {
     /// The navigation entry the page is under: `overview`, `links`,
-    /// `analytics`, `domains`, `members`, `keys`, `webhooks` or `audit`.
+    /// `analytics`, `jobs`, `domains`, `members`, `keys`, `webhooks` or
+    /// `audit`.
     section: &'static str,
     member: String,
     display_name: Option<String>,

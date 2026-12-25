@@ -1,0 +1,81 @@
+{% extends "base.html" %}
+{% block content %}
+{%- if let Some(e) = error %}
+<p class="error" role="alert">{{ e }}</p>
+{%- endif %}
+<div class="split">
+<section aria-labelledby="export">
+<h2 id="export">Export links</h2>
+<p>Writes the workspace's links to a file you can download once the job has finished. A CSV export can be imported again as it is.</p>
+<form method="post" action="/console/jobs/export" class="stack">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <div class="field">
+    <label for="export-format">Format</label>
+    <select id="export-format" name="format">
+      {%- for f in formats %}
+      <option value="{{ f }}"{% if export.format == *f %} selected{% endif %}>{% if *f == "csv" %}CSV{% else %}NDJSON, one link per line{% endif %}</option>
+      {%- endfor %}
+    </select>
+  </div>
+  <div class="field">
+    <label for="export-domain">Links</label>
+    <select id="export-domain" name="domain">
+      <option value=""{% if export.domain.is_empty() %} selected{% endif %}>Every link</option>
+      {%- for d in domains %}
+      <option value="{{ d }}"{% if export.domain == *d %} selected{% endif %}>Only on {{ d }}</option>
+      {%- endfor %}
+    </select>
+  </div>
+  <div class="actions"><button type="submit">Export</button></div>
+</form>
+</section>
+{%- if edit %}
+<section aria-labelledby="import">
+<h2 id="import">Import links</h2>
+<p>Creates a link for each row of a file, checked as one made in the console is. Rows that fail are listed on the job's page; the others still go in.</p>
+<form method="post" action="/console/jobs/import" enctype="multipart/form-data" class="stack">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <div class="field">
+    <label for="import-format">Format</label>
+    <select id="import-format" name="format">
+      <option value="auto" selected>From the file name</option>
+      <option value="csv">CSV</option>
+      <option value="ndjson">NDJSON</option>
+    </select>
+  </div>
+  <div class="field">
+    <label for="import-file">File</label>
+    <input id="import-file" type="file" name="file" accept=".csv,.ndjson,.jsonl,text/csv,application/x-ndjson" required aria-describedby="import-file-hint">
+    <span id="import-file-hint" class="hint">A CSV file's first row names its columns: <code>url</code>, and any of {{ columns }}, or <code>param.</code> and a template parameter. An NDJSON file has one link per line, as the API's <code>POST /v1/links</code> takes it.</span>
+  </div>
+  <div class="actions"><button type="submit">Import</button></div>
+</form>
+</section>
+{%- endif %}
+</div>
+<section aria-labelledby="jobs">
+<h2 id="jobs">Jobs</h2>
+{%- if jobs.jobs.is_empty() %}
+<p>This workspace has no jobs{% if jobs.next_cursor.is_none() %} yet{% endif %}.</p>
+{%- else %}
+<table aria-labelledby="jobs">
+<caption>Imports, exports and bulk changes, newest first. Reload the page to see a running job's progress.</caption>
+<thead><tr><th scope="col">Job</th><th scope="col">State</th><th scope="col">Progress</th><th scope="col">Failed rows</th><th scope="col">Started</th></tr></thead>
+<tbody>
+{%- for j in jobs.jobs %}
+<tr>
+  <th scope="row"><a href="{{ j.href() }}">#{{ j.id }} {{ j.label() }}</a></th>
+  <td>{{ j.state }}</td>
+  <td><progress max="100" value="{{ j.percent() }}" aria-hidden="true"></progress> {{ j.progress() }}</td>
+  <td>{{ j.failed }}</td>
+  <td><time datetime="{{ j.created_at }}">{{ j.created() }}</time><br><span class="hint">by {{ j.created_by }}</span></td>
+</tr>
+{%- endfor %}
+</tbody>
+</table>
+{%- endif %}
+{%- if let Some(c) = jobs.next_cursor %}
+<p><a href="{{ self.older_href(c) }}">Older jobs</a></p>
+{%- endif %}
+</section>
+{% endblock %}

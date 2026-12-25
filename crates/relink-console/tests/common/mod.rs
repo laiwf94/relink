@@ -24,6 +24,7 @@ pub use relink_console::{
     Workspace, manages, router,
 };
 pub use relink_console::{Certificate, CustomDomain};
+pub use relink_console::{Download, ExportInput, Job, JobPage};
 use tower::ServiceExt;
 
 /// A delivery-log query: endpoint, state and cursor.
@@ -81,6 +82,37 @@ pub struct Fake {
     pub audit_queries: Mutex<Vec<AuditQuery>>,
     /// The next endpoint ID and secret number.
     pub next_id: Mutex<i64>,
+    /// Jobs by workspace, oldest first.
+    pub jobs: Mutex<HashMap<i64, Vec<Job>>>,
+    /// Every file an import was sent: format and the bytes that arrived.
+    pub uploads: Mutex<Vec<(String, Vec<u8>)>>,
+    /// Every export the pages asked for.
+    pub exports: Mutex<Vec<ExportInput>>,
+    /// A finished export's file, by job ID.
+    pub files: Mutex<HashMap<i64, Vec<u8>>>,
+    /// Every job-list cursor the pages sent.
+    pub job_cursors: Mutex<Vec<Option<String>>>,
+}
+
+/// A job of `kind` in `state` with `total` rows, `done` of them done.
+pub fn job(id: i64, kind: &str, state: &str, total: i64, done: i64) -> Job {
+    Job {
+        id,
+        kind: kind.into(),
+        format: (kind != "patch").then(|| "csv".into()),
+        state: state.into(),
+        total,
+        processed: done,
+        succeeded: done,
+        failed: 0,
+        error: None,
+        created_by: "lin".into(),
+        created_at: "2026-12-24T09:30:00Z".into(),
+        started_at: (state != "queued").then(|| "2026-12-24T09:30:05Z".into()),
+        finished_at: matches!(state, "succeeded" | "failed" | "cancelled")
+            .then(|| "2026-12-24T09:31:00Z".into()),
+        errors: Vec::new(),
+    }
 }
 
 /// The workspace 11 that ada edits in, owned by lin with an admin and a
@@ -1130,6 +1162,180 @@ impl Backend for Fake {
             entries: matching,
             next_before,
             head,
+        })
+    }
+
+    async fn jobs(
+        &self,
+        _req: &Parts,
+        caller: &String,
+        workspace: i64,
+        cursor: Option<&str>,
+    ) -> Result<JobPage, BackendError> {
+        self.role(caller, workspace)?;
+        self.job_cursors
+            .lock()
+            .unwrap()
+            .push(cursor.map(str::to_owned));
+        let before = match cursor {
+            None => None,
+            Some(c) => Some(
+                c.parse::<i64>()
+                    .map_err(|_| rejected(400, "cursor is not valid"))?,
+            ),
+        };
+        let all = self.jobs.lock().unwrap();
+        let mut jobs: Vec<Job> = all
+            .get(&workspace)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .rev()
+            .filter(|j| before.is_none_or(|b| j.id < b))
+            .collect();
+        let next_cursor = (jobs.len() > PAGE).then(|| jobs[PAGE - 1].id.to_string());
+        jobs.truncate(PAGE);
+        for j in &mut jobs {
+            j.errors.clear();
+        }
+        Ok(JobPage { jobs, next_cursor })
+    }
+
+    async fn job(
+        &self,
+        _req: &Parts,
+        caller: &String,
+        workspace: i64,
+        id: i64,
+    ) -> Result<Job, BackendError> {
+        self.role(caller, workspace)?;
+        self.jobs
+            .lock()
+            .unwrap()
+            .get(&workspace)
+            .and_then(|js| js.iter().find(|j| j.id == id).cloned())
+            .ok_or_else(|| rejected(404, &format!("no job {id}")))
+    }
+
+    async fn create_export(
+        &self,
+        _req: &Parts,
+        caller: &String,
+        workspace: i64,
+        input: &ExportInput,
+    ) -> Result<Job, BackendError> {
+        self.role(caller, workspace)?;
+        if let Some(d) = &input.domain
+            && !self
+                .domains
+                .lock()
+                .unwrap()
+                .get(&workspace)
+                .is_some_and(|ds| ds.contains(d))
+        {
+            return Err(rejected(
+                400,
+                &format!("domain: {d} is not a domain of this workspace"),
+            ));
+        }
+        self.exports.lock().unwrap().push(input.clone());
+        let total = self
+            .links
+            .lock()
+            .unwrap()
+            .get(&workspace)
+            .map_or(0, Vec::len) as i64;
+        let mut j = job(self.next(), "export", "queued", total, 0);
+        j.format = Some(input.format.clone());
+        j.created_by = self.me(caller);
+        self.jobs
+            .lock()
+            .unwrap()
+            .entry(workspace)
+            .or_default()
+            .push(j.clone());
+        Ok(j)
+    }
+
+    async fn create_import(
+        &self,
+        _req: &Parts,
+        caller: &String,
+        workspace: i64,
+        format: &str,
+        file: Body,
+    ) -> Result<Job, BackendError> {
+        self.writer(caller, workspace)?;
+        // Read as the origin reads it: an error anywhere queues nothing.
+        let bytes = to_bytes(file, 64 << 20)
+            .await
+            .map_err(|_| rejected(400, "could not read the request body"))?;
+        let rows = bytes
+            .split(|&b| b == b'\n')
+            .filter(|l| !l.iter().all(u8::is_ascii_whitespace))
+            .count() as i64;
+        let rows = if format == "csv" { rows - 1 } else { rows };
+        if rows <= 0 {
+            return Err(rejected(400, "the file has no rows"));
+        }
+        self.uploads
+            .lock()
+            .unwrap()
+            .push((format.to_owned(), bytes.to_vec()));
+        let mut j = job(self.next(), "import", "queued", rows, 0);
+        j.format = Some(format.to_owned());
+        j.created_by = self.me(caller);
+        self.jobs
+            .lock()
+            .unwrap()
+            .entry(workspace)
+            .or_default()
+            .push(j.clone());
+        Ok(j)
+    }
+
+    async fn cancel_job(
+        &self,
+        _req: &Parts,
+        caller: &String,
+        workspace: i64,
+        id: i64,
+    ) -> Result<Job, BackendError> {
+        self.writer(caller, workspace)?;
+        let mut all = self.jobs.lock().unwrap();
+        let j = all
+            .get_mut(&workspace)
+            .and_then(|js| js.iter_mut().find(|j| j.id == id))
+            .ok_or_else(|| rejected(404, &format!("no job {id}")))?;
+        if !j.active() {
+            return Err(rejected(409, &format!("the job has already {}", j.state)));
+        }
+        j.state = "cancelled".into();
+        Ok(j.clone())
+    }
+
+    async fn job_output(
+        &self,
+        _req: &Parts,
+        caller: &String,
+        workspace: i64,
+        id: i64,
+    ) -> Result<Download, BackendError> {
+        let j = self.job(_req, caller, workspace, id).await?;
+        if !j.downloadable() {
+            return Err(rejected(409, "only a succeeded export has a file"));
+        }
+        let data = self
+            .files
+            .lock()
+            .unwrap()
+            .get(&id)
+            .cloned()
+            .unwrap_or_default();
+        Ok(Download {
+            filename: format!("links-{id}.csv"),
+            content_type: "text/csv; charset=utf-8",
+            body: Body::from(data),
         })
     }
 

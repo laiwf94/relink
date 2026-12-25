@@ -66,7 +66,7 @@ use crate::reputation::Flags;
 use crate::server::App;
 use crate::store::{Db, DbError, NewLink, StoredLink, api_columns, columns, link_key};
 use crate::templates::TemplateSpec;
-use crate::tenant::{Allowed, Edit, LinksRead, LinksWrite, Tenant};
+use crate::tenant::{Allowed, Edit, LinksRead, LinksWrite, Tenant, Workspace};
 use crate::util::{fast_random, stopped};
 
 /// Records per import chunk.
@@ -142,13 +142,13 @@ impl Format {
         }
     }
 
-    fn parse(s: &str) -> Option<Format> {
+    pub fn parse(s: &str) -> Option<Format> {
         [Format::Csv, Format::Ndjson]
             .into_iter()
             .find(|f| f.as_str() == s)
     }
 
-    fn content_type(self) -> &'static str {
+    pub fn content_type(self) -> &'static str {
         match self {
             Format::Csv => "text/csv; charset=utf-8",
             Format::Ndjson => "application/x-ndjson",
@@ -1952,7 +1952,7 @@ impl fmt::Display for StepErrorView {
 
 // The API.
 
-fn job_not_found(id: i64) -> impl Fn(DbError) -> ApiError {
+pub(crate) fn job_not_found(id: i64) -> impl Fn(DbError) -> ApiError {
     move |e| match e {
         DbError::NotFound => ApiError::not_found_msg(format!("no job {id}")),
         e => e.into(),
@@ -2080,20 +2080,21 @@ struct JobList {
     next_cursor: Option<String>,
 }
 
-/// `GET /v1/jobs`.
-pub async fn list_jobs(
-    State(app): State<Arc<App>>,
-    ws: Allowed<LinksRead>,
-    StrictQuery(q): StrictQuery<ListQuery>,
-) -> Result<Response, ApiError> {
-    let limit = q.limit.unwrap_or(crate::api::DEFAULT_PAGE);
+/// A page of the workspace's jobs, newest first, after `cursor`, and the
+/// cursor of the next page: `GET /v1/jobs` and the console's list.
+pub async fn list(
+    app: &App,
+    ws: &Workspace,
+    cursor: Option<&str>,
+    limit: u32,
+) -> Result<(Vec<JobView>, Option<String>), ApiError> {
     if !(1..=crate::api::MAX_PAGE).contains(&limit) {
         return Err(ApiError::invalid(format!(
             "limit must be 1 to {}",
             crate::api::MAX_PAGE
         )));
     }
-    let before = match q.cursor.as_deref() {
+    let before = match cursor {
         None => None,
         Some(c) => Some(decode_cursor(c).ok_or_else(|| ApiError::invalid("cursor is not valid"))?),
     };
@@ -2108,6 +2109,17 @@ pub async fn list_jobs(
     } else {
         None
     };
+    Ok((jobs, next_cursor))
+}
+
+/// `GET /v1/jobs`.
+pub async fn list_jobs(
+    State(app): State<Arc<App>>,
+    ws: Allowed<LinksRead>,
+    StrictQuery(q): StrictQuery<ListQuery>,
+) -> Result<Response, ApiError> {
+    let limit = q.limit.unwrap_or(crate::api::DEFAULT_PAGE);
+    let (jobs, next_cursor) = list(&app, &ws, q.cursor.as_deref(), limit).await?;
     Ok(json(StatusCode::OK, &JobList { jobs, next_cursor }))
 }
 
@@ -2141,13 +2153,9 @@ pub async fn cancel_job(
     Ok(json(StatusCode::OK, &view))
 }
 
-/// `GET /v1/jobs/{id}/output`: a finished export's file, streamed one
-/// chunk at a time.
-pub async fn job_output(
-    State(app): State<Arc<App>>,
-    ws: Allowed<LinksRead>,
-    Path(id): Path<i64>,
-) -> Result<Response, ApiError> {
+/// A finished export's format and file, streamed one chunk at a time:
+/// `GET /v1/jobs/{id}/output` and the console's download.
+pub async fn output(app: &App, ws: &Workspace, id: i64) -> Result<(Format, Body), ApiError> {
     let tenant = app.db.tenant(ws.id);
     let view = tenant.job(id).await.map_err(job_not_found(id))?;
     let (Kind::Export, Some(format)) = (view.kind, view.format) else {
@@ -2179,7 +2187,23 @@ pub async fn job_output(
         }
     });
     let stream = futures_util::stream::once(async move { Ok(Bytes::from(first)) }).chain(rest);
-    let filename = format!("attachment; filename=\"links-{id}.{}\"", format.as_str());
+    Ok((format, Body::from_stream(stream)))
+}
+
+/// The name a downloaded export's file is given.
+pub fn output_filename(id: i64, format: Format) -> String {
+    format!("links-{id}.{}", format.as_str())
+}
+
+/// `GET /v1/jobs/{id}/output`: a finished export's file, streamed one
+/// chunk at a time.
+pub async fn job_output(
+    State(app): State<Arc<App>>,
+    ws: Allowed<LinksRead>,
+    Path(id): Path<i64>,
+) -> Result<Response, ApiError> {
+    let (format, body) = output(&app, &ws, id).await?;
+    let filename = format!("attachment; filename=\"{}\"", output_filename(id, format));
     Ok((
         StatusCode::OK,
         [
@@ -2193,7 +2217,7 @@ pub async fn job_output(
             ),
             (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
         ],
-        Body::from_stream(stream),
+        body,
     )
         .into_response())
 }

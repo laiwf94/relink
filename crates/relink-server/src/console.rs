@@ -10,8 +10,9 @@ use axum::http::request::Parts;
 use chrono::{DateTime, SecondsFormat, Utc};
 use relink_console::{
     ApiKey, Attempt, AuditEntry, AuditPage, AuditQuery, Certificate, CreatedInvitation, CreatedKey,
-    CustomDomain, Delivery, DeliveryDetail, DeliveryPage, Invitation, InvitePreview, Invitee,
-    Joined, Member, NewInvitation, NewKey, Webhook, WebhookInput, WebhookSecret,
+    CustomDomain, Delivery, DeliveryDetail, DeliveryPage, Download, ExportInput, Invitation,
+    InvitePreview, Invitee, Job, JobPage, JobRowError, Joined, Member, NewInvitation, NewKey,
+    Webhook, WebhookInput, WebhookSecret,
 };
 use relink_console::{
     Backend, BackendError, ConsoleConfig, Destination, Expiry, Link, LinkInput, LinkKey, LinkPage,
@@ -27,6 +28,7 @@ use crate::audit;
 use crate::auth::{self, Role, Scope, Scopes};
 use crate::domains::{self, DomainView};
 use crate::invite::{self, CreateInvitation, InviteError};
+use crate::jobs::{self, Format, JobView};
 use crate::keys::{self, KeyChangeError, KeySummary};
 use crate::members::MemberError;
 use crate::model;
@@ -368,6 +370,42 @@ fn console_domain(d: &domains::Domain) -> CustomDomain {
         created_by: v.created_by,
         created_at: rfc3339(v.created_at),
     }
+}
+
+/// A job as the console shows it, from what the API would return.
+fn console_job(j: &JobView) -> Job {
+    Job {
+        id: j.id,
+        kind: j.kind.as_str().to_owned(),
+        format: j.format.map(|f| f.as_str().to_owned()),
+        state: j.state.clone(),
+        total: j.total,
+        processed: j.processed,
+        succeeded: j.succeeded,
+        failed: j.failed,
+        error: j.error.clone(),
+        created_by: j.created_by.clone(),
+        created_at: rfc3339(j.created_at),
+        started_at: j.started_at.map(rfc3339),
+        finished_at: j.finished_at.map(rfc3339),
+        errors: j
+            .errors
+            .iter()
+            .flatten()
+            .map(|e| JobRowError {
+                row: e.row,
+                code: e.code.clone(),
+                message: e.message.clone(),
+            })
+            .collect(),
+    }
+}
+
+fn job_format(name: &str) -> Result<Format, BackendError> {
+    Format::parse(name).ok_or_else(|| BackendError::Rejected {
+        status: 400,
+        message: "Format: choose CSV or NDJSON".into(),
+    })
 }
 
 fn console_invitation(i: &invite::Invitation) -> Invitation {
@@ -1165,6 +1203,126 @@ impl Backend for ConsoleBackend {
                 .collect(),
             next_before: page.next_before,
             head: page.head.map(|h| h.to_string()),
+        })
+    }
+
+    async fn jobs(
+        &self,
+        req: &Parts,
+        caller: &Arc<SessionRow>,
+        workspace: i64,
+        cursor: Option<&str>,
+    ) -> Result<JobPage, BackendError> {
+        let ws = self
+            .workspace(req, caller, workspace, Scope::LinksRead)
+            .await?;
+        let (jobs, next_cursor) = jobs::list(&self.0, &ws, cursor, DEFAULT_PAGE)
+            .await
+            .map_err(|e| from_api(&e))?;
+        Ok(JobPage {
+            jobs: jobs.iter().map(console_job).collect(),
+            next_cursor,
+        })
+    }
+
+    async fn job(
+        &self,
+        req: &Parts,
+        caller: &Arc<SessionRow>,
+        workspace: i64,
+        id: i64,
+    ) -> Result<Job, BackendError> {
+        let ws = self
+            .workspace(req, caller, workspace, Scope::LinksRead)
+            .await?;
+        let view = self
+            .0
+            .db
+            .tenant(ws.id)
+            .job(id)
+            .await
+            .map_err(|e| from_api(&jobs::job_not_found(id)(e)))?;
+        Ok(console_job(&view))
+    }
+
+    async fn create_export(
+        &self,
+        req: &Parts,
+        caller: &Arc<SessionRow>,
+        workspace: i64,
+        input: &ExportInput,
+    ) -> Result<Job, BackendError> {
+        let ws = self
+            .workspace(req, caller, workspace, Scope::LinksRead)
+            .await?;
+        let format = job_format(&input.format)?;
+        let domain = domain_param(input.domain.clone());
+        let view = ws
+            .tenant(&self.0.db)
+            .create_export(format, domain.as_deref())
+            .await
+            .map_err(from_store)?;
+        tracing::info!(job = view.id, rows = view.total, "console: export queued");
+        Ok(console_job(&view))
+    }
+
+    async fn create_import(
+        &self,
+        req: &Parts,
+        caller: &Arc<SessionRow>,
+        workspace: i64,
+        format: &str,
+        file: axum::body::Body,
+    ) -> Result<Job, BackendError> {
+        let ws = self
+            .workspace(req, caller, workspace, Scope::LinksWrite)
+            .await?;
+        let format = job_format(format)?;
+        let view = ws
+            .tenant(&self.0.db)
+            .create_import(format, file, self.0.cfg.jobs.max_upload)
+            .await
+            .map_err(|e| from_api(&e))?;
+        tracing::info!(job = view.id, rows = view.total, "console: import queued");
+        Ok(console_job(&view))
+    }
+
+    async fn cancel_job(
+        &self,
+        req: &Parts,
+        caller: &Arc<SessionRow>,
+        workspace: i64,
+        id: i64,
+    ) -> Result<Job, BackendError> {
+        let ws = self
+            .workspace(req, caller, workspace, Scope::LinksWrite)
+            .await?;
+        let view = ws
+            .tenant(&self.0.db)
+            .cancel_job(id)
+            .await
+            .map_err(|e| from_api(&jobs::job_not_found(id)(e)))?;
+        tracing::info!(job = id, "console: job cancelled");
+        Ok(console_job(&view))
+    }
+
+    async fn job_output(
+        &self,
+        req: &Parts,
+        caller: &Arc<SessionRow>,
+        workspace: i64,
+        id: i64,
+    ) -> Result<Download, BackendError> {
+        let ws = self
+            .workspace(req, caller, workspace, Scope::LinksRead)
+            .await?;
+        let (format, body) = jobs::output(&self.0, &ws, id)
+            .await
+            .map_err(|e| from_api(&e))?;
+        Ok(Download {
+            filename: jobs::output_filename(id, format),
+            content_type: format.content_type(),
+            body,
         })
     }
 
