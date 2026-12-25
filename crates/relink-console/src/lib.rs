@@ -32,6 +32,7 @@ use axum::routing::{get, post};
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
 
+mod audit;
 pub mod chart;
 mod dashboard;
 mod domains;
@@ -39,7 +40,9 @@ mod keys;
 mod links;
 mod members;
 mod rules;
+mod webhooks;
 
+pub use audit::{AUDIT_PAGE, AuditEntry, AuditPage, AuditQuery, older_href};
 pub use dashboard::{
     Compare, Granularity, Point, Share, Stats, StatsQuery, link_param, parse_link,
 };
@@ -57,6 +60,10 @@ pub use members::{
 };
 pub use relink_core::rules_v2::{Condition, Rule};
 pub use rules::{AddRule, describe};
+pub use webhooks::{
+    Attempt, DELIVERY_STATES, Delivery, DeliveryDetail, DeliveryPage, EVENTS,
+    MAX_WEBHOOK_DESCRIPTION, MAX_WEBHOOK_URL, Webhook, WebhookInput, WebhookSecret, parse_webhook,
+};
 
 /// Where the origin mounts the console.
 pub const BASE: &str = "/console";
@@ -351,6 +358,108 @@ pub trait Backend: Send + Sync + 'static {
         hostname: &str,
     ) -> impl Future<Output = Result<(), BackendError>> + Send;
 
+    /// The workspace's webhook endpoints, oldest first, as
+    /// `GET /v1/webhooks` lists them (admins and owners).
+    fn webhooks(
+        &self,
+        req: &Parts,
+        caller: &Self::Caller,
+        workspace: i64,
+    ) -> impl Future<Output = Result<Vec<Webhook>, BackendError>> + Send;
+
+    /// Registers an endpoint, checked as `POST /v1/webhooks` checks it,
+    /// and returns it with its signing secret.
+    fn create_webhook(
+        &self,
+        req: &Parts,
+        caller: &Self::Caller,
+        workspace: i64,
+        input: &WebhookInput,
+    ) -> impl Future<Output = Result<WebhookSecret, BackendError>> + Send;
+
+    /// One endpoint, as `GET /v1/webhooks/{id}`.
+    fn webhook(
+        &self,
+        req: &Parts,
+        caller: &Self::Caller,
+        workspace: i64,
+        id: i64,
+    ) -> impl Future<Output = Result<Webhook, BackendError>> + Send;
+
+    /// Replaces an endpoint's settings, checked as `PATCH /v1/webhooks/{id}`.
+    fn update_webhook(
+        &self,
+        req: &Parts,
+        caller: &Self::Caller,
+        workspace: i64,
+        id: i64,
+        input: &WebhookInput,
+    ) -> impl Future<Output = Result<Webhook, BackendError>> + Send;
+
+    /// Gives an endpoint a new signing secret and returns it, as
+    /// `PATCH /v1/webhooks/{id}` with `rotate_secret`.
+    fn rotate_webhook_secret(
+        &self,
+        req: &Parts,
+        caller: &Self::Caller,
+        workspace: i64,
+        id: i64,
+    ) -> impl Future<Output = Result<WebhookSecret, BackendError>> + Send;
+
+    /// Deletes an endpoint and its delivery log, as
+    /// `DELETE /v1/webhooks/{id}`.
+    fn delete_webhook(
+        &self,
+        req: &Parts,
+        caller: &Self::Caller,
+        workspace: i64,
+        id: i64,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    /// A page of an endpoint's delivery log, newest first, in one state if
+    /// given, as `GET /v1/webhooks/{id}/deliveries`.
+    fn webhook_deliveries(
+        &self,
+        req: &Parts,
+        caller: &Self::Caller,
+        workspace: i64,
+        id: i64,
+        state: Option<&str>,
+        cursor: Option<&str>,
+    ) -> impl Future<Output = Result<DeliveryPage, BackendError>> + Send;
+
+    /// One delivery with its payload and every try, as
+    /// `GET /v1/webhooks/{id}/deliveries/{delivery}`.
+    fn webhook_delivery(
+        &self,
+        req: &Parts,
+        caller: &Self::Caller,
+        workspace: i64,
+        id: i64,
+        delivery: i64,
+    ) -> impl Future<Output = Result<DeliveryDetail, BackendError>> + Send;
+
+    /// Makes a failed or pending delivery due now, as
+    /// `POST /v1/webhooks/{id}/deliveries/{delivery}/retry`.
+    fn retry_delivery(
+        &self,
+        req: &Parts,
+        caller: &Self::Caller,
+        workspace: i64,
+        id: i64,
+        delivery: i64,
+    ) -> impl Future<Output = Result<Delivery, BackendError>> + Send;
+
+    /// A page of the workspace's audit log, newest first, narrowed as `q`
+    /// asks (admins and owners).
+    fn audit_log(
+        &self,
+        req: &Parts,
+        caller: &Self::Caller,
+        workspace: i64,
+        q: &AuditQuery,
+    ) -> impl Future<Output = Result<AuditPage, BackendError>> + Send;
+
     /// The invitation behind the link with `token`, for the signed-in
     /// person it was sent to.
     fn invitation(
@@ -408,6 +517,25 @@ pub fn router<B: Backend>(backend: Arc<B>, cfg: ConsoleConfig) -> Router {
         .route("/domains", get(domains::show::<B>).post(domains::add::<B>))
         .route("/domains/verify", post(domains::verify::<B>))
         .route("/domains/delete", post(domains::delete::<B>))
+        .route(
+            "/webhooks",
+            get(webhooks::list::<B>).post(webhooks::create::<B>),
+        )
+        .route(
+            "/webhooks/{id}",
+            get(webhooks::show::<B>).post(webhooks::save::<B>),
+        )
+        .route("/webhooks/{id}/rotate", post(webhooks::rotate::<B>))
+        .route("/webhooks/{id}/delete", post(webhooks::delete::<B>))
+        .route(
+            "/webhooks/{id}/deliveries/{delivery}",
+            get(webhooks::delivery::<B>),
+        )
+        .route(
+            "/webhooks/{id}/deliveries/{delivery}/retry",
+            post(webhooks::retry::<B>),
+        )
+        .route("/audit", get(audit::show::<B>))
         .route("/keys", get(keys::show::<B>).post(keys::create::<B>))
         .route("/keys/revoke", post(keys::revoke::<B>))
         .route("/members", get(members::show::<B>))
@@ -430,7 +558,7 @@ pub fn router<B: Backend>(backend: Arc<B>, cfg: ConsoleConfig) -> Router {
 /// the page is about, and the token for the sign-out form.
 struct Chrome {
     /// The navigation entry the page is under: `overview`, `links`,
-    /// `analytics`, `domains`, `members` or `keys`.
+    /// `analytics`, `domains`, `members`, `keys`, `webhooks` or `audit`.
     section: &'static str,
     member: String,
     display_name: Option<String>,

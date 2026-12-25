@@ -14,6 +14,10 @@ use axum::http::request::Parts;
 use axum::http::{Method, Request, StatusCode, header};
 pub use relink_console::{ApiKey, CreatedKey, NewKey, may_revoke, role_scopes};
 pub use relink_console::{
+    Attempt, AuditEntry, AuditPage, AuditQuery, Delivery, DeliveryDetail, DeliveryPage, Webhook,
+    WebhookInput, WebhookSecret,
+};
+pub use relink_console::{
     Backend, BackendError, CONTENT_SECURITY_POLICY, ConsoleConfig, CreatedInvitation, Destination,
     Expiry, Invitation, InvitePreview, Invitee, Joined, Link, LinkInput, LinkKey, LinkPage,
     LinkQuery, Member, NewInvitation, NewLinkInput, Person, Point, Rule, Share, Stats, StatsQuery,
@@ -21,6 +25,9 @@ pub use relink_console::{
 };
 pub use relink_console::{Certificate, CustomDomain};
 use tower::ServiceExt;
+
+/// A delivery-log query: endpoint, state and cursor.
+pub type DeliveryQuery = (i64, Option<String>, Option<String>);
 
 pub const TOKEN: &str = "rls_good";
 pub const CSRF: &str = "c5rf-token";
@@ -62,6 +69,18 @@ pub struct Fake {
     pub custom: Mutex<HashMap<i64, Vec<CustomDomain>>>,
     /// The TXT records a domain check finds, by hostname.
     pub txt: Mutex<HashMap<String, String>>,
+    /// Webhook endpoints by workspace, oldest first, with their secrets.
+    pub webhooks: Mutex<HashMap<i64, Vec<(Webhook, String)>>>,
+    /// Deliveries by endpoint, oldest first.
+    pub deliveries: Mutex<HashMap<i64, Vec<DeliveryDetail>>>,
+    /// Every delivery-log query the pages made: endpoint, state, cursor.
+    pub delivery_queries: Mutex<Vec<DeliveryQuery>>,
+    /// Audit entries by workspace, oldest first.
+    pub audit: Mutex<HashMap<i64, Vec<AuditEntry>>>,
+    /// Every audit query the pages made.
+    pub audit_queries: Mutex<Vec<AuditQuery>>,
+    /// The next endpoint ID and secret number.
+    pub next_id: Mutex<i64>,
 }
 
 /// The workspace 11 that ada edits in, owned by lin with an admin and a
@@ -133,6 +152,51 @@ impl Fake {
                 &format!("managing domains needs the admin or owner role; this member is {role}"),
             ))
         }
+    }
+
+    /// Webhooks and the audit log are for admins and owners, as the origin
+    /// says.
+    fn admin_for(&self, token: &str, workspace: i64, what: &str) -> Result<(), BackendError> {
+        let role = self.role(token, workspace)?;
+        if manages(&role, "editor") {
+            Ok(())
+        } else {
+            Err(rejected(
+                403,
+                &format!("{what} needs the admin or owner role; this member is {role}"),
+            ))
+        }
+    }
+
+    fn next(&self) -> i64 {
+        let mut n = self.next_id.lock().unwrap();
+        *n += 1;
+        *n
+    }
+
+    /// Runs `f` on endpoint `id` of `workspace`, for an admin.
+    fn with_webhook<T>(
+        &self,
+        token: &str,
+        workspace: i64,
+        id: i64,
+        f: impl FnOnce(&mut (Webhook, String)) -> T,
+    ) -> Result<T, BackendError> {
+        self.admin_for(token, workspace, "managing webhooks")?;
+        let mut all = self.webhooks.lock().unwrap();
+        all.entry(workspace)
+            .or_default()
+            .iter_mut()
+            .find(|(w, _)| w.id == id)
+            .map(f)
+            .ok_or_else(|| rejected(404, &format!("no webhook {id} in this workspace")))
+    }
+
+    fn check_webhook(input: &WebhookInput) -> Result<(), BackendError> {
+        if !input.url.starts_with("https://") {
+            return Err(rejected(400, "url: webhook endpoints must use https"));
+        }
+        Ok(())
     }
 
     fn writer(&self, token: &str, workspace: i64) -> Result<(), BackendError> {
@@ -822,6 +886,253 @@ impl Backend for Fake {
         Ok(())
     }
 
+    async fn webhooks(
+        &self,
+        _req: &Parts,
+        caller: &String,
+        workspace: i64,
+    ) -> Result<Vec<Webhook>, BackendError> {
+        self.admin_for(caller, workspace, "managing webhooks")?;
+        Ok(self
+            .webhooks
+            .lock()
+            .unwrap()
+            .get(&workspace)
+            .map(|v| v.iter().map(|(w, _)| w.clone()).collect())
+            .unwrap_or_default())
+    }
+
+    async fn create_webhook(
+        &self,
+        _req: &Parts,
+        caller: &String,
+        workspace: i64,
+        input: &WebhookInput,
+    ) -> Result<WebhookSecret, BackendError> {
+        self.admin_for(caller, workspace, "managing webhooks")?;
+        Self::check_webhook(input)?;
+        let id = self.next();
+        let w = Webhook {
+            id,
+            url: input.url.clone(),
+            events: input.events.clone(),
+            description: input.description.clone(),
+            enabled: input.enabled,
+            created_by: self.me(caller),
+            created_at: "2026-12-25T02:00:00Z".into(),
+            updated_at: "2026-12-25T02:00:00Z".into(),
+        };
+        let secret = format!("whsec_{id:064}");
+        self.webhooks
+            .lock()
+            .unwrap()
+            .entry(workspace)
+            .or_default()
+            .push((w.clone(), secret.clone()));
+        Ok(WebhookSecret { webhook: w, secret })
+    }
+
+    async fn webhook(
+        &self,
+        _req: &Parts,
+        caller: &String,
+        workspace: i64,
+        id: i64,
+    ) -> Result<Webhook, BackendError> {
+        self.with_webhook(caller, workspace, id, |(w, _)| w.clone())
+    }
+
+    async fn update_webhook(
+        &self,
+        _req: &Parts,
+        caller: &String,
+        workspace: i64,
+        id: i64,
+        input: &WebhookInput,
+    ) -> Result<Webhook, BackendError> {
+        self.with_webhook(caller, workspace, id, |_| ())?;
+        Self::check_webhook(input)?;
+        self.with_webhook(caller, workspace, id, |(w, _)| {
+            w.url = input.url.clone();
+            w.events = input.events.clone();
+            w.description = input.description.clone();
+            w.enabled = input.enabled;
+            w.clone()
+        })
+    }
+
+    async fn rotate_webhook_secret(
+        &self,
+        _req: &Parts,
+        caller: &String,
+        workspace: i64,
+        id: i64,
+    ) -> Result<WebhookSecret, BackendError> {
+        let n = self.next();
+        self.with_webhook(caller, workspace, id, |(w, secret)| {
+            *secret = format!("whsec_{n:064}");
+            WebhookSecret {
+                webhook: w.clone(),
+                secret: secret.clone(),
+            }
+        })
+    }
+
+    async fn delete_webhook(
+        &self,
+        _req: &Parts,
+        caller: &String,
+        workspace: i64,
+        id: i64,
+    ) -> Result<(), BackendError> {
+        self.with_webhook(caller, workspace, id, |_| ())?;
+        self.webhooks
+            .lock()
+            .unwrap()
+            .entry(workspace)
+            .or_default()
+            .retain(|(w, _)| w.id != id);
+        self.deliveries.lock().unwrap().remove(&id);
+        Ok(())
+    }
+
+    async fn webhook_deliveries(
+        &self,
+        _req: &Parts,
+        caller: &String,
+        workspace: i64,
+        id: i64,
+        state: Option<&str>,
+        cursor: Option<&str>,
+    ) -> Result<DeliveryPage, BackendError> {
+        self.with_webhook(caller, workspace, id, |_| ())?;
+        self.delivery_queries.lock().unwrap().push((
+            id,
+            state.map(str::to_owned),
+            cursor.map(str::to_owned),
+        ));
+        if state.is_some_and(|s| !["pending", "delivered", "failed"].contains(&s)) {
+            return Err(rejected(
+                400,
+                "state must be one of pending, delivered, failed",
+            ));
+        }
+        let before = cursor
+            .map(|c| {
+                c.parse::<i64>()
+                    .map_err(|_| rejected(400, "cursor is not valid"))
+            })
+            .transpose()?;
+        let all = self.deliveries.lock().unwrap();
+        let mut matching: Vec<Delivery> = all
+            .get(&id)
+            .map(|v| v.iter().rev().map(|d| d.delivery.clone()).collect())
+            .unwrap_or_default();
+        matching.retain(|d| state.is_none_or(|s| d.state == s));
+        matching.retain(|d| before.is_none_or(|b| d.id < b));
+        let next_cursor = (matching.len() > PAGE).then(|| matching[PAGE - 1].id.to_string());
+        matching.truncate(PAGE);
+        Ok(DeliveryPage {
+            deliveries: matching,
+            next_cursor,
+        })
+    }
+
+    async fn webhook_delivery(
+        &self,
+        _req: &Parts,
+        caller: &String,
+        workspace: i64,
+        id: i64,
+        delivery: i64,
+    ) -> Result<DeliveryDetail, BackendError> {
+        self.with_webhook(caller, workspace, id, |_| ())?;
+        self.deliveries
+            .lock()
+            .unwrap()
+            .get(&id)
+            .and_then(|v| v.iter().find(|d| d.delivery.id == delivery))
+            .cloned()
+            .ok_or_else(|| {
+                rejected(
+                    404,
+                    &format!("no delivery {delivery} of webhook {id} in this workspace"),
+                )
+            })
+    }
+
+    async fn retry_delivery(
+        &self,
+        _req: &Parts,
+        caller: &String,
+        workspace: i64,
+        id: i64,
+        delivery: i64,
+    ) -> Result<Delivery, BackendError> {
+        let enabled = self.with_webhook(caller, workspace, id, |(w, _)| w.enabled)?;
+        let mut all = self.deliveries.lock().unwrap();
+        let d = all
+            .get_mut(&id)
+            .and_then(|v| v.iter_mut().find(|d| d.delivery.id == delivery))
+            .ok_or_else(|| {
+                rejected(
+                    404,
+                    &format!("no delivery {delivery} of webhook {id} in this workspace"),
+                )
+            })?;
+        if d.delivery.state == "delivered" {
+            return Err(rejected(409, "this delivery was already delivered"));
+        }
+        if !enabled {
+            return Err(rejected(409, "the endpoint is disabled; enable it first"));
+        }
+        d.delivery.state = "pending".into();
+        d.delivery.next_attempt_at = Some("2026-12-25T02:30:00Z".into());
+        Ok(d.delivery.clone())
+    }
+
+    async fn audit_log(
+        &self,
+        _req: &Parts,
+        caller: &String,
+        workspace: i64,
+        q: &AuditQuery,
+    ) -> Result<AuditPage, BackendError> {
+        self.admin_for(caller, workspace, "reading the audit log")?;
+        self.audit_queries.lock().unwrap().push(q.clone());
+        if q.actor.contains(' ') {
+            return Err(rejected(
+                400,
+                &format!("actor: {:?} is not a member name", q.actor),
+            ));
+        }
+        let all = self.audit.lock().unwrap();
+        let chain = all.get(&workspace).cloned().unwrap_or_default();
+        let head = chain
+            .last()
+            .map(|e| format!("{workspace}:{}:{}", e.seq, e.hash));
+        let mut matching: Vec<AuditEntry> = chain
+            .into_iter()
+            .rev()
+            .filter(|e| {
+                (q.action.is_empty()
+                    || e.action == q.action
+                    || e.action.starts_with(&format!("{}.", q.action)))
+                    && (q.actor.is_empty() || e.actor.as_deref() == Some(q.actor.as_str()))
+                    && (q.target.is_empty() || e.target == q.target)
+                    && q.before.is_none_or(|b| e.seq < b)
+            })
+            .collect();
+        let limit = (q.limit as usize).min(PAGE);
+        let next_before = (matching.len() > limit).then(|| matching[limit - 1].seq);
+        matching.truncate(limit);
+        Ok(AuditPage {
+            entries: matching,
+            next_before,
+            head,
+        })
+    }
+
     async fn invitation(
         &self,
         _req: &Parts,
@@ -899,6 +1210,56 @@ impl Backend for Fake {
 }
 
 /// A domain as the fake adds it: unverified, never checked.
+/// A delivery of endpoint `webhook` in `state`, with `tries` tries.
+pub fn delivery(id: i64, state: &str, tries: i32) -> DeliveryDetail {
+    DeliveryDetail {
+        delivery: Delivery {
+            id,
+            event_id: format!("evt_{id}"),
+            event: "link.created".into(),
+            state: state.into(),
+            attempts: tries,
+            created_at: "2026-12-25T01:00:00Z".into(),
+            next_attempt_at: (state == "pending").then(|| "2026-12-25T01:05:00Z".into()),
+            delivered_at: (state == "delivered").then(|| "2026-12-25T01:00:01Z".into()),
+            last_status: (tries > 0).then_some(if state == "delivered" { 200 } else { 500 }),
+            last_error: (state == "failed").then(|| "endpoint answered <500>".into()),
+        },
+        payload: format!("{{\n  \"code\": \"c{id}\",\n  \"note\": \"<b>\"\n}}"),
+        attempts: (1..=tries)
+            .map(|n| Attempt {
+                attempt: n,
+                at: "2026-12-25T01:00:01Z".into(),
+                status: Some(if state == "delivered" && n == tries {
+                    200
+                } else {
+                    500
+                }),
+                duration_ms: 40 + n,
+                error: (state != "delivered" || n < tries).then(|| "HTTP 500".into()),
+                response: Some("<html>oops</html>".into()),
+            })
+            .collect(),
+    }
+}
+
+/// An audit entry `seq` of `action` on `target` by `actor`.
+pub fn entry(seq: i64, actor: Option<&str>, via: &str, action: &str, target: &str) -> AuditEntry {
+    AuditEntry {
+        seq,
+        at: format!("2026-12-25T01:{:02}:00Z", seq % 60),
+        actor: actor.map(str::to_owned),
+        via: via.into(),
+        action: action.into(),
+        target: target.into(),
+        before: None,
+        after: Some(format!(
+            "{{\n    \"seq\": {seq},\n    \"note\": \"<i>\"\n}}"
+        )),
+        hash: format!("{seq:064x}"),
+    }
+}
+
 pub fn custom_domain(host: &str, by: &str) -> CustomDomain {
     CustomDomain {
         hostname: host.into(),

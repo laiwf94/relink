@@ -25,8 +25,11 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Row, Transaction};
 
-use crate::auth::{Credential, Principal, Scopes};
+use crate::api::ApiError;
+use crate::auth::{Credential, Principal, Role, Scopes};
+use crate::server::App;
 use crate::store::{Db, DbError, KeyInfo, StoredLink};
+use crate::tenant::{Tenant, Workspace};
 use crate::util::hex_encode;
 
 /// Prefix of every hashed entry; a new hash layout gets a new one.
@@ -672,6 +675,220 @@ impl Db {
     }
 }
 
+// Reading the log back, for the console's audit log viewer.
+
+/// The most entries [`log_page`] returns at once.
+pub const MAX_LOG_PAGE: i64 = 200;
+
+/// What the audit log viewer narrows the log to; each part is optional.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EntryFilter {
+    /// An action (`link.create`) or a family of them (`link`).
+    pub action: Option<String>,
+    /// The member who acted.
+    pub actor: Option<String>,
+    /// What was acted on, such as `link:42`.
+    pub target: Option<String>,
+}
+
+/// Reads a filter as typed, empty parts meaning "any", or says which part
+/// no entry could match.
+pub fn parse_filter(action: &str, actor: &str, target: &str) -> Result<EntryFilter, String> {
+    let some = |s: &str| (!s.trim().is_empty()).then(|| s.trim().to_owned());
+    let filter = EntryFilter {
+        action: some(action),
+        actor: some(actor),
+        target: some(target),
+    };
+    if let Some(a) = &filter.action {
+        let (family, rest) = a.split_once('.').unwrap_or((a, ""));
+        let ok = a.len() <= 64
+            && !family.is_empty()
+            && family.bytes().all(|b| b.is_ascii_lowercase())
+            && (!a.contains('.')
+                || (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')));
+        if !ok {
+            return Err(format!(
+                "action: {a:?} is not an action such as link.create or a family such as link"
+            ));
+        }
+    }
+    if let Some(m) = &filter.actor {
+        let ok = m.len() <= 63
+            && m.bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            && m.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+            });
+        if !ok {
+            return Err(format!("actor: {m:?} is not a member name"));
+        }
+    }
+    if let Some(t) = &filter.target
+        && (t.len() > 200 || t.chars().any(char::is_control))
+    {
+        return Err("target: at most 200 characters, on one line, such as link:42".into());
+    }
+    Ok(filter)
+}
+
+/// An entry as the audit log viewer shows it: `before` and `after`
+/// indented for reading, and the entry's hash.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogEntry {
+    pub seq: i64,
+    pub at: DateTime<Utc>,
+    pub actor: Option<String>,
+    pub via: String,
+    pub action: String,
+    pub target: String,
+    pub before: Option<String>,
+    pub after: Option<String>,
+    pub hash: [u8; 32],
+}
+
+/// A page of a workspace's log, newest first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogPage {
+    pub entries: Vec<LogEntry>,
+    /// The `before` that reads the next page, when there is one.
+    pub next_before: Option<i64>,
+    /// The chain's last entry, whatever the filter: the anchor an
+    /// operator can keep for `relink audit-verify --anchors`.
+    pub head: Option<ChainHead>,
+}
+
+impl Tenant<'_> {
+    /// Up to `limit` of this workspace's entries that match `filter`, before
+    /// sequence number `before` if given, newest first; and the chain's
+    /// head, read in the same snapshot. A tenant transaction, so row-level
+    /// security keeps every other workspace's entries out.
+    pub async fn audit_entries(
+        &self,
+        filter: &EntryFilter,
+        before: Option<i64>,
+        limit: i64,
+    ) -> Result<(Vec<LogEntry>, Option<ChainHead>), DbError> {
+        let (exact, family) = match &filter.action {
+            Some(a) if a.contains('.') => (Some(a.clone()), None),
+            Some(a) => (None, Some(format!("{a}.%"))),
+            None => (None, None),
+        };
+        let ws = self.workspace_id();
+        let (rows, head) = self
+            .db()
+            .timed(async {
+                let mut tx = self.begin_read().await?;
+                // The primary key is (workspace_id, seq): naming the
+                // workspace lets the scan walk it backwards from `before`.
+                let rows = sqlx::query(
+                    "SELECT seq, at, actor, via, action, target, \
+                            jsonb_pretty(before) AS before, jsonb_pretty(after) AS after, hash \
+                       FROM audit_log \
+                      WHERE workspace_id = $1 \
+                        AND ($2::text IS NULL OR action = $2) \
+                        AND ($3::text IS NULL OR action LIKE $3) \
+                        AND ($4::text IS NULL OR actor = $4) \
+                        AND ($5::text IS NULL OR target = $5) \
+                        AND ($6::bigint IS NULL OR seq < $6) \
+                      ORDER BY seq DESC LIMIT $7",
+                )
+                .bind(ws)
+                .bind(&exact)
+                .bind(&family)
+                .bind(&filter.actor)
+                .bind(&filter.target)
+                .bind(before)
+                .bind(limit)
+                .fetch_all(&mut *tx)
+                .await?;
+                let head = sqlx::query(
+                    "SELECT seq, hash FROM audit_log WHERE workspace_id = $1 \
+                      ORDER BY seq DESC LIMIT 1",
+                )
+                .bind(ws)
+                .fetch_optional(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                Ok((rows, head))
+            })
+            .await?;
+        let entries = rows
+            .iter()
+            .map(|r| {
+                Ok(LogEntry {
+                    seq: r.try_get("seq")?,
+                    at: r.try_get("at")?,
+                    actor: r.try_get("actor")?,
+                    via: r.try_get("via")?,
+                    action: r.try_get("action")?,
+                    target: r.try_get("target")?,
+                    before: r.try_get("before")?,
+                    after: r.try_get("after")?,
+                    hash: hash32(r, "hash")?,
+                })
+            })
+            .collect::<Result<_, sqlx::Error>>()?;
+        let head = head
+            .map(|r| {
+                Ok::<_, sqlx::Error>(ChainHead {
+                    workspace_id: ws,
+                    seq: r.try_get("seq")?,
+                    hash: hash32(&r, "hash")?,
+                })
+            })
+            .transpose()?;
+        Ok((entries, head))
+    }
+}
+
+/// A page of the workspace's audit log, newest first, for admins and
+/// owners: the log holds every member's changes and sign-ins.
+/// `filter` is as typed, checked with [`parse_filter`] once the role is.
+pub async fn log_page(
+    app: &App,
+    ws: &Workspace,
+    filter: [&str; 3],
+    before: Option<i64>,
+    limit: i64,
+) -> Result<LogPage, ApiError> {
+    if !ws.principal.role.manages(Role::Editor) {
+        app.metrics.permission_denied.inc();
+        return Err(ApiError::permission_denied(format!(
+            "reading the audit log needs the admin or owner role; this member is {}",
+            ws.principal.role.as_str()
+        )));
+    }
+    if !(1..=MAX_LOG_PAGE).contains(&limit) {
+        return Err(ApiError::invalid(format!(
+            "limit must be 1 to {MAX_LOG_PAGE}"
+        )));
+    }
+    if before.is_some_and(|b| b < 1) {
+        return Err(ApiError::invalid(
+            "before must be a positive sequence number",
+        ));
+    }
+    let [action, actor, target] = filter;
+    let filter = parse_filter(action, actor, target).map_err(ApiError::invalid)?;
+    let (mut entries, head) = ws
+        .tenant(&app.db)
+        .audit_entries(&filter, before, limit + 1)
+        .await?;
+    let next_before = if entries.len() > limit as usize {
+        entries.truncate(limit as usize);
+        entries.last().map(|e| e.seq)
+    } else {
+        None
+    };
+    Ok(LogPage {
+        entries,
+        next_before,
+        head,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -944,5 +1161,48 @@ mod tests {
                 "{s}"
             );
         }
+    }
+
+    #[test]
+    fn log_filters_parse() {
+        assert_eq!(parse_filter(" ", "", "\t"), Ok(EntryFilter::default()));
+        let f = parse_filter(" link.create ", "ada.l-0_x", " link:42 ").unwrap();
+        assert_eq!(f.action.as_deref(), Some("link.create"));
+        assert_eq!(f.actor.as_deref(), Some("ada.l-0_x"));
+        assert_eq!(f.target.as_deref(), Some("link:42"));
+        for ok in ["link", "user.sign_in", "workspace.plan"] {
+            assert!(parse_filter(ok, "", "").is_ok(), "{ok}");
+        }
+        for bad in [
+            "Link",
+            "link.",
+            ".create",
+            "link.cre-ate",
+            "a.b.c",
+            "li%nk",
+            "link_x",
+        ] {
+            assert!(
+                parse_filter(bad, "", "")
+                    .unwrap_err()
+                    .starts_with("action:"),
+                "{bad}"
+            );
+        }
+        assert!(parse_filter(&"a".repeat(65), "", "").is_err());
+        for bad in ["Ada", "-ada", "a b", "a%", &"a".repeat(64)] {
+            assert!(
+                parse_filter("", bad, "").unwrap_err().starts_with("actor:"),
+                "{bad}"
+            );
+        }
+        for bad in ["a\nb".to_owned(), "x".repeat(201)] {
+            assert!(
+                parse_filter("", "", &bad)
+                    .unwrap_err()
+                    .starts_with("target:")
+            );
+        }
+        assert!(parse_filter("", "", &"x".repeat(200)).is_ok());
     }
 }

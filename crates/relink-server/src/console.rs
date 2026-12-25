@@ -9,8 +9,9 @@ use axum::Router;
 use axum::http::request::Parts;
 use chrono::{DateTime, SecondsFormat, Utc};
 use relink_console::{
-    ApiKey, Certificate, CreatedInvitation, CreatedKey, CustomDomain, Invitation, InvitePreview,
-    Invitee, Joined, Member, NewInvitation, NewKey,
+    ApiKey, Attempt, AuditEntry, AuditPage, AuditQuery, Certificate, CreatedInvitation, CreatedKey,
+    CustomDomain, Delivery, DeliveryDetail, DeliveryPage, Invitation, InvitePreview, Invitee,
+    Joined, Member, NewInvitation, NewKey, Webhook, WebhookInput, WebhookSecret,
 };
 use relink_console::{
     Backend, BackendError, ConsoleConfig, Destination, Expiry, Link, LinkInput, LinkKey, LinkPage,
@@ -22,6 +23,7 @@ use crate::api::{
     self, ApiError, CreateLink, DEFAULT_PAGE, LinkView, ListQuery, PatchLink, decode_cursor,
     domain_param, encode_cursor,
 };
+use crate::audit;
 use crate::auth::{self, Role, Scope, Scopes};
 use crate::domains::{self, DomainView};
 use crate::invite::{self, CreateInvitation, InviteError};
@@ -32,6 +34,8 @@ use crate::server::App;
 use crate::session::{SessionRow, auth_error, authenticate_session, hash_session};
 use crate::store::{DbError, StoredLink};
 use crate::tenant;
+use crate::util::hex_encode;
+use crate::webhooks::{self, CreateWebhook, DeliveryQuery, UpdateWebhook};
 
 /// The origin, as the console sees it.
 pub struct ConsoleBackend(pub Arc<App>);
@@ -304,6 +308,43 @@ fn key_scopes(names: &[String]) -> Result<Scopes, BackendError> {
         status: 400,
         message: format!("scopes: {message}"),
     })
+}
+
+/// An endpoint as the console shows it; never its secret.
+fn console_webhook(w: &webhooks::Webhook) -> Webhook {
+    Webhook {
+        id: w.id,
+        url: w.url.clone(),
+        events: w.events.iter().map(|e| e.as_str().to_owned()).collect(),
+        description: w.description.clone(),
+        enabled: w.enabled,
+        created_by: w.created_by.clone(),
+        created_at: rfc3339(w.created_at),
+        updated_at: rfc3339(w.updated_at),
+    }
+}
+
+/// An endpoint with the secret it was just given.
+fn with_secret(w: &webhooks::Webhook) -> WebhookSecret {
+    WebhookSecret {
+        webhook: console_webhook(w),
+        secret: w.secret.clone(),
+    }
+}
+
+fn console_delivery(d: &webhooks::Delivery) -> Delivery {
+    Delivery {
+        id: d.id,
+        event_id: d.event_id.clone(),
+        event: d.event.clone(),
+        state: d.state.clone(),
+        attempts: d.attempts,
+        created_at: rfc3339(d.created_at),
+        next_attempt_at: d.next_attempt_at.map(rfc3339),
+        delivered_at: d.delivered_at.map(rfc3339),
+        last_status: d.last_status,
+        last_error: d.last_error.clone(),
+    }
 }
 
 /// A domain as the console shows it, from what `GET /v1/domains` returns.
@@ -904,6 +945,227 @@ impl Backend for ConsoleBackend {
             .await
             .map_err(|e| from_api(&e))?;
         Ok(())
+    }
+
+    async fn webhooks(
+        &self,
+        req: &Parts,
+        caller: &Arc<SessionRow>,
+        workspace: i64,
+    ) -> Result<Vec<Webhook>, BackendError> {
+        let ws = self
+            .workspace(req, caller, workspace, Scope::LinksRead)
+            .await?;
+        let hooks = webhooks::list(&self.0, &ws)
+            .await
+            .map_err(|e| from_api(&e))?;
+        Ok(hooks.iter().map(console_webhook).collect())
+    }
+
+    async fn create_webhook(
+        &self,
+        req: &Parts,
+        caller: &Arc<SessionRow>,
+        workspace: i64,
+        input: &WebhookInput,
+    ) -> Result<WebhookSecret, BackendError> {
+        let ws = self
+            .workspace(req, caller, workspace, Scope::LinksWrite)
+            .await?;
+        let body = CreateWebhook {
+            url: input.url.clone(),
+            events: input.events.clone(),
+            description: Some(input.description.clone()),
+            enabled: Some(input.enabled),
+        };
+        let hook = webhooks::create(&self.0, &ws, body)
+            .await
+            .map_err(|e| from_api(&e))?;
+        Ok(with_secret(&hook))
+    }
+
+    async fn webhook(
+        &self,
+        req: &Parts,
+        caller: &Arc<SessionRow>,
+        workspace: i64,
+        id: i64,
+    ) -> Result<Webhook, BackendError> {
+        let ws = self
+            .workspace(req, caller, workspace, Scope::LinksRead)
+            .await?;
+        let hook = webhooks::get(&self.0, &ws, id)
+            .await
+            .map_err(|e| from_api(&e))?;
+        Ok(console_webhook(&hook))
+    }
+
+    async fn update_webhook(
+        &self,
+        req: &Parts,
+        caller: &Arc<SessionRow>,
+        workspace: i64,
+        id: i64,
+        input: &WebhookInput,
+    ) -> Result<Webhook, BackendError> {
+        let ws = self
+            .workspace(req, caller, workspace, Scope::LinksWrite)
+            .await?;
+        let body = UpdateWebhook {
+            url: Some(input.url.clone()),
+            events: Some(input.events.clone()),
+            description: Some(input.description.clone()),
+            enabled: Some(input.enabled),
+            rotate_secret: false,
+        };
+        let hook = webhooks::update(&self.0, &ws, id, body)
+            .await
+            .map_err(|e| from_api(&e))?;
+        Ok(console_webhook(&hook))
+    }
+
+    async fn rotate_webhook_secret(
+        &self,
+        req: &Parts,
+        caller: &Arc<SessionRow>,
+        workspace: i64,
+        id: i64,
+    ) -> Result<WebhookSecret, BackendError> {
+        let ws = self
+            .workspace(req, caller, workspace, Scope::LinksWrite)
+            .await?;
+        let body = UpdateWebhook {
+            rotate_secret: true,
+            ..UpdateWebhook::default()
+        };
+        let hook = webhooks::update(&self.0, &ws, id, body)
+            .await
+            .map_err(|e| from_api(&e))?;
+        Ok(with_secret(&hook))
+    }
+
+    async fn delete_webhook(
+        &self,
+        req: &Parts,
+        caller: &Arc<SessionRow>,
+        workspace: i64,
+        id: i64,
+    ) -> Result<(), BackendError> {
+        let ws = self
+            .workspace(req, caller, workspace, Scope::LinksWrite)
+            .await?;
+        webhooks::remove(&self.0, &ws, id)
+            .await
+            .map_err(|e| from_api(&e))
+    }
+
+    async fn webhook_deliveries(
+        &self,
+        req: &Parts,
+        caller: &Arc<SessionRow>,
+        workspace: i64,
+        id: i64,
+        state: Option<&str>,
+        cursor: Option<&str>,
+    ) -> Result<DeliveryPage, BackendError> {
+        let ws = self
+            .workspace(req, caller, workspace, Scope::LinksRead)
+            .await?;
+        let q = DeliveryQuery {
+            state: state.map(str::to_owned),
+            limit: None,
+            cursor: cursor.map(str::to_owned),
+        };
+        let (deliveries, next_cursor) = webhooks::deliveries(&self.0, &ws, id, q)
+            .await
+            .map_err(|e| from_api(&e))?;
+        Ok(DeliveryPage {
+            deliveries: deliveries.iter().map(console_delivery).collect(),
+            next_cursor,
+        })
+    }
+
+    async fn webhook_delivery(
+        &self,
+        req: &Parts,
+        caller: &Arc<SessionRow>,
+        workspace: i64,
+        id: i64,
+        delivery: i64,
+    ) -> Result<DeliveryDetail, BackendError> {
+        let ws = self
+            .workspace(req, caller, workspace, Scope::LinksRead)
+            .await?;
+        let (d, payload, attempts) = webhooks::delivery(&self.0, &ws, id, delivery)
+            .await
+            .map_err(|e| from_api(&e))?;
+        Ok(DeliveryDetail {
+            delivery: console_delivery(&d),
+            payload: serde_json::to_string_pretty(&payload).unwrap_or_default(),
+            attempts: attempts
+                .into_iter()
+                .map(|a| Attempt {
+                    attempt: a.attempt,
+                    at: rfc3339(a.at),
+                    status: a.status,
+                    duration_ms: a.duration_ms,
+                    error: a.error,
+                    response: a.response,
+                })
+                .collect(),
+        })
+    }
+
+    async fn retry_delivery(
+        &self,
+        req: &Parts,
+        caller: &Arc<SessionRow>,
+        workspace: i64,
+        id: i64,
+        delivery: i64,
+    ) -> Result<Delivery, BackendError> {
+        let ws = self
+            .workspace(req, caller, workspace, Scope::LinksWrite)
+            .await?;
+        let d = webhooks::retry(&self.0, &ws, id, delivery)
+            .await
+            .map_err(|e| from_api(&e))?;
+        Ok(console_delivery(&d))
+    }
+
+    async fn audit_log(
+        &self,
+        req: &Parts,
+        caller: &Arc<SessionRow>,
+        workspace: i64,
+        q: &AuditQuery,
+    ) -> Result<AuditPage, BackendError> {
+        let ws = self
+            .workspace(req, caller, workspace, Scope::LinksRead)
+            .await?;
+        let filter = [q.action.as_str(), q.actor.as_str(), q.target.as_str()];
+        let page = audit::log_page(&self.0, &ws, filter, q.before, i64::from(q.limit))
+            .await
+            .map_err(|e| from_api(&e))?;
+        Ok(AuditPage {
+            entries: page
+                .entries
+                .into_iter()
+                .map(|e| AuditEntry {
+                    seq: e.seq,
+                    at: rfc3339(e.at),
+                    actor: e.actor,
+                    via: e.via,
+                    action: e.action,
+                    target: e.target,
+                    before: e.before,
+                    after: e.after,
+                    hash: hex_encode(&e.hash),
+                })
+                .collect(),
+            next_before: page.next_before,
+            head: page.head.map(|h| h.to_string()),
+        })
     }
 
     async fn invitation(

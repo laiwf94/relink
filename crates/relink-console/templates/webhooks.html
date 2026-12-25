@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block content %}
+{%- if let Some(n) = notice %}
+<p class="notice" role="status">{{ n }}</p>
+{%- endif %}
+{%- if let Some(e) = error %}
+<p class="error" role="alert">{{ e }}</p>
+{%- endif %}
+{%- if let Some(c) = created %}
+<div class="notice" role="status">
+  <p>Webhook <a href="{{ c.webhook.href() }}">{{ c.webhook.label() }}</a> registered for {{ c.webhook.event_list() }}. Copy its signing secret now: it is shown only this once.</p>
+  <div class="field">
+    <label for="webhook-secret">Signing secret</label>
+    <input id="webhook-secret" type="text" value="{{ c.secret }}" readonly aria-describedby="webhook-secret-hint">
+    <span id="webhook-secret-hint" class="hint">Each delivery carries a <code>relink-signature</code> header, an HMAC-SHA256 of its timestamp and body under this secret</span>
+  </div>
+</div>
+{%- endif %}
+{%- if manage %}
+<section aria-labelledby="webhooks">
+<h2 id="webhooks">Endpoints</h2>
+{%- if webhooks.is_empty() %}
+<p>This workspace has no webhooks.</p>
+{%- else %}
+<table aria-labelledby="webhooks">
+<caption>Webhook endpoints, oldest first. Open one to change it or read its delivery log.</caption>
+<thead><tr><th scope="col">Endpoint</th><th scope="col">Events</th><th scope="col">State</th><th scope="col">Created</th></tr></thead>
+<tbody>
+{%- for w in webhooks %}
+<tr>
+  <th scope="row"><a href="{{ w.href() }}" class="url">{{ w.url }}</a>{% if !w.description.is_empty() %}<br><span class="hint">{{ w.description }}</span>{% endif %}</th>
+  <td>{{ w.event_list() }}</td>
+  <td>{% if w.enabled %}Enabled{% else %}<span class="tag">disabled</span>{% endif %}</td>
+  <td><time datetime="{{ w.created_at }}">{{ w.created_day() }}</time><br><span class="hint">by {{ w.created_by }}</span></td>
+</tr>
+{%- endfor %}
+</tbody>
+</table>
+{%- endif %}
+</section>
+<section aria-labelledby="new-webhook">
+<h2 id="new-webhook">Register an endpoint</h2>
+<p>An endpoint is sent every chosen event of every link in this workspace, at least once, signed with its secret and retried with backoff until it answers.</p>
+<form method="post" action="/console/webhooks" class="stack">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+{% include "webhook_fields.html" %}
+  <div class="actions"><button type="submit">Register endpoint</button></div>
+</form>
+</section>
+{%- else %}
+<p>Admins and owners register and read webhooks: an endpoint receives every link in the workspace.</p>
+{%- endif %}
+{% endblock %}

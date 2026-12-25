@@ -527,6 +527,58 @@ Each change is in the audit chain as `domain.create`, `domain.verify` or
 (root redirect, pages, prefixes, case, apps) are still set with
 `PATCH /v1/domains/{hostname}`.
 
+#### Webhooks
+
+`/console/webhooks` lists the workspace's endpoints, oldest first, and
+registers new ones; `/console/webhooks/{id}` changes one (URL, events,
+description, enabled), rotates its signing secret, deletes it, and shows
+its delivery log newest first, a page of 50 at a time, filtered by state,
+with a retry for each delivery that is pending or failed while the
+endpoint is enabled. `/console/webhooks/{id}/deliveries/{delivery}` shows
+the payload that was sent, indented, and every try with its status, time
+and the start of the endpoint's answer. Webhooks are for admins and owners,
+as `/v1/webhooks` is, because an endpoint receives every link of the
+workspace: other members get a page saying so and nothing is asked of the
+origin, and the origin refuses their forged forms with the API's message.
+
+The pages call the API's own functions (`webhooks::create`, `list`, `get`,
+`update`, `remove`, `deliveries`, `delivery` and `retry` in
+`src/webhooks.rs`), which its handlers now call too, so the console gets
+the same URL rules (https and a public destination unless private ones are
+allowed), the same event names, the limit of 50 endpoints, the same
+cursor paging and the same refusal to retry a delivered delivery or one of
+a disabled endpoint. A new or rotated secret is shown once, in the page
+that answers the form, never in a URL or a later page. The form's
+"Enabled" box is a checkbox, so a box left unchecked disables the
+endpoint. Each change is in the audit chain as `webhook.create`,
+`webhook.update` or `webhook.delete` with the session as the actor, and the
+chain's copy of an endpoint never holds its secret.
+
+#### Audit log viewer
+
+`/console/audit` reads the workspace's audit chain (below) newest first,
+50 entries a page, narrowed by an action (`link.create`) or a family of
+them (`link`), the member who acted and the target (`link:42`). Each entry
+shows its number and the start of its hash, the time in UTC, who acted and
+how (signed in, with API key #n, an operator at the command line, or
+relink itself), and its before and after as indented JSON. The next page
+is `?before=<seq>` with the filter kept. Above the entries is the chain's
+head, `WORKSPACE:SEQ:HASH` whatever the filter, which an operator can copy
+somewhere else and later hand to `relink audit-verify --anchors` to detect
+the log being rewritten up to that entry.
+
+The log holds every member's changes and sign-ins, so only admins and
+owners read it (`audit::log_page` checks the role before the filter). It
+is read in a tenant transaction (on a replica that has the session's own
+writes, like the API's other reads), so row-level security keeps every
+other workspace's entries out, and the head is read in the same snapshot
+as the page. The query names the workspace and pages on `seq`, so it walks
+the primary key `(workspace_id, seq)` backwards from `before`; a filter
+that matches few entries in a long chain scans further, bounded by the
+statement timeout. A filter no entry could match (an action that is not
+lowercase words, a member name that is not one) is refused with what is
+wrong, rather than answered with nothing.
+
 ### Audit log
 
 Every change made by a person or an operator is appended to an audit log

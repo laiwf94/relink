@@ -7,7 +7,7 @@ mod common;
 #[path = "common/idp.rs"]
 mod idp;
 
-use common::{FakeDns, Harness, admin_url};
+use common::{FakeDns, Harness, admin_url, eventually};
 use idp::*;
 use reqwest::header;
 use serde_json::{Value, json};
@@ -1699,6 +1699,417 @@ async fn console_domains_are_added_verified_and_deleted_through_the_apis_checks(
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
+    );
+    h.shutdown().await;
+}
+
+/// A request the receiver got: its signature header and body.
+type Signed = (String, Vec<u8>);
+
+/// A webhook endpoint on loopback that answers with `status` and keeps
+/// each request's signature header and body.
+struct Receiver {
+    url: String,
+    status: std::sync::Arc<std::sync::atomic::AtomicU16>,
+    got: std::sync::Arc<std::sync::Mutex<Vec<Signed>>>,
+}
+
+impl Receiver {
+    async fn start() -> Receiver {
+        use std::sync::atomic::Ordering;
+        let status = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(500));
+        let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (s, g) = (status.clone(), got.clone());
+        let app = axum::Router::new().route(
+            "/hook",
+            axum::routing::post(
+                move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+                    let (s, g) = (s.clone(), g.clone());
+                    async move {
+                        let sig = headers
+                            .get("relink-signature")
+                            .map(|v| v.to_str().unwrap().to_owned())
+                            .unwrap_or_default();
+                        g.lock().unwrap().push((sig, body.to_vec()));
+                        axum::http::StatusCode::from_u16(s.load(Ordering::SeqCst)).unwrap()
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/hook", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Receiver { url, status, got }
+    }
+}
+
+/// The value of the read-only secret field in a page that shows one.
+fn shown_secret(html: &str) -> String {
+    let at = html
+        .find("id=\"webhook-secret\" type=\"text\" value=\"")
+        .expect("a secret")
+        + 39;
+    html[at..at + html[at..].find('"').unwrap()].to_owned()
+}
+
+/// The audit chain's head as the viewer shows it.
+fn shown_anchor(html: &str) -> String {
+    let at = html
+        .find("as an anchor: <code class=\"url\">")
+        .expect("an anchor")
+        + 32;
+    html[at..at + html[at..].find('<').unwrap()].to_owned()
+}
+
+#[tokio::test]
+async fn console_webhooks_and_audit_log_go_through_the_apis_checks() {
+    let idp = Idp::start().await;
+    let Some(mut h) = start(
+        &idp,
+        &[
+            ("RELINK_ALLOW_PRIVATE_DESTINATIONS", "true"),
+            ("RELINK_WEBHOOK_POLL_MS", "20"),
+            ("RELINK_WEBHOOK_RETRY_BASE_MS", "20"),
+            ("RELINK_WEBHOOK_RETRY_MAX_MS", "40"),
+            ("RELINK_WEBHOOK_MAX_ATTEMPTS", "2"),
+            ("RELINK_WEBHOOK_TIMEOUT_MS", "2000"),
+        ],
+    )
+    .await
+    else {
+        return;
+    };
+    let rx = Receiver::start().await;
+    let session = sign_in(&h, &idp, grace()).await;
+    let mut teams = Vec::new();
+    for (name, grace_role) in [
+        ("team", "admin"),
+        ("readers", "editor"),
+        ("others", "admin"),
+    ] {
+        let id: i64 = sqlx::query_scalar("INSERT INTO workspaces (name) VALUES ($1) RETURNING id")
+            .bind(name)
+            .fetch_one(h.store.pool())
+            .await
+            .unwrap();
+        for (member, role) in [("alice", "owner"), ("grace", grace_role)] {
+            sqlx::query(
+                "INSERT INTO workspace_members (workspace_id, member, role) VALUES ($1, $2, $3)",
+            )
+            .bind(id)
+            .bind(member)
+            .bind(role)
+            .execute(h.store.pool())
+            .await
+            .unwrap();
+        }
+        teams.push(id);
+    }
+    let (team, readers, others) = (teams[0], teams[1], teams[2]);
+    let (_, alice_secret) = cli_key(&h, "alice", team, "alice's").await;
+    let jar = format!("relink_session={session}; relink_console_ws={team}");
+
+    let (status, _, html) = page(&h, "/console/webhooks", Some(&jar)).await;
+    assert_eq!(status, 200, "{html}");
+    assert!(html.contains("This workspace has no webhooks."));
+    let csrf = csrf_in(&html);
+    let url = rx.url.replace(':', "%3A").replace('/', "%2F");
+
+    // Registering: the API's event check, then the endpoint and its secret.
+    let resp = form(
+        &h,
+        "/console/webhooks",
+        &jar,
+        &format!("csrf={csrf}&url=notaurl&event=link.created"),
+    )
+    .await;
+    assert_eq!(resp.status(), 400);
+    assert!(resp.text().await.unwrap().contains("role=\"alert\">url:"));
+    let resp = form(
+        &h,
+        "/console/webhooks",
+        &jar,
+        &format!("csrf={csrf}&url={url}&event=link.created&description=CRM&enabled=1"),
+    )
+    .await;
+    assert_eq!(resp.status(), 201);
+    let html = resp.text().await.unwrap();
+    let secret = shown_secret(&html);
+    assert!(secret.starts_with("whsec_"), "{secret}");
+    let (_, api) = h
+        .api(reqwest::Method::GET, "/v1/webhooks", &alice_secret, None)
+        .await;
+    let hook = &api["webhooks"][0];
+    let id = hook["id"].as_i64().unwrap();
+    assert_eq!(hook["url"], rx.url.as_str());
+    assert_eq!(hook["events"], json!(["link.created"]));
+    assert_eq!(hook["description"], "CRM");
+    assert_eq!(hook["created_by"], "grace");
+    assert!(hook.get("secret").is_none());
+    let hook_path = format!("/console/webhooks/{id}");
+    let (_, _, html) = page(&h, "/console/webhooks", Some(&jar)).await;
+    assert!(html.contains(&format!("href=\"{hook_path}\"")));
+    assert!(!html.contains(&secret), "shown once");
+
+    // A link's event fails twice at the endpoint; the log shows both tries.
+    let (status, _) = h
+        .api(
+            reqwest::Method::POST,
+            "/v1/links",
+            &alice_secret,
+            Some(json!({"url": "https://example.com/a", "alias": "hooked"})),
+        )
+        .await;
+    assert_eq!(status, 201);
+    let failed = eventually(std::time::Duration::from_secs(20), || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT state FROM webhook_deliveries WHERE webhook_id = $1",
+        )
+        .bind(id)
+        .fetch_optional(h.store.pool())
+        .await
+        .unwrap()
+        .as_deref()
+            == Some("failed")
+    })
+    .await;
+    assert!(failed, "the delivery fails after two tries");
+    let (sig, body) = rx.got.lock().unwrap()[0].clone();
+    relink_server::webhooks::verify(
+        &secret,
+        &sig,
+        &body,
+        chrono::Utc::now().timestamp(),
+        std::time::Duration::from_secs(300),
+    )
+    .expect("signed with the secret the console showed");
+    let delivery: i64 =
+        sqlx::query_scalar("SELECT id FROM webhook_deliveries WHERE webhook_id = $1")
+            .bind(id)
+            .fetch_one(h.store.pool())
+            .await
+            .unwrap();
+    let (status, _, html) = page(&h, &hook_path, Some(&jar)).await;
+    assert_eq!(status, 200, "{html}");
+    assert!(html.contains(&format!(">#{delivery}</a>")));
+    assert!(html.contains("<td class=\"num\">2</td>"), "{html}");
+    assert!(html.contains("<td>HTTP 500"), "{html}");
+    let (_, _, html) = page(&h, &format!("{hook_path}?state=delivered"), Some(&jar)).await;
+    assert!(html.contains("No deliveries in state delivered."));
+    let (status, _, html) = page(
+        &h,
+        &format!("{hook_path}/deliveries/{delivery}"),
+        Some(&jar),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(html.contains("&#34;code&#34;: &#34;hooked&#34;"), "{html}");
+    assert_eq!(html.matches("<th scope=\"row\" class=\"num\">").count(), 2);
+
+    // Retried from the console once the endpoint answers: delivered.
+    rx.status.store(200, std::sync::atomic::Ordering::SeqCst);
+    let resp = form(
+        &h,
+        &format!("{hook_path}/deliveries/{delivery}/retry"),
+        &jar,
+        &format!("csrf={csrf}"),
+    )
+    .await;
+    assert_eq!(resp.status(), 303);
+    let delivered = eventually(std::time::Duration::from_secs(20), || async {
+        sqlx::query_scalar::<_, String>("SELECT state FROM webhook_deliveries WHERE id = $1")
+            .bind(delivery)
+            .fetch_one(h.store.pool())
+            .await
+            .unwrap()
+            == "delivered"
+    })
+    .await;
+    assert!(delivered);
+    let (_, _, html) = page(&h, &format!("{hook_path}?state=delivered"), Some(&jar)).await;
+    assert!(html.contains(&format!(">#{delivery}</a>")));
+    let resp = form(
+        &h,
+        &format!("{hook_path}/deliveries/{delivery}/retry"),
+        &jar,
+        &format!("csrf={csrf}"),
+    )
+    .await;
+    assert_eq!(resp.status(), 409);
+    assert!(resp.text().await.unwrap().contains("already delivered"));
+
+    // Changed, rotated: the API sees both.
+    let resp = form(
+        &h,
+        &hook_path,
+        &jar,
+        &format!("csrf={csrf}&url={url}&event=link.created&event=link.updated&description=CRM+v2"),
+    )
+    .await;
+    assert_eq!(resp.status(), 303);
+    assert_eq!(
+        resp.headers()["location"],
+        format!("{hook_path}?done=saved").as_str()
+    );
+    let resp = form(
+        &h,
+        &format!("{hook_path}/rotate"),
+        &jar,
+        &format!("csrf={csrf}"),
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+    let rotated = shown_secret(&resp.text().await.unwrap());
+    assert!(rotated.starts_with("whsec_") && rotated != secret);
+    let (_, api) = h
+        .api(
+            reqwest::Method::GET,
+            &format!("/v1/webhooks/{id}"),
+            &alice_secret,
+            None,
+        )
+        .await;
+    assert_eq!(api["enabled"], false, "the box was left unchecked");
+    assert_eq!(api["description"], "CRM v2");
+    assert_eq!(api["events"], json!(["link.created", "link.updated"]));
+
+    // An editor of another workspace sees no endpoint, and is refused
+    // with a forged form; nor reaches this workspace's endpoint from there.
+    let readers_jar = format!("relink_session={session}; relink_console_ws={readers}");
+    let (status, _, html) = page(&h, "/console/webhooks", Some(&readers_jar)).await;
+    assert_eq!(status, 200);
+    assert!(html.contains("Admins and owners register and read webhooks"));
+    let resp = form(
+        &h,
+        "/console/webhooks",
+        &readers_jar,
+        &format!("csrf={csrf}&url={url}&event=link.created"),
+    )
+    .await;
+    assert_eq!(resp.status(), 403);
+    assert!(
+        resp.text()
+            .await
+            .unwrap()
+            .contains("managing webhooks needs the admin or owner role; this member is editor")
+    );
+    let (status, _, _) = page(&h, &hook_path, Some(&readers_jar)).await;
+    assert_eq!(status, 403);
+    let (_, _, html) = page(&h, "/console/audit", Some(&readers_jar)).await;
+    assert!(html.contains("Admins and owners read the audit log"));
+    // An admin elsewhere gets "no such webhook", not this one.
+    let others_jar = format!("relink_session={session}; relink_console_ws={others}");
+    let (status, _, html) = page(&h, &hook_path, Some(&others_jar)).await;
+    assert_eq!(status, 404);
+    assert!(html.contains(&format!("no webhook {id} in this workspace")));
+
+    // The audit log: grace's changes through her session, newest first,
+    // narrowed, a page before an entry, and a head the binary verifies.
+    let (status, _, html) = page(&h, "/console/audit", Some(&jar)).await;
+    assert_eq!(status, 200, "{html}");
+    let at = |s: &str| html.find(s).unwrap_or_else(|| panic!("{s}"));
+    assert!(at("<code>webhook.update</code>") < at("<code>link.create</code>"));
+    assert!(at("<code>link.create</code>") < at("<code>webhook.create</code>"));
+    assert!(html.contains("<td>grace<br><span class=\"hint\">signed in</span></td>"));
+    assert!(html.contains("<span class=\"hint\">with API key #"));
+    assert!(html.contains("&#34;description&#34;: &#34;CRM v2&#34;"));
+    assert!(!html.contains("whsec_"), "no secret in the log");
+    let anchor = shown_anchor(&html);
+    assert!(anchor.starts_with(&format!("{team}:")), "{anchor}");
+    let (_, _, html) = page(&h, "/console/audit?action=webhook&actor=grace", Some(&jar)).await;
+    assert_eq!(
+        html.matches("<code>webhook.update</code>").count(),
+        2,
+        "{html}"
+    );
+    assert_eq!(html.matches("<code>webhook.create</code>").count(), 1);
+    assert!(!html.contains("<code>link.create</code>"));
+    assert_eq!(shown_anchor(&html), anchor, "the head, whatever the filter");
+    let link_entry: i64 = sqlx::query_scalar(
+        "SELECT seq FROM audit_log WHERE workspace_id = $1 AND action = 'link.create'",
+    )
+    .bind(team)
+    .fetch_one(h.store.pool())
+    .await
+    .unwrap();
+    let (_, _, html) = page(
+        &h,
+        &format!("/console/audit?before={link_entry}"),
+        Some(&jar),
+    )
+    .await;
+    assert!(html.contains("<code>webhook.create</code>"));
+    assert!(!html.contains("<code>link.create</code>"));
+    assert!(!html.contains("<code>webhook.update</code>"));
+    let (status, _, html) = page(&h, "/console/audit?action=Link", Some(&jar)).await;
+    assert_eq!(status, 400);
+    assert!(html.contains("action: &#34;Link&#34; is not an action"));
+    let (_, _, html) = page(&h, "/console/audit?target=link%3A0", Some(&jar)).await;
+    assert!(html.contains("No entries match this filter."));
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_relink"))
+        .args(["audit-verify", "--anchors", &anchor])
+        .env("RELINK_DATABASE_URL", &h.db.url)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Deleted, with its log; the API no longer has it.
+    let resp = form(
+        &h,
+        &format!("{hook_path}/delete"),
+        &jar,
+        &format!("csrf={csrf}"),
+    )
+    .await;
+    assert_eq!(resp.status(), 303);
+    assert_eq!(resp.headers()["location"], "/console/webhooks?done=deleted");
+    let (status, _) = h
+        .api(
+            reqwest::Method::GET,
+            &format!("/v1/webhooks/{id}"),
+            &alice_secret,
+            None,
+        )
+        .await;
+    assert_eq!(status, 404);
+    let rows = sqlx::query(
+        "SELECT actor, via, action FROM audit_log \
+          WHERE workspace_id = $1 AND action LIKE 'webhook.%' ORDER BY seq",
+    )
+    .bind(team)
+    .fetch_all(h.store.pool())
+    .await
+    .unwrap();
+    let got: Vec<(Option<String>, String, String)> = rows
+        .iter()
+        .map(|r| {
+            let via: String = r.get("via");
+            (
+                r.get("actor"),
+                via.split(':').next().unwrap().to_owned(),
+                r.get("action"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            "webhook.create",
+            "webhook.update",
+            "webhook.update",
+            "webhook.delete"
+        ]
+        .iter()
+        .map(|a| (
+            Some("grace".to_owned()),
+            "session".to_owned(),
+            a.to_string()
+        ))
+        .collect::<Vec<_>>()
     );
     h.shutdown().await;
 }

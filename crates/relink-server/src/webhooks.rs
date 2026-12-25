@@ -62,7 +62,7 @@ use crate::health::{SafeResolver, blocked_literal, is_blocked};
 use crate::metrics::{DbOp, Metrics};
 use crate::server::App;
 use crate::store::{Db, DbError, StoredLink, api_columns, columns};
-use crate::tenant::{Allowed, LinksRead, LinksWrite, Tenant};
+use crate::tenant::{Allowed, LinksRead, LinksWrite, Tenant, Workspace};
 use crate::util::{fast_random, hex_decode, hex_encode, secure_random, stopped};
 
 /// Most endpoints one workspace may register.
@@ -1355,14 +1355,12 @@ struct DeliveryDetail {
     attempt_log: Vec<Attempt>,
 }
 
-/// `POST /v1/webhooks`: registers an endpoint; the answer carries its
-/// secret, which is not shown again.
-pub async fn create_webhook(
-    State(app): State<Arc<App>>,
-    ws: Allowed<LinksWrite>,
-    StrictJson(req): StrictJson<CreateWebhook>,
-) -> Result<Response, ApiError> {
-    require_admin(&app, ws.principal.role)?;
+/// Registers an endpoint for the workspace, checked as `POST /v1/webhooks`
+/// checks it (admins and owners, an https URL, known events, the limit of
+/// [`MAX_WEBHOOKS`]); the console registers endpoints through this too.
+/// The endpoint comes back with its secret.
+pub async fn create(app: &App, ws: &Workspace, req: CreateWebhook) -> Result<Webhook, ApiError> {
+    require_admin(app, ws.principal.role)?;
     let url = parse_webhook_url(&req.url, app.cfg.destination_policy).map_err(ApiError::invalid)?;
     let events = parse_events(&req.events).map_err(ApiError::invalid)?;
     let description = parse_description(req.description)?;
@@ -1377,6 +1375,17 @@ pub async fn create_webhook(
         )
         .await?;
     tracing::info!(webhook = hook.id, "webhook created");
+    Ok(hook)
+}
+
+/// `POST /v1/webhooks`: registers an endpoint; the answer carries its
+/// secret, which is not shown again.
+pub async fn create_webhook(
+    State(app): State<Arc<App>>,
+    ws: Allowed<LinksWrite>,
+    StrictJson(req): StrictJson<CreateWebhook>,
+) -> Result<Response, ApiError> {
+    let hook = create(&app, &ws, req).await?;
     let mut resp = json(StatusCode::CREATED, &WebhookView::new(&hook, true));
     if let Ok(v) = HeaderValue::from_str(&format!("/v1/webhooks/{}", hook.id)) {
         resp.headers_mut().insert(header::LOCATION, v);
@@ -1384,13 +1393,19 @@ pub async fn create_webhook(
     Ok(resp)
 }
 
+/// The workspace's endpoints, oldest first, as `GET /v1/webhooks` lists
+/// them (admins and owners).
+pub async fn list(app: &App, ws: &Workspace) -> Result<Vec<Webhook>, ApiError> {
+    require_admin(app, ws.principal.role)?;
+    Ok(ws.tenant(&app.db).webhooks().await?)
+}
+
 /// `GET /v1/webhooks`: every endpoint of the workspace.
 pub async fn list_webhooks(
     State(app): State<Arc<App>>,
     ws: Allowed<LinksRead>,
 ) -> Result<Response, ApiError> {
-    require_admin(&app, ws.principal.role)?;
-    let hooks = ws.tenant(&app.db).webhooks().await?;
+    let hooks = list(&app, &ws).await?;
     Ok(json(
         StatusCode::OK,
         &WebhookList {
@@ -1399,29 +1414,31 @@ pub async fn list_webhooks(
     ))
 }
 
+/// One of the workspace's endpoints, as `GET /v1/webhooks/{id}`.
+pub async fn get(app: &App, ws: &Workspace, id: i64) -> Result<Webhook, ApiError> {
+    require_admin(app, ws.principal.role)?;
+    ws.tenant(&app.db).webhook(id).await.map_err(not_found(id))
+}
+
 /// `GET /v1/webhooks/{id}`.
 pub async fn get_webhook(
     State(app): State<Arc<App>>,
     ws: Allowed<LinksRead>,
     Path(id): Path<i64>,
 ) -> Result<Response, ApiError> {
-    require_admin(&app, ws.principal.role)?;
-    let hook = ws
-        .tenant(&app.db)
-        .webhook(id)
-        .await
-        .map_err(not_found(id))?;
+    let hook = get(&app, &ws, id).await?;
     Ok(json(StatusCode::OK, &WebhookView::new(&hook, false)))
 }
 
-/// `PATCH /v1/webhooks/{id}`.
-pub async fn update_webhook(
-    State(app): State<Arc<App>>,
-    ws: Allowed<LinksWrite>,
-    Path(id): Path<i64>,
-    StrictJson(req): StrictJson<UpdateWebhook>,
-) -> Result<Response, ApiError> {
-    require_admin(&app, ws.principal.role)?;
+/// Changes an endpoint, checked as `PATCH /v1/webhooks/{id}` checks it.
+/// With `rotate_secret` the endpoint comes back with its new secret.
+pub async fn update(
+    app: &App,
+    ws: &Workspace,
+    id: i64,
+    req: UpdateWebhook,
+) -> Result<Webhook, ApiError> {
+    require_admin(app, ws.principal.role)?;
     let patch = WebhookPatch {
         url: req
             .url
@@ -1447,10 +1464,30 @@ pub async fn update_webhook(
         .await
         .map_err(not_found(id))?;
     tracing::info!(webhook = id, "webhook changed");
-    Ok(json(
-        StatusCode::OK,
-        &WebhookView::new(&hook, patch.rotate_secret),
-    ))
+    Ok(hook)
+}
+
+/// `PATCH /v1/webhooks/{id}`.
+pub async fn update_webhook(
+    State(app): State<Arc<App>>,
+    ws: Allowed<LinksWrite>,
+    Path(id): Path<i64>,
+    StrictJson(req): StrictJson<UpdateWebhook>,
+) -> Result<Response, ApiError> {
+    let rotated = req.rotate_secret;
+    let hook = update(&app, &ws, id, req).await?;
+    Ok(json(StatusCode::OK, &WebhookView::new(&hook, rotated)))
+}
+
+/// Deletes an endpoint and its delivery log, as `DELETE /v1/webhooks/{id}`.
+pub async fn remove(app: &App, ws: &Workspace, id: i64) -> Result<(), ApiError> {
+    require_admin(app, ws.principal.role)?;
+    ws.tenant(&app.db)
+        .delete_webhook(id)
+        .await
+        .map_err(not_found(id))?;
+    tracing::info!(webhook = id, "webhook deleted");
+    Ok(())
 }
 
 /// `DELETE /v1/webhooks/{id}`: the endpoint and its delivery log.
@@ -1459,23 +1496,20 @@ pub async fn delete_webhook(
     ws: Allowed<LinksWrite>,
     Path(id): Path<i64>,
 ) -> Result<Response, ApiError> {
-    require_admin(&app, ws.principal.role)?;
-    ws.tenant(&app.db)
-        .delete_webhook(id)
-        .await
-        .map_err(not_found(id))?;
-    tracing::info!(webhook = id, "webhook deleted");
+    remove(&app, &ws, id).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-/// `GET /v1/webhooks/{id}/deliveries`: the delivery log, newest first.
-pub async fn list_deliveries(
-    State(app): State<Arc<App>>,
-    ws: Allowed<LinksRead>,
-    Path(id): Path<i64>,
-    StrictQuery(q): StrictQuery<DeliveryQuery>,
-) -> Result<Response, ApiError> {
-    require_admin(&app, ws.principal.role)?;
+/// A page of an endpoint's delivery log, newest first, and the cursor of
+/// the next page, checked as `GET /v1/webhooks/{id}/deliveries` checks
+/// its query.
+pub async fn deliveries(
+    app: &App,
+    ws: &Workspace,
+    id: i64,
+    q: DeliveryQuery,
+) -> Result<(Vec<Delivery>, Option<String>), ApiError> {
+    require_admin(app, ws.principal.role)?;
     let limit = q.limit.unwrap_or(DEFAULT_PAGE);
     if !(1..=MAX_PAGE).contains(&limit) {
         return Err(ApiError::invalid(format!("limit must be 1 to {MAX_PAGE}")));
@@ -1504,6 +1538,17 @@ pub async fn list_deliveries(
     } else {
         None
     };
+    Ok((deliveries, next_cursor))
+}
+
+/// `GET /v1/webhooks/{id}/deliveries`: the delivery log, newest first.
+pub async fn list_deliveries(
+    State(app): State<Arc<App>>,
+    ws: Allowed<LinksRead>,
+    Path(id): Path<i64>,
+    StrictQuery(q): StrictQuery<DeliveryQuery>,
+) -> Result<Response, ApiError> {
+    let (deliveries, next_cursor) = self::deliveries(&app, &ws, id, q).await?;
     Ok(json(
         StatusCode::OK,
         &DeliveryList {
@@ -1513,6 +1558,30 @@ pub async fn list_deliveries(
     ))
 }
 
+fn no_delivery(id: i64, delivery: i64) -> impl Fn(DbError) -> ApiError {
+    move |e| match e {
+        DbError::NotFound => ApiError::not_found_msg(format!(
+            "no delivery {delivery} of webhook {id} in this workspace"
+        )),
+        other => ApiError::from(other),
+    }
+}
+
+/// One delivery of an endpoint, with the payload sent and every try, as
+/// `GET /v1/webhooks/{id}/deliveries/{delivery}`.
+pub async fn delivery(
+    app: &App,
+    ws: &Workspace,
+    id: i64,
+    delivery: i64,
+) -> Result<(Delivery, Value, Vec<Attempt>), ApiError> {
+    require_admin(app, ws.principal.role)?;
+    ws.tenant(&app.db)
+        .delivery(id, delivery)
+        .await
+        .map_err(no_delivery(id, delivery))
+}
+
 /// `GET /v1/webhooks/{id}/deliveries/{delivery}`: one delivery, with the
 /// payload sent and every try.
 pub async fn get_delivery(
@@ -1520,17 +1589,7 @@ pub async fn get_delivery(
     ws: Allowed<LinksRead>,
     Path((id, delivery)): Path<(i64, i64)>,
 ) -> Result<Response, ApiError> {
-    require_admin(&app, ws.principal.role)?;
-    let (delivery, payload, attempt_log) = ws
-        .tenant(&app.db)
-        .delivery(id, delivery)
-        .await
-        .map_err(|e| match e {
-            DbError::NotFound => ApiError::not_found_msg(format!(
-                "no delivery {delivery} of webhook {id} in this workspace"
-            )),
-            other => ApiError::from(other),
-        })?;
+    let (delivery, payload, attempt_log) = self::delivery(&app, &ws, id, delivery).await?;
     Ok(json(
         StatusCode::OK,
         &DeliveryDetail {
@@ -1541,6 +1600,21 @@ pub async fn get_delivery(
     ))
 }
 
+/// Makes a failed or pending delivery due now, as
+/// `POST /v1/webhooks/{id}/deliveries/{delivery}/retry`.
+pub async fn retry(
+    app: &App,
+    ws: &Workspace,
+    id: i64,
+    delivery: i64,
+) -> Result<Delivery, ApiError> {
+    require_admin(app, ws.principal.role)?;
+    ws.tenant(&app.db)
+        .retry_delivery(id, delivery)
+        .await
+        .map_err(no_delivery(id, delivery))
+}
+
 /// `POST /v1/webhooks/{id}/deliveries/{delivery}/retry`: tries a failed
 /// or pending delivery again now.
 pub async fn retry_delivery(
@@ -1548,17 +1622,7 @@ pub async fn retry_delivery(
     ws: Allowed<LinksWrite>,
     Path((id, delivery)): Path<(i64, i64)>,
 ) -> Result<Response, ApiError> {
-    require_admin(&app, ws.principal.role)?;
-    let d = ws
-        .tenant(&app.db)
-        .retry_delivery(id, delivery)
-        .await
-        .map_err(|e| match e {
-            DbError::NotFound => ApiError::not_found_msg(format!(
-                "no delivery {delivery} of webhook {id} in this workspace"
-            )),
-            other => ApiError::from(other),
-        })?;
+    let d = retry(&app, &ws, id, delivery).await?;
     Ok(json(StatusCode::ACCEPTED, &d))
 }
 

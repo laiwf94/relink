@@ -1,0 +1,55 @@
+{% extends "base.html" %}
+{% block content %}
+<p><a href="{{ webhook.href() }}">Back to {{ webhook.label() }}</a></p>
+{%- if let Some(n) = notice %}
+<p class="notice" role="status">{{ n }}</p>
+{%- endif %}
+{%- let d = detail.delivery %}
+<section aria-labelledby="delivery">
+<h2 id="delivery">Delivery #{{ d.id }} of <code>{{ d.event }}</code></h2>
+<dl class="facts">
+  <dt>Event ID</dt><dd><code>{{ d.event_id }}</code></dd>
+  <dt>State</dt><dd>{{ d.state }}</dd>
+  <dt>Queued</dt><dd><time datetime="{{ d.created_at }}">{{ d.created() }}</time></dd>
+  {%- if let Some(n) = d.next_attempt() %}
+  <dt>Next try</dt><dd>{{ n }}</dd>
+  {%- endif %}
+  {%- if let Some(at) = d.delivered() %}
+  <dt>Delivered</dt><dd>{{ at }}</dd>
+  {%- endif %}
+  <dt>Tries</dt><dd>{{ d.attempts }}</dd>
+</dl>
+{%- if d.retryable() && webhook.enabled %}
+<form method="post" action="{{ webhook.href() }}/deliveries/{{ d.id }}/retry">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button type="submit">Retry now</button>
+</form>
+{%- endif %}
+</section>
+<section aria-labelledby="payload">
+<h2 id="payload">Payload</h2>
+<pre tabindex="0" aria-labelledby="payload"><code>{{ detail.payload }}</code></pre>
+</section>
+<section aria-labelledby="tries">
+<h2 id="tries">Tries</h2>
+{%- if detail.attempts.is_empty() %}
+<p>Not tried yet.</p>
+{%- else %}
+<table aria-labelledby="tries">
+<caption>Every try, first to last</caption>
+<thead><tr><th scope="col" class="num">Try</th><th scope="col">At</th><th scope="col">Status</th><th scope="col" class="num">Time (ms)</th><th scope="col">Error or answer</th></tr></thead>
+<tbody>
+{%- for a in detail.attempts %}
+<tr>
+  <th scope="row" class="num">{{ a.attempt }}</th>
+  <td><time datetime="{{ a.at }}">{{ a.when() }}</time></td>
+  <td>{% if let Some(s) = a.status %}{{ s }}{% else %}<span class="hint">none</span>{% endif %}</td>
+  <td class="num">{{ a.duration_ms }}</td>
+  <td>{% if let Some(e) = a.error %}{{ e }}{% endif %}{% if let Some(r) = a.response %}<br><code class="url">{{ r }}</code>{% endif %}</td>
+</tr>
+{%- endfor %}
+</tbody>
+</table>
+{%- endif %}
+</section>
+{% endblock %}

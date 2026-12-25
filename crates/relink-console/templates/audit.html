@@ -1,0 +1,73 @@
+{% extends "base.html" %}
+{% block content %}
+{%- if manage %}
+<p>Every change made in this workspace, by people, keys and operators, in a hash chain that <code>relink audit-verify</code> checks.</p>
+<form method="get" action="/console/audit" class="filters" aria-label="Filter the log">
+  <div class="field">
+    <label for="action">Action</label>
+    <input id="action" name="action" type="text" maxlength="64" value="{{ f.action }}" autocomplete="off" spellcheck="false" aria-describedby="action-hint">
+    <span id="action-hint" class="hint">Such as link.create, or link for all</span>
+  </div>
+  <div class="field">
+    <label for="actor">Member</label>
+    <input id="actor" name="actor" type="text" maxlength="63" value="{{ f.actor }}" autocomplete="off" spellcheck="false">
+  </div>
+  <div class="field">
+    <label for="target">Target</label>
+    <input id="target" name="target" type="text" maxlength="200" value="{{ f.target }}" autocomplete="off" spellcheck="false" aria-describedby="target-hint">
+    <span id="target-hint" class="hint">Such as link:42 or webhook:3</span>
+  </div>
+  <div class="actions"><button type="submit">Show</button>{% if filtered %} <a href="/console/audit">Clear</a>{% endif %}</div>
+</form>
+{%- if let Some(e) = error %}
+<p class="error" role="alert">{{ e }}</p>
+{%- endif %}
+{%- if let Some(l) = log %}
+{%- if let Some(h) = l.head %}
+<p class="hint">The chain's head, to keep somewhere else as an anchor: <code class="url">{{ h }}</code>. <code>relink audit-verify --anchors</code> then notices if the log is rewritten up to it.</p>
+{%- endif %}
+<section aria-labelledby="entries">
+<h2 id="entries">Entries</h2>
+{%- if l.entries.is_empty() %}
+<p>No entries{% if filtered %} match this filter{% endif %}.</p>
+{%- else %}
+<table aria-labelledby="entries">
+<caption>Newest first, times in UTC</caption>
+<thead><tr><th scope="col" class="num">Entry</th><th scope="col">When</th><th scope="col">Who</th><th scope="col">Action</th><th scope="col">Target</th><th scope="col">Change</th></tr></thead>
+<tbody>
+{%- for e in l.entries %}
+<tr>
+  <th scope="row" class="num">{{ e.seq }}<br><code class="hint" title="hash">{{ e.short_hash() }}</code></th>
+  <td><time datetime="{{ e.at }}">{{ e.when() }}</time></td>
+  <td>{{ e.who() }}<br><span class="hint">{{ e.how() }}</span></td>
+  <td><code>{{ e.action }}</code></td>
+  <td><code class="url">{{ e.target }}</code></td>
+  <td>
+    {%- if e.changed() %}
+    <details>
+      <summary>Before and after<span class="visually-hidden"> entry {{ e.seq }}</span></summary>
+      {%- if let Some(b) = e.before %}
+      <p class="hint">Before</p>
+      <pre><code>{{ b }}</code></pre>
+      {%- endif %}
+      {%- if let Some(a) = e.after %}
+      <p class="hint">After</p>
+      <pre><code>{{ a }}</code></pre>
+      {%- endif %}
+    </details>
+    {%- endif %}
+  </td>
+</tr>
+{%- endfor %}
+</tbody>
+</table>
+{%- if let Some(o) = older %}
+<p><a href="{{ o }}">Older entries</a></p>
+{%- endif %}
+{%- endif %}
+</section>
+{%- endif %}
+{%- else %}
+<p>Admins and owners read the audit log: it holds every member's changes and sign-ins.</p>
+{%- endif %}
+{% endblock %}

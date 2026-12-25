@@ -1,0 +1,17 @@
+  <div class="field">
+    <label for="url">URL</label>
+    <input id="url" name="url" type="url" maxlength="{{ max_url }}" value="{{ f.url }}" autocomplete="off" spellcheck="false" aria-describedby="url-hint" required>
+    <span id="url-hint" class="hint">An https address that answers a POST with a 2xx status within 10 seconds</span>
+  </div>
+  <fieldset>
+    <legend>Events</legend>
+    {%- for e in choices %}
+    <div class="check"><input id="{{ e.id }}" name="event" type="checkbox" value="{{ e.name }}"{% if f.has(e.name) %} checked{% endif %} aria-describedby="{{ e.id }}-hint"><label for="{{ e.id }}"><code>{{ e.name }}</code></label> <span id="{{ e.id }}-hint" class="hint">when {{ e.hint }}</span></div>
+    {%- endfor %}
+  </fieldset>
+  <div class="field">
+    <label for="description">Description</label>
+    <input id="description" name="description" type="text" maxlength="{{ max_description }}" value="{{ f.description }}" autocomplete="off" aria-describedby="description-hint">
+    <span id="description-hint" class="hint">What receives it, such as "CRM sync"</span>
+  </div>
+  <div class="check"><input id="enabled" name="enabled" type="checkbox" value="1"{% if f.enabled %} checked{% endif %} aria-describedby="enabled-hint"><label for="enabled">Enabled</label> <span id="enabled-hint" class="hint">A disabled endpoint is sent nothing; its events are not kept for later</span></div>

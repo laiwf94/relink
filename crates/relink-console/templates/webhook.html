@@ -1,0 +1,83 @@
+{% extends "base.html" %}
+{% block content %}
+<p><a href="/console/webhooks">All webhooks</a></p>
+{%- if let Some(n) = notice %}
+<p class="notice" role="status">{{ n }}</p>
+{%- endif %}
+{%- if let Some(e) = error %}
+<p class="error" role="alert">{{ e }}</p>
+{%- endif %}
+{%- if let Some(s) = secret %}
+<div class="notice" role="status">
+  <p>The signing secret was replaced, and deliveries are signed with the new one from now on. Copy it now: it is shown only this once.</p>
+  <div class="field">
+    <label for="webhook-secret">New signing secret</label>
+    <input id="webhook-secret" type="text" value="{{ s }}" readonly>
+  </div>
+</div>
+{%- endif %}
+<section aria-labelledby="settings">
+<h2 id="settings"><span class="url">{{ webhook.url }}</span></h2>
+<p class="hint">Webhook #{{ webhook.id }}, created <time datetime="{{ webhook.created_at }}">{{ webhook.created_day() }}</time> by {{ webhook.created_by }}{% if !webhook.enabled %} · <span class="tag">disabled</span>{% endif %}</p>
+<form method="post" action="{{ webhook.href() }}" class="stack">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+{% include "webhook_fields.html" %}
+  <div class="actions"><button type="submit">Save webhook</button></div>
+</form>
+<div class="row-actions">
+<form method="post" action="{{ webhook.href() }}/rotate">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button type="submit" class="secondary">Rotate signing secret</button>
+</form>
+<form method="post" action="{{ webhook.href() }}/delete">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button type="submit" class="secondary">Delete webhook</button>
+</form>
+</div>
+</section>
+<section aria-labelledby="log">
+<h2 id="log">Delivery log</h2>
+<form method="get" action="{{ webhook.href() }}" class="filters">
+  <div class="field">
+    <label for="state">State</label>
+    <select id="state" name="state">
+      <option value=""{% if state.is_none() %} selected{% endif %}>Any</option>
+      {%- for st in states %}
+      <option value="{{ st }}"{% if state.as_deref() == Some(st) %} selected{% endif %}>{{ st }}</option>
+      {%- endfor %}
+    </select>
+  </div>
+  <div class="actions"><button type="submit">Show</button></div>
+</form>
+{%- if log.deliveries.is_empty() %}
+<p>No deliveries{% if let Some(st) = state %} in state {{ st }}{% endif %}.</p>
+{%- else %}
+<table aria-labelledby="log">
+<caption>Deliveries, newest first{% if let Some(st) = state %}, in state {{ st }}{% endif %}</caption>
+<thead><tr><th scope="col">Delivery</th><th scope="col">Event</th><th scope="col">State</th><th scope="col" class="num">Tries</th><th scope="col">Last try</th><th scope="col"><span class="visually-hidden">Action</span></th></tr></thead>
+<tbody>
+{%- for d in log.deliveries %}
+<tr>
+  <th scope="row"><a href="{{ webhook.href() }}/deliveries/{{ d.id }}">#{{ d.id }}</a><br><span class="hint"><time datetime="{{ d.created_at }}">{{ d.created() }}</time></span></th>
+  <td><code>{{ d.event }}</code></td>
+  <td>{{ d.state }}{% if let Some(n) = d.next_attempt() %}<br><span class="hint">next try {{ n }}</span>{% endif %}{% if let Some(at) = d.delivered() %}<br><span class="hint">at {{ at }}</span>{% endif %}</td>
+  <td class="num">{{ d.attempts }}</td>
+  <td>{{ d.outcome() }}</td>
+  <td>
+    {%- if d.retryable() && webhook.enabled %}
+    <form method="post" action="{{ webhook.href() }}/deliveries/{{ d.id }}/retry">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <button type="submit" class="secondary">Retry now<span class="visually-hidden"> delivery #{{ d.id }}</span></button>
+    </form>
+    {%- endif %}
+  </td>
+</tr>
+{%- endfor %}
+</tbody>
+</table>
+{%- if let Some(next) = log.next_cursor %}
+<p><a href="{{ self.older_href(next) }}">Older deliveries</a></p>
+{%- endif %}
+{%- endif %}
+</section>
+{% endblock %}
