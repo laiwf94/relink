@@ -39,11 +39,15 @@ button, .button {
 table { border-collapse: collapse; width: 100%; }
 caption { text-align: left; color: var(--muted); padding-bottom: .5rem; }
 th, td { text-align: left; padding: .5rem; border-bottom: 1px solid var(--line); vertical-align: middle; }
-/* At 320 CSS pixels a table wraps inside its cells rather than making the
-   page scroll sideways (WCAG 1.4.10). */
+/* At 320 CSS pixels long words, URLs and table cells wrap rather than
+   making the page scroll sideways (WCAG 1.4.10). */
 @media (max-width: 40rem) {
-  main { padding: 1rem .75rem; }
-  th, td { padding: .375rem .25rem; overflow-wrap: anywhere; }
+  main { padding: 1rem .75rem; overflow-wrap: anywhere; }
+  th, td { padding: .375rem .25rem; }
+  .facts { grid-template-columns: minmax(0, max-content) minmax(0, 1fr); }
+  .field, .filters, .inline { min-width: 0; max-width: 100%; }
+  .stack, .field { grid-template-columns: minmax(0, 1fr); }
+  input, select, textarea { max-width: 100%; }
   .bar { padding: .75rem; }
 }
 td form { margin: 0; }
