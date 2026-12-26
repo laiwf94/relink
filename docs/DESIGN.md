@@ -643,7 +643,7 @@ Every page (22, the sign-in and 404 pages included) is checked in the
 light and dark colour schemes and again at 320 CSS pixels wide, where it
 must also not scroll sideways (WCAG 1.4.10); that check found that every
 signed-in page did, because the navigation, tables, long URLs and form
-fields could not wrap or shrink; they now do, with room to spare at 260. The
+fields could not wrap or shrink; they now do, and every page fits at 280. The
 keyboard tests take the skip link to the content, walk pages with Tab and
 require a visible focus indicator on every stop. The flow tests use the
 forms as a person would, and run axe on the page each one leads to:
