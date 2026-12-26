@@ -656,6 +656,50 @@ a job cancelled, the audit log filtered, switching workspace and signing
 out. Each test also fails on any console error, script error or failed
 request, since pages run no script and load nothing from elsewhere.
 
+#### The console, start to finish
+
+`crates/relink-server/tests/console_walk.rs` runs a team from the console
+alone, on a real server and Postgres, with people signed in through an
+OpenID Connect provider the test runs. Nothing in it is done through the
+API except to check what the console did.
+
+- Grace opens the links page, is sent to sign in, goes through the
+  provider and lands back on the same page, in her personal workspace; she
+  switches to the team's, which she owns.
+- She adds the team's domain, publishes the TXT record the domains page
+  shows, and verifies it there; the domain is then offered for new links.
+- She creates a link on it, adds a rule that sends Germany elsewhere,
+  changes its destination and tags from a form of the current version,
+  and downloads its QR code, which is exactly the API's for the short URL.
+- Seven visits from three countries, on phones and desktops, from two
+  referrers and one crawler, are answered by the redirect path as the rule
+  says. The dashboard counts six clicks, with the crawler left out, the
+  countries, devices and referrers in its tables and an SVG chart drawn on
+  the server, as the analytics API counts them; asked to, it shows seven
+  and the bot.
+- She invites Carol by email; Carol opens the invitation's link, is sent
+  through the provider and back to it, and joins as an editor.
+- Grace registers a webhook for new links; Carol creates one in the
+  console, and its delivery arrives signed with the secret the console
+  showed once and is in the endpoint's delivery log.
+- An API key made in the console, with only the read scopes, reads the
+  dashboard's numbers through the API and may not create a link; its
+  secret is not on the page again.
+- A CSV of two links is imported and every link exported on the job
+  queue; the download holds all four.
+- The audit chain holds each change in order, every one made through a
+  session, Carol's as hers; the viewer lists them newest first, and the
+  head it shows is verified by `relink audit-verify`.
+- Moved to viewer, Carol sees no forms, a settings form posted anyway is
+  refused with 403 and the link still redirects as before. Signing out
+  ends Grace's session in the console, and her key keeps working.
+
+The walk takes about 1.5 s. `examples/demo.sh` step 13 does the same with
+curl and a one-person provider, `examples/demo-idp.py`, which approves
+whoever asks as the person on its command line, signs RS256 ID tokens with
+a key openssl makes at start-up and checks each code's PKCE verifier; it is
+for loopback only.
+
 ### Audit log
 
 Every change made by a person or an operator is appended to an audit log

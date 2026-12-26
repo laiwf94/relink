@@ -23,16 +23,21 @@
 # and a queued click batch delivered twice and counted once, then a
 # regional origin beside the first one, forwarding its writes to it, reading
 # its own writes back and answering made-up codes from its code filter
-# without a lookup, then stops Postgres to show redirects still being served
-# from memory while writes fail cleanly, and finally restarts Postgres to
-# show recovery. The Worker itself runs in examples/edge-local.sh; restores
+# without a lookup, then the web console: Ada signs in through a one-person
+# OpenID Connect provider (examples/demo-idp.py), creates a link with its
+# form, watches the dashboard draw its clicks, makes an API key that works
+# at once and reads her audit log, then stops Postgres to show redirects
+# still being served from memory while writes fail cleanly, and finally
+# restarts Postgres to show recovery. The Worker itself runs in examples/edge-local.sh; restores
 # to a chosen second in examples/pitr/check-restore.sh.
 #
 # Needs: docker, cargo, curl, python3. Uses ports 18080, 19090 and 55432 by
 # default (RELINK_DEMO_PORT, RELINK_DEMO_ADMIN_PORT, RELINK_DEMO_PG_PORT),
 # UDP port 15353 for DNS (RELINK_DEMO_DNS_PORT), port 18181 for the
-# blocklist feed (RELINK_DEMO_FEED_PORT) and ports 18082 and 19092 for the
-# regional origin (RELINK_DEMO_REGION_PORT, RELINK_DEMO_REGION_ADMIN_PORT).
+# blocklist feed (RELINK_DEMO_FEED_PORT), ports 18082 and 19092 for the
+# regional origin (RELINK_DEMO_REGION_PORT, RELINK_DEMO_REGION_ADMIN_PORT)
+# and port 18383 for the sign-in provider (RELINK_DEMO_IDP_PORT); openssl
+# for its signing key.
 set -euo pipefail
 
 PORT="${RELINK_DEMO_PORT:-18080}"
@@ -43,6 +48,8 @@ FEED_PORT="${RELINK_DEMO_FEED_PORT:-18181}"
 REGION_PORT="${RELINK_DEMO_REGION_PORT:-18082}"
 REGION_ADMIN_PORT="${RELINK_DEMO_REGION_ADMIN_PORT:-19092}"
 REGION_URL="http://127.0.0.1:$REGION_PORT"
+IDP_PORT="${RELINK_DEMO_IDP_PORT:-18383}"
+IDP_URL="http://127.0.0.1:$IDP_PORT"
 DOMAIN="go.relink-demo.net"
 PG_NAME="relink-demo-pg"
 URL="http://127.0.0.1:$PORT"
@@ -53,6 +60,8 @@ RELINK_PID=""
 REGION_PID=""
 DNS_PID=""
 FEED_PID=""
+IDP_PID=""
+JAR="$(mktemp -t relink-demo-console.XXXXXX)"
 FEED_DIR="$(mktemp -d -t relink-demo-feed.XXXXXX)"
 
 export RELINK_DATABASE_URL="postgres://postgres:demo@127.0.0.1:$PG_PORT/postgres"
@@ -88,12 +97,18 @@ export RELINK_ABUSE_POW_BITS=16
 # Step 11 plays the Worker's counter object and queue consumer, which reach
 # the origin with this token.
 export RELINK_EDGE_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
+# Step 13 signs in to the console with the demo's own provider, which
+# approves Ada as soon as it is asked.
+export RELINK_OIDC_ISSUER="$IDP_URL"
+export RELINK_OIDC_CLIENT_ID=relink-demo
 
 cleanup() {
   [ -n "$RELINK_PID" ] && kill "$RELINK_PID" 2>/dev/null && wait "$RELINK_PID" 2>/dev/null || true
   [ -n "$REGION_PID" ] && kill "$REGION_PID" 2>/dev/null && wait "$REGION_PID" 2>/dev/null || true
   [ -n "$DNS_PID" ] && kill "$DNS_PID" 2>/dev/null || true
   [ -n "$FEED_PID" ] && kill "$FEED_PID" 2>/dev/null || true
+  [ -n "$IDP_PID" ] && kill "$IDP_PID" 2>/dev/null && wait "$IDP_PID" 2>/dev/null || true
+  rm -f "$JAR"
   rm -rf "$FEED_DIR"
   docker rm -f "$PG_NAME" >/dev/null 2>&1 || true
   echo "(server log: $LOG)"
@@ -149,10 +164,12 @@ wait_for() { # url
   echo "timed out waiting for $1" >&2; return 1
 }
 
-echo "== 1. Start Postgres, a blocklist feed and relink"
+echo "== 1. Start Postgres, a blocklist feed, a sign-in provider and relink"
 echo "kit.phish-demo.net" >"$FEED_DIR/phish.txt"
 python3 -m http.server "$FEED_PORT" --bind 127.0.0.1 --directory "$FEED_DIR" >/dev/null 2>&1 &
 FEED_PID=$!
+python3 "$ROOT/examples/demo-idp.py" "$IDP_PORT" ada ada@relink-demo.net "Ada Lovelace" &
+IDP_PID=$!
 docker rm -f "$PG_NAME" >/dev/null 2>&1 || true
 docker run -d --name "$PG_NAME" -e POSTGRES_PASSWORD=demo -p "127.0.0.1:$PG_PORT:5432" postgres:16-alpine >/dev/null
 for _ in $(seq 1 60); do docker exec "$PG_NAME" pg_isready -U postgres >/dev/null 2>&1 && break; sleep 0.5; done
@@ -526,7 +543,50 @@ echo "    under traffic: tests/failover.rs and tests/scaleout_walk.rs)"
 kill "$REGION_PID"; wait "$REGION_PID" 2>/dev/null || true
 REGION_PID=""
 
-echo "== 13. Stop Postgres"
+echo "== 13. The web console"
+# curl keeps Ada's cookies in a jar, as her browser would.
+console() { curl -sS -b "$JAR" -c "$JAR" "$@"; }
+csrf_of() { sed -n 's/.*name="csrf" value="\([0-9a-f]*\)".*/\1/p' | head -n 1; }
+echo "   /console/links without a session -> $(console -o /dev/null -w '%{http_code} %{redirect_url}' "$URL/console/links")"
+LANDED=$(console -L -o /dev/null -w '%{url_effective}' "$URL/v1/auth/login?return_to=/console/links")
+echo "   signed in at $IDP_URL and back on $LANDED"
+echo "   $(console "$URL/console/" | sed -n 's/.*<dt>Member name<\/dt><dd>\([^<]*\)<.*/member \1/p'), in her own workspace"
+CSRF=$(console "$URL/console/links/new" | csrf_of)
+echo "   New link form -> $(console -o /dev/null -w '%{http_code} %{redirect_url}' "$URL/console/links" \
+  --data-urlencode "csrf=$CSRF" -d alias=ada-launch --data-urlencode destinations=https://example.com/ada \
+  -d redirect_type=302 -d tags=console -d enabled=on)"
+while read -r ip country agent; do
+  case "$agent" in iphone) agent="$IPHONE";; *) agent="$BROWSER";; esac
+  follow ada-launch -H "X-Forwarded-For: $ip" -H "cf-ipcountry: $country" -A "$agent" >/dev/null
+done <<'VISITS'
+198.51.100.21 GB iphone
+198.51.100.22 GB desktop
+198.51.100.23 JP iphone
+198.51.100.24 GB desktop
+VISITS
+for _ in $(seq 1 40); do
+  console "$URL/console/analytics?link=ada-launch" | grep -q '<dd class="big">4</dd>' && break
+  sleep 0.25
+done
+DASH=$(console "$URL/console/analytics?link=ada-launch")
+echo "   dashboard: $(echo "$DASH" | grep -c "<svg") SVG charts drawn on the server;" \
+  "$(echo "$DASH" | python3 -c 'import re, sys
+html = sys.stdin.read()
+total = re.search(r"<dt>Clicks</dt>\s*<dd class=\"big\">(\d+)</dd>", html).group(1)
+rows = re.findall(r"<th scope=\"row\" class=\"url\">([A-Z]{2})</th><td class=\"num\">(\d+)</td>", html)
+print("%s clicks, by country %s" % (total, ", ".join("%s %s" % r for r in rows)))')"
+KEYPAGE=$(console "$URL/console/keys" --data-urlencode "csrf=$CSRF" -d name=reporting \
+  -d scope=links:read -d scope=stats:read -d days=7)
+ADA_KEY=$(echo "$KEYPAGE" | sed -n 's/.*id="key-secret" type="text" value="\(rlk_[0-9a-f]*\)".*/\1/p')
+echo "   key made in the console: ${ADA_KEY:0:12}... (shown once) reads ada-launch -> HTTP" \
+  "$(curl -sS -o /dev/null -w '%{http_code}' "$URL/v1/links/ada-launch" -H "Authorization: Bearer $ADA_KEY"), creates a link -> HTTP" \
+  "$(curl -sS -o /dev/null -w '%{http_code}' "$URL/v1/links" -H "Authorization: Bearer $ADA_KEY" \
+    -H 'Content-Type: application/json' -d '{"url":"https://example.com/"}')"
+echo "   audit log: $(console "$URL/console/audit" | sed -n 's/.*<code>\([a-z]*\.[a-z_]*\)<\/code>.*/\1/p' | tr '\n' ' ')(newest first)"
+echo "   sign out -> $(console -o /dev/null -w '%{http_code} %{redirect_url}' "$URL/console/signout" --data-urlencode "csrf=$CSRF")," \
+  "then /console/links -> $(console -o /dev/null -w '%{http_code}' "$URL/console/links")"
+
+echo "== 14. Stop Postgres"
 docker stop "$PG_NAME" >/dev/null
 echo "   $RANDOM_CODE          -> $(follow "$RANDOM_CODE")   (served from memory)"
 echo "   summer-sale      -> $(follow summer-sale)"
@@ -535,7 +595,7 @@ echo "   create link      -> HTTP $(status POST /v1/links '{"url":"https://examp
 echo "   not cached       -> $(follow never-seen)"
 echo "   readyz           -> $(curl -sS "$URL/readyz")"
 
-echo "== 14. Start Postgres again"
+echo "== 15. Start Postgres again"
 docker start "$PG_NAME" >/dev/null
 for _ in $(seq 1 60); do docker exec "$PG_NAME" pg_isready -U postgres >/dev/null 2>&1 && break; sleep 0.5; done
 for _ in $(seq 1 40); do [ "$(status POST /v1/links '{"url":"https://example.com/new"}')" = 201 ] && break; sleep 0.5; done

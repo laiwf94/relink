@@ -5,6 +5,85 @@ issue has the details of every task.
 
 ## Unreleased
 
+### Week 9 (2026-12-28 to 2027-01-03): the web console (#30)
+
+Added:
+
+- **The console** (`crates/relink-console`). Served at `/console` by the
+  same binary: pages rendered on the server from askama templates checked
+  at compile time, plain HTML forms with no script and no JavaScript
+  framework, every value escaped. It holds no data and opens no database
+  connection; everything goes through a `Backend` trait that
+  `relink-server` implements over the API's own session cache, store and
+  checks, with the person's role read when each change is made. People
+  sign in with the OpenID Connect provider and come back to the page they
+  asked for; the session cookie is set for `/console` as well as `/v1`,
+  every form carries the session's CSRF token, pages are `no-store` under
+  a content security policy that runs no script and cannot be framed, and
+  `console` is a reserved alias. A regional origin forwards the console's
+  form posts to the primary region like API writes.
+- **Links.** List newest first, search by code or URL, filter by tag and
+  folder, create (on a custom domain too), change settings from a form of
+  the current version (an older form is refused, not applied over someone
+  else's change), edit targeting rules in a form or as JSON, and download
+  QR codes as SVG or PNG.
+- **Dashboards.** Clicks over a chosen period as a server-drawn SVG time
+  series, and the top countries, devices and referrers, for the workspace
+  or one link, compared with the period before or a year earlier, each
+  with its numbers in a table too; bots are left out unless asked for.
+- **Workspace pages.** Members with role changes, removal and leaving;
+  invitations by email or member name whose link opens a page where the
+  person invited joins; API keys created with chosen scopes and a
+  lifetime, the secret shown once, and revoked; custom domains with their
+  TXT record, verification, certificate state, a check now and deletion;
+  webhooks with their events, secret shown once, rotation and a delivery
+  log with every try and a retry; and the audit log, newest first,
+  narrowed by action, member and target, with the chain's head as an
+  anchor for `relink audit-verify`.
+- **Import and export pages** on the job queue: a file uploaded as
+  `multipart/form-data` is streamed to the import as it arrives under the
+  upload limit, and jobs show progress, the rows that failed and why,
+  cancel and download.
+- **Browser and accessibility tests** (`crates/relink-console/browser/`,
+  development only, in a CI job of their own). Playwright drives all 22
+  pages in Chromium over the console's in-memory backend
+  (`examples/console_demo.rs`) through axe-core's WCAG 2.2 A and AA rules
+  in light and dark schemes and at 320 CSS pixels, the keyboard with a
+  visible focus on every stop, and each form as a person would use it.
+- **End to end.** `tests/console_walk.rs` runs a team from the console
+  alone, on a real server and Postgres, with people signed in through a
+  fake OpenID Connect provider.
+  - the owner is sent to sign in and back to the page she asked for, and
+    switches to the team's workspace
+  - a domain added and verified with its TXT record; a link on it created,
+    given a country rule, edited and its QR code downloaded, equal to the
+    API's
+  - seven real visits, one a crawler, answered by the rule and drawn by the
+    dashboard as the analytics API counts them, six people and the bot
+  - a person invited by email signs in from the invitation's link and
+    joins; a webhook's delivery of her new link is signed with the secret
+    shown once and in its log
+  - a read-only key made in the console reads the dashboard's numbers and
+    cannot write
+  - a CSV import and an export of every link on the job queue
+  - the audit chain holds every change, each by its person's session, and
+    the head the viewer shows verifies
+  - a member moved to viewer is refused a forged form, and signing out
+    ends the session
+
+  `examples/demo.sh` has a new step 13: Ada signs in through
+  `examples/demo-idp.py`, a one-person provider for loopback, creates a
+  link with the console's form, watches its dashboard, makes an API key
+  that works at once and reads her audit log.
+- `relink kv-republish` queues every published link and verified domain's
+  host record to be written to KV again, for after a restore (#108).
+
+Fixed:
+
+- Pages at 320 CSS pixels scrolled sideways: the navigation, tables, long
+  URLs, fact lists and form fields could not wrap or shrink. Every page
+  now fits down to 280.
+
 ### Week 8 (2026-12-21 to 2026-12-27): read replicas, the code filter, regional origins, poolers, point-in-time recovery and failover (#29)
 
 Added:
