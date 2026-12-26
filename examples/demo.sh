@@ -480,8 +480,10 @@ c = json.load(sys.stdin)["cases"][0]
 print("   taken down at once by %s: %s" % (c["decided_by"], c["note"]))'
 echo "   stage now -> $(curl -sS -H "Host: $DOMAIN" "$URL/stage" -w ' %{http_code}' | sed -n 's/.*<h1>\(.*\)<\/h1>.* \([0-9]*\)$/\2 \1/p')"
 for i in 2 3; do report "$URL/winter" spam "198.51.100.$i" >/dev/null; done
+# The queue also holds the paypa1.com lookalike, held for review above
+# with no reports; winter's case is the one for its link.
 CASE=$(moderate GET /v1/moderation/cases | python3 -c 'import sys, json
-c = json.load(sys.stdin)["cases"][0]
+c = next(c for c in json.load(sys.stdin)["cases"] if c["link"]["code"] == "winter")
 print(c["id"])
 print("   two reports on winter wait in the moderation queue: case %d, %d reporters, %s" % (
       c["id"], c["reporters"], c["reports"]), file=sys.stderr)')
