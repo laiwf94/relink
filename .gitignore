@@ -8,3 +8,6 @@ lcov.info
 /crates/relink-edge/build
 /crates/relink-edge/.wrangler
 /crates/relink-edge/.dev.vars
+/crates/relink-console/browser/node_modules
+/crates/relink-console/browser/test-results
+/crates/relink-console/browser/playwright-report

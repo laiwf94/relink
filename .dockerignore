@@ -4,3 +4,5 @@ crates/relink-edge/build
 crates/relink-edge/.wrangler
 crates/relink-edge/.dev.vars
 .git
+crates/relink-console/browser/node_modules
+crates/relink-console/browser/test-results

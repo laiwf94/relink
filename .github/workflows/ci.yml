@@ -134,6 +134,39 @@ jobs:
           worker-build --profile edge
           ./check-bundle.sh
 
+  # The console in Chromium: every page through axe's WCAG 2.2 A and AA
+  # rules in both colour schemes and at 320 CSS pixels, keyboard use, and
+  # each form round-tripped. Node and Playwright are for this job only;
+  # nothing from browser/ is built into relink.
+  browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crates/relink-console/browser/package-lock.json
+      - name: Build the demo console
+        run: cargo build -p relink-console --example console_demo
+      - name: Install Playwright and Chromium
+        working-directory: crates/relink-console/browser
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+      - name: Browser and accessibility tests
+        working-directory: crates/relink-console/browser
+        run: npx playwright test
+      - name: Keep the failures' screenshots and page snapshots
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-results
+          path: crates/relink-console/browser/test-results
+          retention-days: 7
+
   fuzz:
     runs-on: ubuntu-latest
     steps:

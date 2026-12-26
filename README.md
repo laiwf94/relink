@@ -551,6 +551,7 @@ created as many links this hour as it may), `resource_exhausted` 429,
 | Edge clicks | The queue consumer against a fake origin that counts by batch id: a lost answer is recognised on the next attempt under the same id; answers lost every time are retried by the queue and counted once when redelivered in another order; one refused click does not hold back the rest. End to end, 1,500 queued clicks reach two instances on one database through a queue that regroups its retries, with every fourth answer lost and the database cut for four deliveries: every link's clicks and unique visitors are counted exactly once. |
 | Health checks | Local HTTP servers flip between healthy and failing; private, loopback and metadata addresses are refused; redirects are not followed; probes to one host are paced. |
 | The binary | Admin commands, config errors, and a real process stopped with SIGTERM whose log never contains the API key or database URL. |
+| Console in a browser | Playwright drives the console in Chromium over its in-memory backend (`crates/relink-console/browser/`, development only): all 22 pages pass axe-core's WCAG 2.2 A and AA rules in light and dark schemes and at 320 CSS pixels, where none scrolls sideways; the skip link and a visible focus indicator on every Tab stop; and every form used as a person would, from creating and editing a link to an import of a file chosen in the browser. |
 | Parsers | cargo-fuzz targets for URLs, aliases, request headers and proxy lists, `Host` headers and hostnames, request bodies, edge click batches, KV records, cursors, change notifications, blocklist feeds, and lookalike skeletons, edit distances, brand lists and host scores. |
 
 ```console
@@ -561,6 +562,7 @@ $ cargo llvm-cov --summary-only      # CI requires 90% of lines
 $ cargo build -p relink-core --target wasm32-unknown-unknown
 $ cargo +nightly fuzz run destination -- -max_total_time=60
 $ cargo bench -p relink-server
+$ cd crates/relink-console/browser && npm ci && npx playwright install chromium && npx playwright test
 ```
 
 ## Load test results

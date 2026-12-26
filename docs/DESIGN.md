@@ -622,6 +622,39 @@ transaction and nothing is queued. The format is the one chosen in the
 form, or else the file name's extension (`.csv`, `.ndjson`, `.jsonl`) or
 the part's content type. Fields after the file are not read.
 
+#### Browser and accessibility tests
+
+The page tests read HTML; they cannot say whether a person can use it.
+`crates/relink-console/browser/` drives the console in Chromium with
+Playwright and checks every page with axe-core against the WCAG 2.0, 2.1
+and 2.2 A and AA rules. Both are development tools only: they live in that
+directory's `package.json`, run in their own CI job, and nothing from them
+is built into relink or its image.
+
+They run against `examples/console_demo.rs`, the console over the same
+in-memory backend as the page tests (it includes `tests/common`), seeded
+with a workspace that has links on the default and a custom domain, a
+split link, members, keys, a verified and a pending domain, webhooks with
+deliveries, audit entries and finished, failed and running jobs, and
+signed in with a fixed session cookie. So the browser sees what the page
+tests check, and needs no database or provider.
+
+Every page (22, the sign-in and 404 pages included) is checked in the
+light and dark colour schemes and again at 320 CSS pixels wide, where it
+must also not scroll sideways (WCAG 1.4.10); that check found that every
+signed-in page did, because the navigation and tables could not wrap. The
+keyboard tests take the skip link to the content, walk pages with Tab and
+require a visible focus indicator on every stop. The flow tests use the
+forms as a person would, and run axe on the page each one leads to:
+search, creating and editing a link (a second tab's older form is refused),
+a refused destination shown beside the form that keeps what was typed, QR
+downloads, a dashboard period with a comparison, an invitation link, an
+API key and a webhook secret each shown once, a domain added and deleted,
+a delivery retried, an export, an import of a file chosen in the browser,
+a job cancelled, the audit log filtered, switching workspace and signing
+out. Each test also fails on any console error, script error or failed
+request, since pages run no script and load nothing from elsewhere.
+
 ### Audit log
 
 Every change made by a person or an operator is appended to an audit log

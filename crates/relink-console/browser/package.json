@@ -1,0 +1,14 @@
+{
+  "name": "relink-console-browser-tests",
+  "private": true,
+  "description": "Browser and accessibility tests of relink's console. Development only: nothing here is built into relink.",
+  "license": "MIT",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "4.14.1",
+    "@playwright/test": "1.63.0",
+    "axe-core": "4.14.1"
+  }
+}

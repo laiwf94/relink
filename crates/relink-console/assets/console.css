@@ -22,7 +22,7 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 .skip:focus { left: .5rem; }
 .bar { display: flex; flex-wrap: wrap; gap: 1rem 2rem; align-items: center; padding: .75rem 1.5rem; border-bottom: 1px solid var(--line); }
 .brand { font-weight: 700; font-size: 1.25rem; text-decoration: none; color: var(--fg); }
-.bar nav ul { display: flex; gap: 1rem; margin: 0; padding: 0; list-style: none; }
+.bar nav ul { display: flex; flex-wrap: wrap; gap: .25rem 1rem; margin: 0; padding: 0; list-style: none; }
 .bar nav a[aria-current="page"] { font-weight: 700; text-decoration-thickness: 3px; }
 .who { display: flex; flex-wrap: wrap; gap: .5rem 1rem; align-items: center; margin-left: auto; }
 .who form { margin: 0; }
@@ -39,6 +39,13 @@ button, .button {
 table { border-collapse: collapse; width: 100%; }
 caption { text-align: left; color: var(--muted); padding-bottom: .5rem; }
 th, td { text-align: left; padding: .5rem; border-bottom: 1px solid var(--line); vertical-align: middle; }
+/* At 320 CSS pixels a table wraps inside its cells rather than making the
+   page scroll sideways (WCAG 1.4.10). */
+@media (max-width: 40rem) {
+  main { padding: 1rem .75rem; }
+  th, td { padding: .375rem .25rem; overflow-wrap: anywhere; }
+  .bar { padding: .75rem; }
+}
 td form { margin: 0; }
 .facts { display: grid; grid-template-columns: max-content 1fr; gap: .25rem 1rem; }
 .facts dt { color: var(--muted); }
@@ -56,7 +63,7 @@ input[type="text"], input[type="search"], input[type="url"], input[type="number"
   border: 1px solid var(--line); border-radius: .25rem;
 }
 textarea { font-family: ui-monospace, monospace; min-height: 6rem; }
-fieldset { border: 1px solid var(--line); border-radius: .375rem; padding: .5rem 1rem 1rem; display: flex; flex-wrap: wrap; gap: .5rem 1.5rem; }
+fieldset { min-inline-size: 0; border: 1px solid var(--line); border-radius: .375rem; padding: .5rem 1rem 1rem; display: flex; flex-wrap: wrap; gap: .5rem 1.5rem; }
 fieldset legend { padding: 0 .25rem; }
 .check { display: flex; gap: .5rem; align-items: center; min-height: 2.75rem; }
 .check input { width: 1.5rem; height: 1.5rem; margin: 0; accent-color: var(--accent); }
