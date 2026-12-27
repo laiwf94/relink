@@ -10,7 +10,7 @@
 //! one HTTP request, to an origin next to the primary, and passes the
 //! answer back unchanged: one long round trip in place of a dozen.
 //!
-//! What is forwarded: every request under `/v1/` with a method that may
+//! What is forwarded: every request under `/v1/` or `/v2/` with a method that may
 //! write (anything but GET, HEAD and OPTIONS), the edge's click batches
 //! and leases among them, and the web console's form posts under
 //! `/console/`, which make the same changes. Reads stay here and go to the replica, held to
@@ -228,7 +228,7 @@ async fn note_write(app: &App, headers: &HeaderMap, client: IpAddr, lsn: Lsn) {
 /// console form that may write and was not forwarded already.
 pub fn forwards(method: &Method, path: &str, headers: &HeaderMap) -> bool {
     !method.is_safe()
-        && (path.starts_with("/v1/") || path.starts_with("/console/"))
+        && (path.starts_with("/v1/") || path.starts_with("/v2/") || path.starts_with("/console/"))
         && !headers.contains_key(FORWARDED_HEADER)
 }
 
@@ -383,6 +383,10 @@ mod tests {
             assert!(forwards(&m, "/v1/links", &none), "{m}");
         }
         assert!(forwards(&Method::POST, "/v1/edge/clicks", &none));
+        // v2 writes go as they came, so the primary origin claims their
+        // idempotency keys.
+        assert!(forwards(&Method::POST, "/v2/links", &none));
+        assert!(!forwards(&Method::GET, "/v2/links", &none));
         for m in [Method::GET, Method::HEAD, Method::OPTIONS] {
             assert!(!forwards(&m, "/v1/links", &none), "{m}");
         }

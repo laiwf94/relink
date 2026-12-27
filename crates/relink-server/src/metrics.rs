@@ -375,6 +375,9 @@ pub struct Metrics {
     pub api_requests: Counter,
     pub api_errors: Counter,
     pub rate_limited: Counter,
+    /// v2 writes answered from a stored answer to an earlier request with
+    /// the same Idempotency-Key (src/api_v2.rs).
+    pub idempotent_replays: Counter,
     /// Requests refused because the key lacks the scope or its owner's role
     /// does not grant it.
     pub permission_denied: Counter,
@@ -528,6 +531,7 @@ impl Default for Metrics {
             api_requests: Counter::default(),
             api_errors: Counter::default(),
             rate_limited: Counter::default(),
+            idempotent_replays: Counter::default(),
             permission_denied: Counter::default(),
             csrf_rejected: Counter::default(),
             sign_ins: Counter::default(),
@@ -747,7 +751,7 @@ impl Metrics {
             .iter()
             .map(|k| (k.as_str(), self.quota_exceeded_count(*k))),
         );
-        let counters: [(&str, &str, u64); 85] = [
+        let counters: [(&str, &str, u64); 86] = [
             (
                 "relink_kv_writes_total",
                 "Link and domain records written to Workers KV.",
@@ -1142,6 +1146,11 @@ impl Metrics {
                 "relink_api_rate_limited_total",
                 "Management API requests refused by the per-key rate limit.",
                 self.rate_limited.get(),
+            ),
+            (
+                "relink_api_idempotent_replays_total",
+                "API v2 writes answered again from the stored answer to their Idempotency-Key.",
+                self.idempotent_replays.get(),
             ),
             (
                 "relink_api_permission_denied_total",

@@ -565,29 +565,31 @@ impl<'a> Tenant<'a> {
         patch: &LinkPatch,
         expected_version: Option<i32>,
     ) -> Result<StoredLink, DbError> {
-        let outcome = self
-            .db
+        self.db
             .timed(async {
                 let mut tx = self.begin().await?;
                 let row = lock_by_code(&mut tx, code, domain).await?;
-                if let Some(want) = expected_version {
-                    let at: i32 = row.try_get("version")?;
-                    if at != want {
-                        // Dropping the transaction rolls it back.
-                        return Ok(Err((want, at)));
-                    }
+                let at: i32 = row.try_get("version")?;
+                if let Some(want) = expected_version
+                    && at != want
+                {
+                    // Dropping the transaction rolls it back.
+                    return Ok(Err(DbError::Precondition(format!(
+                        "the link changed since you opened it (version {want}, now {at}); \
+                         reload it and make your change again"
+                    ))));
+                }
+                let created: chrono::DateTime<Utc> = row.try_get("created_at")?;
+                if let Err(e) =
+                    crate::api_v2::check_if_match(|| crate::api_v2::link_etag(created, at))
+                {
+                    return Ok(Err(e));
                 }
                 let updated = self.apply_patch(&mut tx, &row, patch, Edit::UPDATE).await?;
                 tx.commit().await?;
                 Ok(Ok(updated))
             })
-            .await?;
-        outcome.map_err(|(want, at)| {
-            DbError::Precondition(format!(
-                "the link changed since you opened it (version {want}, now {at}); \
-                 reload it and make your change again"
-            ))
-        })
+            .await?
     }
 
     /// Applies `patch` to the link in `row`, which `tx` holds locked
@@ -731,6 +733,12 @@ impl<'a> Tenant<'a> {
                 .await?
                 .ok_or(sqlx::Error::RowNotFound)?;
                 let deleted = self.db.row_to_link(&row)?;
+                if let Err(e) = crate::api_v2::check_if_match(|| {
+                    crate::api_v2::link_etag(deleted.created_at, deleted.version)
+                }) {
+                    // Dropping the transaction rolls the delete back.
+                    return Ok(Err(e));
+                }
                 let id = deleted.id;
                 self.db
                     .changed(&mut tx, id, deleted.domain_id, code)
@@ -741,9 +749,9 @@ impl<'a> Tenant<'a> {
                 };
                 audit::record(&mut tx, &self.actor, change).await?;
                 tx.commit().await?;
-                Ok(deleted)
+                Ok(Ok(deleted))
             })
-            .await
+            .await?
     }
 
     /// The workspace's plan, link count and clicks in the month of the UTC

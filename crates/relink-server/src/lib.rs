@@ -29,6 +29,7 @@ pub mod abuse;
 pub mod acme;
 pub mod analytics;
 pub mod api;
+pub mod api_v2;
 pub mod audit;
 pub mod auth;
 pub mod cache;

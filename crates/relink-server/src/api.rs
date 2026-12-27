@@ -4,6 +4,7 @@
 //! Errors are always `{"error":{"code","message","request_id"}}` with a
 //! stable `code`.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -136,6 +137,15 @@ impl ApiError {
     pub fn conflict(message: impl Into<String>) -> ApiError {
         ApiError::new(StatusCode::CONFLICT, "already_exists", message)
     }
+    /// `If-Match` names a version the resource is no longer at
+    /// (src/api_v2.rs).
+    pub fn precondition_failed(message: impl Into<String>) -> ApiError {
+        ApiError::new(
+            StatusCode::PRECONDITION_FAILED,
+            "precondition_failed",
+            message,
+        )
+    }
     /// The request cannot be applied in the resource's current state.
     pub fn failed_precondition(message: impl Into<String>) -> ApiError {
         ApiError::new(StatusCode::CONFLICT, "failed_precondition", message)
@@ -222,6 +232,7 @@ impl From<DbError> for ApiError {
             DbError::Invalid(m) => ApiError::invalid(m),
             DbError::Precondition(m) => ApiError::failed_precondition(m),
             DbError::Missing(m) => ApiError::not_found_msg(m),
+            DbError::Stale(m) => ApiError::precondition_failed(m),
         }
     }
 }
@@ -229,9 +240,19 @@ impl From<DbError> for ApiError {
 /// Carried from a handler to the request middleware, which renders it with
 /// the request ID.
 #[derive(Clone, Debug)]
-struct ErrorInfo {
-    code: &'static str,
-    message: String,
+pub(crate) struct ErrorInfo {
+    pub code: Cow<'static, str>,
+    pub message: String,
+}
+
+impl ErrorInfo {
+    /// An error answer given again from storage (src/api_v2.rs).
+    pub(crate) fn owned(code: String, message: String) -> ErrorInfo {
+        ErrorInfo {
+            code: Cow::Owned(code),
+            message,
+        }
+    }
 }
 
 impl IntoResponse for ApiError {
@@ -246,7 +267,7 @@ impl IntoResponse for ApiError {
                 .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
         }
         resp.extensions_mut().insert(ErrorInfo {
-            code: self.code,
+            code: Cow::Borrowed(self.code),
             message: self.message,
         });
         resp
@@ -310,7 +331,8 @@ pub async fn request_context(
     let method = req.method().clone();
     // Invitation links carry their token in the path; it is never logged.
     let path = crate::invite::loggable_path(req.uri().path()).into_owned();
-    let is_api = path.starts_with("/v1/") || path == "/v1";
+    let is_api =
+        path.starts_with("/v1/") || path == "/v1" || path.starts_with("/v2/") || path == "/v2";
     let mut resp = if is_api {
         let span = tracing::info_span!("request", request_id = %id);
         next.run(req).instrument(span).await
@@ -390,7 +412,7 @@ fn framework_error(status: StatusCode) -> Option<ErrorInfo> {
         _ => return None,
     };
     Some(ErrorInfo {
-        code: e.code,
+        code: Cow::Borrowed(e.code),
         message: e.message,
     })
 }
@@ -444,6 +466,12 @@ pub fn client_addr(app: &App, parts: &Parts) -> IpAddr {
 /// or else a session cookie (see [`crate::session`]).
 pub struct Authed(pub Principal);
 
+/// A caller already authenticated (and counted against its rate limit)
+/// for this request by middleware in front of the handler (src/api_v2.rs),
+/// which [`Authed`] takes as it is.
+#[derive(Clone)]
+pub(crate) struct PreAuthed(pub Principal);
+
 /// Response header with the primary's log position after a write, and
 /// request header with which a client holds its reads to it on any
 /// instance (docs/DESIGN.md, "Read replicas").
@@ -475,6 +503,9 @@ impl FromRequestParts<Arc<App>> for Authed {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, ApiError> {
+        if let Some(PreAuthed(principal)) = parts.extensions.get::<PreAuthed>() {
+            return Ok(Authed(principal.clone()));
+        }
         let header = parts
             .headers
             .get(header::AUTHORIZATION)
@@ -1224,10 +1255,7 @@ pub async fn create_link(
     StrictJson(req): StrictJson<CreateLink>,
 ) -> Result<Response, ApiError> {
     let link = create(&app, &ws, req).await?;
-    let mut resp = json(
-        StatusCode::CREATED,
-        &LinkView::new(&link, &app.cfg.public_base_url),
-    );
+    let mut resp = link_response(StatusCode::CREATED, &link, &app.cfg.public_base_url);
     let location = match &link.domain {
         None => format!("/v1/links/{}", link.code),
         Some(d) => format!("/v1/links/{}?domain={d}", link.code),
@@ -1339,10 +1367,19 @@ pub async fn get_link(
 ) -> Result<Response, ApiError> {
     let domain = domain_param(q.domain);
     let link = ws.tenant(&app.db).link(&code, domain.as_deref()).await?;
-    Ok(json(
+    Ok(link_response(
         StatusCode::OK,
-        &LinkView::new(&link, &app.cfg.public_base_url),
+        &link,
+        &app.cfg.public_base_url,
     ))
+}
+
+/// A link as JSON, with its ETag (src/api_v2.rs).
+pub(crate) fn link_response(status: StatusCode, link: &StoredLink, base_url: &str) -> Response {
+    crate::api_v2::with_etag(
+        json(status, &LinkView::new(link, base_url)),
+        &crate::api_v2::link_etag(link.created_at, link.version),
+    )
 }
 
 /// Validates a change request into the patch it makes, and the URLs that
@@ -1448,9 +1485,10 @@ pub async fn update_link(
 ) -> Result<Response, ApiError> {
     let domain = domain_param(q.domain);
     let link = update(&app, &ws, &code, domain.as_deref(), req, None).await?;
-    Ok(json(
+    Ok(link_response(
         StatusCode::OK,
-        &LinkView::new(&link, &app.cfg.public_base_url),
+        &link,
+        &app.cfg.public_base_url,
     ))
 }
 
@@ -1987,13 +2025,14 @@ mod tests {
 
     #[test]
     fn framework_errors_map_to_codes() {
-        let code = |s: u16| framework_error(StatusCode::from_u16(s).unwrap()).map(|i| i.code);
-        assert_eq!(code(405), Some("method_not_allowed"));
-        assert_eq!(code(404), Some("not_found"));
-        assert_eq!(code(413), Some("payload_too_large"));
-        assert_eq!(code(415), Some("unsupported_media_type"));
-        assert_eq!(code(400), Some("invalid_argument"));
-        assert_eq!(code(500), Some("internal"));
+        let code =
+            |s: u16| framework_error(StatusCode::from_u16(s).unwrap()).map(|i| i.code.into_owned());
+        assert_eq!(code(405), Some("method_not_allowed".to_owned()));
+        assert_eq!(code(404), Some("not_found".to_owned()));
+        assert_eq!(code(413), Some("payload_too_large".to_owned()));
+        assert_eq!(code(415), Some("unsupported_media_type".to_owned()));
+        assert_eq!(code(400), Some("invalid_argument".to_owned()));
+        assert_eq!(code(500), Some("internal".to_owned()));
         assert_eq!(code(200), None);
         assert_eq!(code(204), None);
     }

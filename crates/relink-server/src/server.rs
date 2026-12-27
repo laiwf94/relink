@@ -376,10 +376,21 @@ pub fn public_router(app: Arc<App>) -> Router {
         // or its 404 page (src/redirect.rs), and a POST a protected link's
         // form there (src/protect.rs); on the default domain, and for other
         // methods, it is an unknown path as before.
-        .fallback(redirect::fallback);
+        .fallback(redirect::fallback)
+        .with_state(app.clone());
+    // API v2 is served by the v1 routes: its layer rewrites the path before
+    // the router above picks a route, so it wraps that router as a whole.
+    let router =
+        Router::new()
+            .fallback_service(router)
+            .layer(axum::middleware::from_fn_with_state(
+                app.clone(),
+                crate::api_v2::layer,
+            ));
     // A regional origin sends API writes to the primary region's origin,
-    // inside the request context so they are logged and counted here too;
-    // other deployments do not pay for the check.
+    // inside the request context so they are logged and counted here too,
+    // and as they came, so v2's idempotency keys are claimed there; other
+    // deployments do not pay for the check.
     let router = if app.forwarder.is_some() {
         router.layer(axum::middleware::from_fn_with_state(
             app.clone(),
@@ -388,12 +399,10 @@ pub fn public_router(app: Arc<App>) -> Router {
     } else {
         router
     };
-    router
-        .layer(axum::middleware::from_fn_with_state(
-            app.clone(),
-            api::request_context,
-        ))
-        .with_state(app)
+    router.layer(axum::middleware::from_fn_with_state(
+        app,
+        api::request_context,
+    ))
 }
 
 /// The admin router (metrics and probes), on its own listener that defaults
@@ -938,6 +947,18 @@ async fn maintain(app: Arc<App>, mut stop: watch::Receiver<bool>) {
             Err(e) => {
                 app.metrics.db_error(DbOp::Maintenance);
                 tracing::warn!(error = %e, "edge click batch clean-up failed");
+            }
+        }
+        match app
+            .db
+            .purge_idempotency_keys(crate::api_v2::PURGE_BATCH)
+            .await
+        {
+            Ok(0) => {}
+            Ok(n) => tracing::debug!(keys = n, "expired idempotency keys deleted"),
+            Err(e) => {
+                app.metrics.db_error(DbOp::Maintenance);
+                tracing::warn!(error = %e, "idempotency key clean-up failed");
             }
         }
         if let Err(e) = app.db.purge_expired_sessions().await {

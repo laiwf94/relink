@@ -159,6 +159,9 @@ pub enum DbError {
     /// Something the request names inside an existing resource does not
     /// exist, such as a version of a link. The message says what.
     Missing(String),
+    /// The request's `If-Match` does not name the resource's current
+    /// ETag (src/api_v2.rs); nothing was changed.
+    Stale(String),
 }
 
 impl fmt::Display for DbError {
@@ -170,7 +173,10 @@ impl fmt::Display for DbError {
             DbError::Other(m) => write!(f, "database error: {m}"),
             DbError::Quota(q) => q.fmt(f),
             DbError::Velocity(v) => v.fmt(f),
-            DbError::Invalid(m) | DbError::Precondition(m) | DbError::Missing(m) => f.write_str(m),
+            DbError::Invalid(m)
+            | DbError::Precondition(m)
+            | DbError::Missing(m)
+            | DbError::Stale(m) => f.write_str(m),
         }
     }
 }

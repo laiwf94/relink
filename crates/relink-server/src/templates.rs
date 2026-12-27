@@ -716,6 +716,11 @@ impl Tenant<'_> {
                     return Ok(Err(DbError::NotFound));
                 };
                 let before = row_to_template(&row)?;
+                if let Err(e) =
+                    crate::api_v2::check_if_match(|| crate::api_v2::stamp_etag(before.updated_at))
+                {
+                    return Ok(Err(e));
+                }
                 let (description, spec) = match change(&before) {
                     Ok(c) => c,
                     Err(m) => return Ok(Err(DbError::Invalid(m))),
@@ -759,6 +764,12 @@ impl Tenant<'_> {
                 .await?
                 .ok_or(sqlx::Error::RowNotFound)?;
                 let t = row_to_template(&row)?;
+                if let Err(e) =
+                    crate::api_v2::check_if_match(|| crate::api_v2::stamp_etag(t.updated_at))
+                {
+                    // Dropping the transaction rolls the delete back.
+                    return Ok(Err(e));
+                }
                 let change = Change {
                     workspace_id: self.workspace_id(),
                     action: Action::TemplateDelete,
@@ -768,9 +779,9 @@ impl Tenant<'_> {
                 };
                 audit::record(&mut tx, self.actor(), change).await?;
                 tx.commit().await?;
-                Ok(t)
+                Ok(Ok(t))
             })
-            .await
+            .await?
     }
 }
 
@@ -940,7 +951,7 @@ pub async fn create_template(
             other => ApiError::from(other),
         })?;
     tracing::info!(template = %t.name, "template created");
-    let mut resp = json(StatusCode::CREATED, &TemplateView::new(&t));
+    let mut resp = template_response(StatusCode::CREATED, &t);
     if let Ok(v) = HeaderValue::from_str(&format!("/v1/templates/{}", t.name)) {
         resp.headers_mut().insert(header::LOCATION, v);
     }
@@ -973,7 +984,15 @@ pub async fn get_template(
         .template(&name)
         .await
         .map_err(not_found(&name))?;
-    Ok(json(StatusCode::OK, &TemplateView::new(&t)))
+    Ok(template_response(StatusCode::OK, &t))
+}
+
+/// A template as JSON, with its ETag (src/api_v2.rs).
+fn template_response(status: StatusCode, t: &Template) -> Response {
+    crate::api_v2::with_etag(
+        json(status, &TemplateView::new(t)),
+        &crate::api_v2::stamp_etag(t.updated_at),
+    )
 }
 
 /// `PATCH /v1/templates/{name}`.
@@ -1002,7 +1021,7 @@ pub async fn update_template(
         .await
         .map_err(not_found(&name))?;
     tracing::info!(template = %t.name, "template changed");
-    Ok(json(StatusCode::OK, &TemplateView::new(&t)))
+    Ok(template_response(StatusCode::OK, &t))
 }
 
 /// `DELETE /v1/templates/{name}`: links made from it keep what it added.

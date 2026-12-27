@@ -3,7 +3,7 @@
   "info": {
     "title": "relink",
     "version": "0.1.0",
-    "description": "URL shortener. Redirects are served at /{code}; links are managed under /v1 with an API key (Authorization: Bearer rlk_...) or, for people, a session from OpenID Connect sign-in. Errors are {\"error\":{\"code\",\"message\",\"request_id\"}}. On a regional origin (RELINK_PRIMARY_ORIGIN), writes are answered by the primary region's origin; if it cannot be reached the answer is 503 unavailable and nothing was written, and if it was reached but did not answer, 502 bad_gateway or 504 gateway_timeout, and the write may have been applied.",
+    "description": "URL shortener. Redirects are served at /{code}; links are managed under /v2 (or the deprecated /v1, whose answers carry Deprecation, Sunset and a successor-version Link) with an API key (Authorization: Bearer rlk_...) or, for people, a session from OpenID Connect sign-in. Errors are {\"error\":{\"code\",\"message\",\"request_id\"}}. The paths below are written under /v1; each is served under /v2 the same way, except /v1/edge/*. On /v2, a write may send Idempotency-Key (1 to 255 visible ASCII characters, kept 24 hours per caller): a retry of the same request gets the stored answer with Idempotent-Replayed: true, a different request with the key is 422 idempotency_key_reused, and one sent while the first runs is 409 idempotency_in_progress with Retry-After. Links, domains, templates and webhooks carry an ETag; PATCH and DELETE of them check If-Match (a list of tags or *) in the transaction that makes the change, and a mismatch is 412 precondition_failed; GET with a matching If-None-Match is 304. On a regional origin (RELINK_PRIMARY_ORIGIN), writes are answered by the primary region's origin; if it cannot be reached the answer is 503 unavailable and nothing was written, and if it was reached but did not answer, 502 bad_gateway or 504 gateway_timeout, and the write may have been applied.",
     "license": { "name": "MIT", "identifier": "MIT" }
   },
   "servers": [{ "url": "/" }],
@@ -1948,7 +1948,7 @@
       },
       "Domain": {
         "type": "object",
-        "required": ["hostname", "verified", "verified_at", "verification", "checked_at", "check_error", "certificate", "settings", "created_by", "created_at"],
+        "required": ["hostname", "verified", "verified_at", "verification", "checked_at", "check_error", "certificate", "settings", "created_by", "created_at", "updated_at"],
         "properties": {
           "hostname": { "type": "string" },
           "verified": { "type": "boolean" },
@@ -1988,7 +1988,8 @@
             }
           },
           "created_by": { "type": "string" },
-          "created_at": { "type": "string", "format": "date-time" }
+          "created_at": { "type": "string", "format": "date-time" },
+          "updated_at": { "type": "string", "format": "date-time", "description": "When the settings last changed or the domain was last checked; its ETag." }
         }
       },
       "PatchDomain": {

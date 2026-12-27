@@ -53,6 +53,7 @@ implements (see "The console" below).
 | `domain_certificates` | Each domain's current certificate chain, PEM, its private key sealed with AES-256-GCM, validity, renewal time and when it was issued. Server role only. |
 | `acme_accounts` | The ACME account per CA directory: its URL and sealed key. Server role only. |
 | `acme_challenges` | HTTP-01 challenges being validated: token, hostname, key authorization, expiry. |
+| `idempotency_keys` | API v2 idempotency keys per workspace and caller: the request's fingerprint and, once answered, its status, kept headers and body. Kept 24 hours. |
 | `api_keys` | Workspace, owner, name, SHA-256 of the key, scopes, expiry, the key that replaced it on rotation, revocation time. |
 | `click_daily` | Click counts per link, UTC day, country, device class and referrer host. |
 | `visitor_daily` | Visitor hashes for unique counts, today and yesterday only. |
@@ -1142,6 +1143,83 @@ The pieces above meet on every management request, in this order:
 `tests/workspaces.rs` drives all six steps through the real sign-in flow,
 the HTTP API and the binary. Step 5 of `examples/demo.sh` shows them from
 the command line.
+
+### API v2: idempotency keys, ETags and the end of v1
+
+v2 (`src/api_v2.rs`) is the v1 management API with two additions, served
+by the same handlers. A layer in front of the router rewrites `/v2/...`
+to `/v1/...` before a route is chosen and points `Location` back at
+`/v2/`; the edge's routes stay v1 only, so `/v2/edge/...` is 404. That
+keeps one handler, one validation and one OpenAPI operation per resource
+rather than two copies drifting apart. The layer sits inside the request
+middleware (so its errors are rendered with the request ID like any
+other) and inside write forwarding, so a regional origin passes a v2 write
+on unchanged and the primary region's origin claims its key.
+
+**Idempotency keys.** A v2 write may send `Idempotency-Key` (1 to 255
+visible ASCII characters). The layer authenticates the caller once (the
+handler's extractor then takes that principal from the request instead of
+counting it against the rate limit again), reads the body (64 KiB at
+most, as for any API body) and claims the key with one statement in the
+new `idempotency_keys` table (migration 0035): `INSERT ... ON CONFLICT DO
+UPDATE ... WHERE` the old row has expired. A key belongs to its caller in
+one workspace, under row-level security like every API table, so no
+caller can read another's answers. The row holds a SHA-256 fingerprint of
+the method, path, query, `If-Match` and body; then
+
+- a claim that inserted (or took over) the row runs the request, and
+  stores its status, `Content-Type`, `Location` and `ETag` and its body
+  (1 MiB at most), or the error's code and message, which the request
+  middleware renders again with the new request's ID;
+- the same fingerprint with a stored answer gets that answer, with
+  `Idempotent-Replayed: true`, and nothing runs;
+- another fingerprint is 422 `idempotency_key_reused`;
+- the same fingerprint still running is 409 `idempotency_in_progress`
+  with `Retry-After: 1`.
+
+Answers a retry may change release the key instead of being stored:
+server errors, 401, 408 and 429; so does a request whose client went
+away before the answer (a drop guard deletes the claim), and an answer
+too large to keep. A claim nobody answered (the process died mid-request)
+is taken over after 5 minutes, and keys last 24 hours: an older row is
+treated as unused, and the maintenance loop deletes them in batches of
+10,000. Imports refuse a key: their uploads stream and may be far larger
+than any answer worth a stored copy, and an import is a job the caller can
+look for before starting another. A replay is counted in
+`relink_api_idempotent_replays_total`.
+
+**ETags and `If-Match`.** Every answer that returns a link, domain,
+template or webhook carries an `ETag`. A link's is its creation time and
+version (`"<µs hex>.<version>"`), the number the console's forms already
+compare, so a change the server makes itself (a health result, a takedown)
+does not invalidate a client's copy, and a link deleted and made again
+with the same code does not match an old tag. The others' is their
+`updated_at` in microseconds; domains gained that column in migration
+0035, set by a settings change or a verification attempt but not by the
+certificate worker. On `PATCH` and `DELETE` of those four, `If-Match`
+(a list of tags, or `*`) is checked by the store itself: the layer puts
+it in a task-local for the request, and the query function compares it
+with the row it has just locked (or deleted, before committing) in the
+transaction that makes the change, so no other writer can come between
+the check and the change. A mismatch is 412 `precondition_failed` and
+rolls back. The check is taken once, so writes the change causes after it
+(holding a link for review) are not held to it. Weak tags never match, as
+RFC 9110's strong comparison says. Elsewhere v2 refuses `If-Match` with
+400 rather than ignore a condition the client thinks protects it; v1
+checks it on the same routes and ignores it elsewhere, as it always did.
+A `GET` whose `If-None-Match` matches is answered 304.
+
+**The end of v1.** Every v1 management answer carries `Deprecation:
+@1799020800` (RFC 9745: 2027-01-04, when v2 shipped), `Sunset: Mon, 05
+Jul 2027 00:00:00 GMT` (RFC 8594) and `Link: </v2/...>;
+rel="successor-version"`. The edge's routes, the sign-in redirects (an
+identity provider has their URLs registered) and invitation links (in
+emails already sent) are not deprecated.
+
+`tests/api_v2.rs` runs twenty conflict and replay cases against a real
+server and Postgres: replays of creates, errors, conflicts and deletes,
+reused and concurrent keys, running, abandoned and expired claims, the
+purge, and `If-Match` and `If-None-Match` on all four resources.
 
 ### Versions and schedules
 
@@ -4208,6 +4286,7 @@ and counts the clicks it could not write.
 | Jobs | 10 queued or running per workspace; uploads up to 256 MiB (`RELINK_JOB_MAX_UPLOAD_MB`, 1 to 4,096), records up to 64 KiB, chunks of 500 records or 1 MiB; 100 failed rows kept per job; patches of 1 to 1,000 codes or every link; 5 failed steps in a row fail a job; kept 7 days after they finish (`RELINK_JOB_RETENTION_DAYS`) |
 | Tags and folders | 20 tags of 1 to 40 characters per link; folder names 1 to 64 characters; list filters of up to 5 tags and 100 characters of search text; 1,000 tags or folders listed |
 | Templates | 100 per workspace; 16 parameters of up to 256 characters, 64 allowed values each; 16 query parameters besides the five UTM ones; values 512 bytes, as written and rendered |
+| Idempotency keys (v2) | 1 to 255 visible ASCII characters; kept 24 hours; answers up to 1 MiB stored; a claim left unanswered is taken over after 5 minutes; purged 10,000 per maintenance round |
 | Schedules | 20 pending per link; `run_at` within 10 years; due schedules looked for every second (`RELINK_SCHEDULE_POLL_MS`), 100 per query |
 | QR codes | byte mode, versions 1 to 40: 2,953 bytes at L, 2,331 at M, 1,663 at Q, 1,273 at H; quiet zone 0 to 16 modules (4 by default); 1 to 32 pixels per module (8 by default); `GET /v1/links/{code}/qr` cached privately for 5 minutes |
 | Blocklist feeds | 32; bodies up to 64 MiB (`RELINK_REPUTATION_MAX_FEED_MB`, 1 to 4,096); 2,000,000 distinct entries each (`RELINK_REPUTATION_MAX_ENTRIES`, 1 to 10⁸); lines up to 4 KiB; fetched hourly (`RELINK_REPUTATION_REFRESH_S`) within 2 minutes (`RELINK_REPUTATION_TIMEOUT_MS`); 5 redirects; 30 expressions per URL checked; 4 bytes of memory per entry |

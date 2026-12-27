@@ -327,6 +327,9 @@ pub struct Domain {
     pub tls: TlsState,
     /// Root redirect, pages, prefixes and case rule (migration 0015).
     pub settings: DomainSettings,
+    /// The last change through the API: settings or a verification
+    /// attempt, not the certificate (migration 0035). The ETag.
+    pub updated_at: DateTime<Utc>,
 }
 
 /// Where a domain's certificate stands, as the ACME worker last left it.
@@ -345,7 +348,7 @@ macro_rules! domain_columns {
     () => {
         "id, hostname, verification_token, created_by, created_at, verified_at, checked_at, \
          check_error, tls_not_after, tls_renew_at, tls_next_attempt_at, tls_failures, \
-         tls_checked_at, tls_error, settings"
+         tls_checked_at, tls_error, settings, updated_at"
     };
 }
 
@@ -368,6 +371,7 @@ fn row_to_domain(r: &PgRow) -> Result<Domain, sqlx::Error> {
             error: r.try_get("tls_error")?,
         },
         settings: r.try_get::<Json<DomainSettings>, _>("settings")?.0,
+        updated_at: r.try_get("updated_at")?,
     })
 }
 
@@ -409,6 +413,8 @@ pub struct DomainView {
     pub settings: SettingsView,
     pub created_by: String,
     pub created_at: DateTime<Utc>,
+    /// When the settings last changed or the domain was last checked.
+    pub updated_at: DateTime<Utc>,
 }
 
 /// A domain's settings as the API returns them: every field, null or empty
@@ -498,6 +504,7 @@ impl From<&Domain> for DomainView {
             settings: SettingsView::from(&d.settings),
             created_by: d.created_by.clone(),
             created_at: d.created_at,
+            updated_at: d.updated_at,
         }
     }
 }
@@ -657,7 +664,7 @@ impl Tenant<'_> {
                 let mut tx = self.begin().await?;
                 let row = sqlx::query(concat!(
                     "UPDATE domains SET checked_at = now(), check_error = $2, \
-                            verified_at = CASE WHEN $3 THEN now() END \
+                            verified_at = CASE WHEN $3 THEN now() END, updated_at = now() \
                       WHERE hostname = $1 AND verified_at IS NULL RETURNING ",
                     domain_columns!()
                 ))
@@ -725,6 +732,11 @@ impl Tenant<'_> {
                 .await?
                 .ok_or(sqlx::Error::RowNotFound)?;
                 let before = row_to_domain(&row)?;
+                if let Err(e) =
+                    crate::api_v2::check_if_match(|| crate::api_v2::stamp_etag(before.updated_at))
+                {
+                    return Ok(Err(e));
+                }
                 if settings.case_insensitive && !before.settings.case_insensitive {
                     let mixed: Option<String> = sqlx::query_scalar(
                         "SELECT code FROM links WHERE domain_id = $1 AND code <> lower(code) \
@@ -741,7 +753,7 @@ impl Tenant<'_> {
                     }
                 }
                 let row = sqlx::query(concat!(
-                    "UPDATE domains SET settings = $2 WHERE id = $1 RETURNING ",
+                    "UPDATE domains SET settings = $2, updated_at = now() WHERE id = $1 RETURNING ",
                     domain_columns!()
                 ))
                 .bind(before.id)
@@ -791,6 +803,12 @@ impl Tenant<'_> {
                     other => other?.ok_or(sqlx::Error::RowNotFound)?,
                 };
                 let domain = row_to_domain(&row)?;
+                if let Err(e) =
+                    crate::api_v2::check_if_match(|| crate::api_v2::stamp_etag(domain.updated_at))
+                {
+                    // Dropping the transaction rolls the delete back.
+                    return Ok(Err(e));
+                }
                 let change = Change {
                     workspace_id: self.workspace_id(),
                     action: Action::DomainDelete,
@@ -999,7 +1017,7 @@ pub async fn create_domain(
     StrictJson(req): StrictJson<CreateDomain>,
 ) -> Result<Response, ApiError> {
     let domain = add(&app, &ws, &req.hostname).await?;
-    let mut resp = json(StatusCode::CREATED, &DomainView::from(&domain));
+    let mut resp = domain_response(StatusCode::CREATED, &domain);
     if let Ok(v) = HeaderValue::from_str(&format!("/v1/domains/{}", domain.hostname)) {
         resp.headers_mut().insert(header::LOCATION, v);
     }
@@ -1032,7 +1050,15 @@ pub async fn get_domain(
         .domain(&hostname)
         .await
         .map_err(|e| domain_error(e, &hostname))?;
-    Ok(json(StatusCode::OK, &DomainView::from(&domain)))
+    Ok(domain_response(StatusCode::OK, &domain))
+}
+
+/// A domain as JSON, with its ETag (src/api_v2.rs).
+fn domain_response(status: StatusCode, d: &Domain) -> Response {
+    crate::api_v2::with_etag(
+        json(status, &DomainView::from(d)),
+        &crate::api_v2::stamp_etag(d.updated_at),
+    )
 }
 
 /// Looks the TXT record for the workspace's domain `hostname` up now, as
@@ -1086,7 +1112,7 @@ pub async fn verify_domain(
     Path(hostname): Path<String>,
 ) -> Result<Response, ApiError> {
     let domain = verify(&app, &ws, &hostname).await?;
-    Ok(json(StatusCode::OK, &DomainView::from(&domain)))
+    Ok(domain_response(StatusCode::OK, &domain))
 }
 
 /// `PATCH /v1/domains/{hostname}`: changes the domain's settings. A root
@@ -1118,7 +1144,7 @@ pub async fn update_domain(
         tracing::warn!(error = %e, "could not reload verified domains");
     }
     tracing::info!(domain = domain.id, "domain settings changed");
-    Ok(json(StatusCode::OK, &DomainView::from(&domain)))
+    Ok(domain_response(StatusCode::OK, &domain))
 }
 
 /// Deletes the workspace's domain `hostname`, as
@@ -1395,6 +1421,7 @@ mod tests {
             check_error: None,
             tls: TlsState::default(),
             settings: DomainSettings::default(),
+            updated_at: Utc::now(),
         };
         assert!(domain_state(&d).get("settings").is_none());
         d.settings.prefixes = vec!["p".into()];
@@ -1457,6 +1484,7 @@ mod tests {
             check_error: Some("no TXT record found".into()),
             tls: TlsState::default(),
             settings: DomainSettings::default(),
+            updated_at: Utc::now(),
         };
         let v = serde_json::to_value(DomainView::from(&d)).unwrap();
         assert_eq!(v["verified"], false);

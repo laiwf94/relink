@@ -583,6 +583,11 @@ impl Tenant<'_> {
                 .await?
                 .ok_or(sqlx::Error::RowNotFound)?;
                 let before = row_to_webhook(&row)?;
+                if let Err(e) =
+                    crate::api_v2::check_if_match(|| crate::api_v2::stamp_etag(before.updated_at))
+                {
+                    return Ok(Err(e));
+                }
                 let events = patch.events.as_deref().unwrap_or(&before.events);
                 let row = sqlx::query(concat!(
                     "UPDATE webhooks SET url = $2, events = $3, description = $4, enabled = $5, \
@@ -624,9 +629,9 @@ impl Tenant<'_> {
                 };
                 audit::record(&mut tx, self.actor(), change).await?;
                 tx.commit().await?;
-                Ok(after)
+                Ok(Ok(after))
             })
-            .await
+            .await?
     }
 
     /// Deletes an endpoint and its delivery log.
@@ -643,6 +648,12 @@ impl Tenant<'_> {
                 .await?
                 .ok_or(sqlx::Error::RowNotFound)?;
                 let hook = row_to_webhook(&row)?;
+                if let Err(e) =
+                    crate::api_v2::check_if_match(|| crate::api_v2::stamp_etag(hook.updated_at))
+                {
+                    // Dropping the transaction rolls the delete back.
+                    return Ok(Err(e));
+                }
                 let change = Change {
                     workspace_id: self.workspace_id(),
                     action: Action::WebhookDelete,
@@ -652,9 +663,9 @@ impl Tenant<'_> {
                 };
                 audit::record(&mut tx, self.actor(), change).await?;
                 tx.commit().await?;
-                Ok(hook)
+                Ok(Ok(hook))
             })
-            .await
+            .await?
     }
 
     /// An endpoint's deliveries, newest first, before the cursor (a
@@ -1386,7 +1397,7 @@ pub async fn create_webhook(
     StrictJson(req): StrictJson<CreateWebhook>,
 ) -> Result<Response, ApiError> {
     let hook = create(&app, &ws, req).await?;
-    let mut resp = json(StatusCode::CREATED, &WebhookView::new(&hook, true));
+    let mut resp = webhook_response(StatusCode::CREATED, &hook, true);
     if let Ok(v) = HeaderValue::from_str(&format!("/v1/webhooks/{}", hook.id)) {
         resp.headers_mut().insert(header::LOCATION, v);
     }
@@ -1427,7 +1438,15 @@ pub async fn get_webhook(
     Path(id): Path<i64>,
 ) -> Result<Response, ApiError> {
     let hook = get(&app, &ws, id).await?;
-    Ok(json(StatusCode::OK, &WebhookView::new(&hook, false)))
+    Ok(webhook_response(StatusCode::OK, &hook, false))
+}
+
+/// An endpoint as JSON, with its ETag (src/api_v2.rs).
+fn webhook_response(status: StatusCode, hook: &Webhook, secret: bool) -> Response {
+    crate::api_v2::with_etag(
+        json(status, &WebhookView::new(hook, secret)),
+        &crate::api_v2::stamp_etag(hook.updated_at),
+    )
 }
 
 /// Changes an endpoint, checked as `PATCH /v1/webhooks/{id}` checks it.
@@ -1476,7 +1495,7 @@ pub async fn update_webhook(
 ) -> Result<Response, ApiError> {
     let rotated = req.rotate_secret;
     let hook = update(&app, &ws, id, req).await?;
-    Ok(json(StatusCode::OK, &WebhookView::new(&hook, rotated)))
+    Ok(webhook_response(StatusCode::OK, &hook, rotated))
 }
 
 /// Deletes an endpoint and its delivery log, as `DELETE /v1/webhooks/{id}`.
