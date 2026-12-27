@@ -563,13 +563,15 @@ created as many links this hour as it may), `resource_exhausted` 429,
 | Health checks | Local HTTP servers flip between healthy and failing; private, loopback and metadata addresses are refused; redirects are not followed; probes to one host are paced. |
 | The binary | Admin commands, config errors, and a real process stopped with SIGTERM whose log never contains the API key or database URL. |
 | Console in a browser | Playwright drives the console in Chromium over its in-memory backend (`crates/relink-console/browser/`, development only): all 22 pages pass axe-core's WCAG 2.2 A and AA rules in light and dark schemes and at 320 CSS pixels, where none scrolls sideways; the skip link and a visible focus indicator on every Tab stop; and every form used as a person would, from creating and editing a link to an import of a file chosen in the browser. |
+| SDK models | The generated TypeScript, Python and Go models must be what the OpenAPI document generates, and pass `tsc --strict`, mypy `--strict`, gofmt and `go vet`. In Python and Go a link as the server writes it (with nested targeting rules and a property a newer server added) decodes and encodes back to the same JSON, an error body decodes to its code, and a PATCH body leaves out what was not set and writes null for what was set to null; values of the wrong type, unknown enum values and missing required properties are refused with where they were found. |
 | Parsers | cargo-fuzz targets for URLs, aliases, request headers and proxy lists, `Host` headers and hostnames, request bodies, edge click batches, KV records, cursors, change notifications, blocklist feeds, and lookalike skeletons, edit distances, brand lists and host scores. |
 
 ```console
 $ docker run -d -e POSTGRES_PASSWORD=postgres -p 5439:5432 postgres:16-alpine
 $ export RELINK_TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5439/postgres
-$ cargo test                         # 962 tests; database tests skip if the variable is unset
+$ cargo test                         # 989 tests; database tests skip if the variable is unset
 $ cargo llvm-cov --summary-only      # CI requires 90% of lines
+$ cargo xtask openapi-gen --check    # the SDKs' generated models are current
 $ cargo build -p relink-core --target wasm32-unknown-unknown
 $ cargo +nightly fuzz run destination -- -max_total_time=60
 $ cargo bench -p relink-server
@@ -612,7 +614,7 @@ between runs on a busy machine.
 
 ## Crates
 
-The workspace has four crates, plus fuzz targets and example scripts:
+The workspace has four crates and `xtask`, plus the SDKs, fuzz targets and example scripts:
 
 | Path | What it is |
 |---|---|
@@ -620,6 +622,8 @@ The workspace has four crates, plus fuzz targets and example scripts:
 | `crates/relink-server/` | The origin: management API, Postgres, the in-memory redirect path, click analytics, health checks, and publishing link records to KV. Holds `src/`, `migrations/`, `tests/` and `benches/`. |
 | `crates/relink-edge/` | A Cloudflare Worker (workers-rs) that answers redirects from KV with the same rules and sends everything else to the origin. `src/logic.rs` is tested natively, `src/worker.rs` is the wasm glue, next to `wrangler.toml`. |
 | `crates/relink-console/` | The web console the origin serves at `/console`: askama templates checked at compile time, plain HTML forms with no script, and the console's cookies and CSRF checks, written against a `Backend` trait that `relink-server` implements. |
+| `xtask/` | Repository tasks: `cargo xtask openapi-gen` writes the SDKs' typed models from the OpenAPI document, and `--check` fails if the committed ones differ. |
+| `sdk/` | The TypeScript, Python and Go SDKs; `models.ts`, `models.py` and `models.go` are generated. |
 | `fuzz/` | cargo-fuzz targets. |
 | `examples/` | `demo.sh`, `edge-local.sh`, `loadtest.sh`, `txt-dns.py` (the one-record DNS server the demo proves its domain against) and `demo-idp.py` (the one-person OpenID Connect provider the demo signs in to the console with, for loopback only). |
 

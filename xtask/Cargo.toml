@@ -1,0 +1,11 @@
+[package]
+name = "xtask"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Repository tasks: `cargo xtask openapi-gen` writes the SDKs' typed models from the server's OpenAPI document."
+publish = false
+
+[dependencies]
+serde_json = { workspace = true }

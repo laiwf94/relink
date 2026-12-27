@@ -1221,6 +1221,50 @@ server and Postgres: replays of creates, errors, conflicts and deletes,
 reused and concurrent keys, running, abandoned and expired claims, the
 purge, and `If-Match` and `If-None-Match` on all four resources.
 
+### SDK models from the OpenAPI document
+
+The TypeScript, Python and Go SDKs share their types with the server
+through `crates/relink-server/src/openapi.json`, the document the API's
+tests already hold to the router and to real responses. `cargo xtask
+openapi-gen` (the `xtask/` crate, with `serde_json` as its only
+dependency) reads its `components.schemas` and writes
+`sdk/typescript/src/models.ts`, `sdk/python/relink/models.py` and
+`sdk/go/models.go`; `--check` writes nothing and fails if a committed file
+differs, and CI runs it, so a change to the document that is not
+regenerated, or a hand edit of a generated file, fails the build.
+`xtask/tests/openapi_gen.rs` makes the same comparison under `cargo test`.
+
+The generator first lowers the schemas to a small model every language can
+say: objects, enums of strings or integers, unions of objects (`oneOf`),
+and primitives, arrays and maps; nullability (`["string", "null"]`, or a
+`oneOf` with `{"type": "null"}`) and whether a property is required are
+kept apart. `allOf` is flattened into one object. An inline object or enum
+is named after where it sits (`Link.destinations` items are
+`LinkDestination`), and an enum used in several places is one type, named
+after its component (`WebhookEvent`), after the property when every place
+shares it (`RedirectType`, `Role`), or after its first place. A few such
+names are replaced by a short table where the rule reads badly
+(`ErrorCode`, not `ErrorDetailCode`). Anything the model cannot say
+(`anyOf`, mixed enums, a name two types would share) stops generation with
+the place it was found, rather than produce a looser type.
+
+The difference that matters to a client is between a property left out
+and one set to null: a PATCH leaves the first alone and removes the
+second. TypeScript says it directly (`geo?: Geo | null`, checked under
+`exactOptionalPropertyTypes`). Python's dataclasses default every
+property the API does not require to `UNSET`, which `to_json` leaves out,
+while `None` is null; `from_json` checks types and required properties,
+ignores properties it does not know (a newer server may add them), and
+decodes a union by trying its forms. Go has `Optional[T]` with
+`omitzero` (Go 1.24): unset is left out, and for a nullable property
+`Some[*T](nil)` writes null; a required nullable property is a pointer.
+Go has no unions, so `Condition` is one struct holding every form's
+fields. Dates stay strings in all three, as the API writes them. The Go
+file is written as gofmt formats it, and CI checks that and `go vet`, runs
+mypy `--strict` and `tsc --strict` on the other two, and runs each
+language's tests of decoding and encoding real link, error and PATCH
+bodies.
+
 ### Versions and schedules
 
 Every change to what a link does is kept as a numbered version, so a bad

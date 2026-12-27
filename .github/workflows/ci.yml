@@ -167,6 +167,45 @@ jobs:
           path: crates/relink-console/browser/test-results
           retention-days: 7
 
+  # The SDKs' typed models are generated from the OpenAPI document by
+  # `cargo xtask openapi-gen` (docs/DESIGN.md, "SDK models from the OpenAPI
+  # document"). Fail if the committed ones differ from what it writes, then
+  # check each with its own language's tools at the oldest version the SDKs
+  # support: Go 1.24 (omitzero), Python 3.10 (kw_only dataclasses).
+  sdk-models:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Generated models match the OpenAPI document
+        run: cargo xtask openapi-gen --check
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: sdk/go/go.mod
+          cache: false
+      - name: Go models
+        working-directory: sdk/go
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then gofmt -d .; exit 1; fi
+          go vet ./...
+          go test ./...
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Python models
+        working-directory: sdk/python
+        run: |
+          python -m pip install --quiet mypy==2.3.1
+          mypy --strict relink tests
+          python -m unittest discover -s tests -v
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: TypeScript models
+        run: npx --yes -p typescript@6.0.3 tsc -p sdk/typescript
+
   fuzz:
     runs-on: ubuntu-latest
     steps:
