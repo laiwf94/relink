@@ -365,18 +365,6 @@ async fn claims_run_expire_and_are_purged() {
     assert_eq!(s, 201);
     assert_eq!(header(&hr, "idempotent-replayed"), None);
     assert_eq!(link_count(&h).await, before + 2);
-    // ... and the maintenance purge deletes only what is past its day.
-    sqlx::query("UPDATE idempotency_keys SET created_at = now() - interval '25 hours' WHERE key = 'abandoned'")
-        .execute(h.store.pool())
-        .await
-        .unwrap();
-    assert_eq!(h.store.purge_idempotency_keys(100).await.unwrap(), 1);
-    let left: Vec<String> = sqlx::query_scalar("SELECT key FROM idempotency_keys ORDER BY key")
-        .fetch_all(h.store.pool())
-        .await
-        .unwrap();
-    assert_eq!(left, ["learn", "running"]);
-
     // 13. A caller that is not one claims nothing.
     let (s, _, _) = call(
         &h,
@@ -393,7 +381,22 @@ async fn claims_run_expire_and_are_purged() {
         .await
         .unwrap();
     assert_eq!(anon, 0);
+
+    // ... and the maintenance purge deletes only what is past its day. Run
+    // once the server has stopped: its own housekeeping purges keys too,
+    // and its first pass, which starts with the server, can still be
+    // running here and take the key first. Shutdown waits for it.
     h.shutdown().await;
+    sqlx::query("UPDATE idempotency_keys SET created_at = now() - interval '25 hours' WHERE key = 'abandoned'")
+        .execute(h.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(h.store.purge_idempotency_keys(100).await.unwrap(), 1);
+    let left: Vec<String> = sqlx::query_scalar("SELECT key FROM idempotency_keys ORDER BY key")
+        .fetch_all(h.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(left, ["learn", "running"]);
 }
 
 #[tokio::test]
