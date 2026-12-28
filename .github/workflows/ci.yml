@@ -205,6 +205,24 @@ jobs:
           node-version: 22
       - name: TypeScript models
         run: npx --yes -p typescript@6.0.3 tsc -p sdk/typescript
+      # The client: built as published (no runtime dependencies), held to
+      # its 15 KB budget, and its tests run against the built bundle on the
+      # oldest Node it supports (20.3, the first with AbortSignal.any) and
+      # the current one.
+      - name: TypeScript client on Node 22
+        working-directory: sdk/typescript
+        run: |
+          npm run build
+          npm run size
+          npm test
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20.3"
+      - name: TypeScript client on Node 20.3
+        working-directory: sdk/typescript
+        run: |
+          node --version
+          npm test
 
   fuzz:
     runs-on: ubuntu-latest

@@ -1265,6 +1265,46 @@ mypy `--strict` and `tsc --strict` on the other two, and runs each
 language's tests of decoding and encoding real link, error and PATCH
 bodies.
 
+### The TypeScript client
+
+`sdk/typescript/src/client.ts` is `RelinkClient`: one method per API v2
+operation for API keys, over the generated models, built on what every
+JavaScript runtime has (`fetch`, `AbortSignal`, `URL`,
+`crypto.randomUUID`). It has no runtime dependencies. The published
+JavaScript is 12.6 KB unminified (3.1 KB gzipped), and CI fails if it
+reaches 15 KB.
+
+**Retries.** A 429, a 503 and a 409 `idempotency_in_progress` are tried
+again, up to `maxRetries` (3) times. The wait is the `Retry-After` the
+server sent, as delay-seconds or an HTTP date. Without one it backs off
+exponentially with full jitter (up to 250 ms, then 500 ms, and so on). A
+`Retry-After` longer than `maxRetryDelayMs` (30 s) is not waited out: the
+error is thrown with its `retryAfterMs`, so the caller decides. A
+connection that fails or an attempt over `timeoutMs` (30 s) is retried
+too, but only when sending the request again is safe. Other errors
+(including 502 and 504, after which a write may have been applied) are
+thrown at once. The caller's `AbortSignal` cancels the request and any
+wait.
+
+**Idempotency.** Every `POST`, `PATCH` and `DELETE` sends a fresh random
+`Idempotency-Key`, or the caller's own, and keeps it across its retries.
+So a write whose answer was lost is answered from the server's stored
+copy instead of being applied twice. That is what makes it safe to retry
+writes. Imports are the exception: the server refuses keys for them, so
+the client sends none and never retries an upload.
+
+**ETags and cursors.** The `ETag` of a returned link, domain, template or
+webhook is kept in a `WeakMap` keyed by the returned object, so the
+models stay plain data. `etagOf(resource)` gives it back for
+`{ ifMatch }` on a change or deletion. Each cursor-paged list has an
+`iterate*` method, an async iterator that keeps the filters and fetches
+the next page only when the last one is used up.
+
+**Errors.** A `RelinkError` carries the status, the API's code (typed as
+`ErrorCode`, with unknown codes from a newer server passed through as
+strings), the request ID and `Retry-After`. An error page that is not
+the API's JSON, such as a proxy's, gets a code from its status.
+
 ### Versions and schedules
 
 Every change to what a link does is kept as a numbered version, so a bad

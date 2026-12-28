@@ -1,0 +1,23 @@
+{
+  "name": "@relink/sdk",
+  "version": "0.1.0",
+  "description": "Client for the relink API v2, on the platform's fetch alone",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": ["dist"],
+  "engines": {
+    "node": ">=20.3"
+  },
+  "scripts": {
+    "build": "npx --yes -p typescript@6.0.3 tsc -p tsconfig.build.json && npx --yes -p typescript@6.0.3 tsc -p tsconfig.types.json",
+    "test": "node --test test/*.test.mjs",
+    "size": "node scripts/size.mjs"
+  }
+}

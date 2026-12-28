@@ -14,3 +14,4 @@ lcov.info
 /sdk/python/**/__pycache__
 /sdk/python/.mypy_cache
 /.mypy_cache
+/sdk/typescript/dist
