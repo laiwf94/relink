@@ -1305,6 +1305,43 @@ the next page only when the last one is used up.
 strings), the request ID and `Retry-After`. An error page that is not
 the API's JSON, such as a proxy's, gets a code from its status.
 
+### The Python client
+
+`sdk/python/relink/client.py` is the same client for Python 3.10 and
+later, on the standard library alone: `urllib.request` sends, `json`,
+`uuid` and `random` do the rest. It is synchronous; `RelinkClient` has
+one snake_case method per operation of the TypeScript client, takes the
+generated dataclasses as bodies (`to_json`, so a field left `UNSET` is
+left out of a PATCH and `None` is null) and returns them decoded and
+checked by `from_json`. An answer that is not its model raises
+`DecodeError` with where it differs rather than handing back a dict.
+
+Retries, idempotency keys, `Retry-After` (seconds, or any of the three
+HTTP date formats, parsed by hand so that no locale is involved), backoff
+with full jitter, imports without a key and never retried, and the codes
+given to error pages that are not the API's JSON are all as in the
+TypeScript client, with times in seconds: `max_retry_delay` (30) and
+`timeout` (30 per attempt, `None` for none). A refused connection, a
+socket timeout or a broken answer (`OSError` or
+`http.client.HTTPException`) is retried only for a read or a keyed write.
+There is no cancellation signal: a call is bounded by `timeout` times its
+attempts plus the waits, each at most `max_retry_delay`.
+
+The default transport is an opener without urllib's redirect handler, so
+a 3xx comes back as a `RelinkError` and the `Authorization` header is
+never sent to wherever a redirect points; it keeps urllib's proxy
+settings. A `transport` callable replaces it in tests, and the tests also
+run it against a real `http.server`.
+
+ETags are kept in a dict keyed by `id()` of the returned object, with a
+`weakref.finalize` that removes the entry when the object is collected, so
+the dataclasses stay plain and an id reused later never finds a stale
+ETag. `etag_of(resource)` gives it back for `if_match=`. `iter_*` methods
+are generators that fetch the next page only when the last one is used
+up. `RelinkError` carries `status`, `code` (unknown codes from a newer
+server pass through as strings), `request_id` and `retry_after`. CI runs
+the 40 tests on Python 3.10 under mypy `--strict`.
+
 ### Versions and schedules
 
 Every change to what a link does is kept as a numbered version, so a bad

@@ -15,3 +15,5 @@ lcov.info
 /sdk/python/.mypy_cache
 /.mypy_cache
 /sdk/typescript/dist
+/sdk/python/build
+/sdk/python/*.egg-info
