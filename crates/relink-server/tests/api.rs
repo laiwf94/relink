@@ -2028,3 +2028,56 @@ async fn app_targets_are_validated_and_refused_with_their_path() {
     assert_eq!(list["links"][0]["app"], want);
     h.shutdown().await;
 }
+
+/// Every error code the server can answer with is in the OpenAPI document's
+/// `Error.error.code` enum, which the SDKs' typed errors are generated from.
+/// Reads each `ApiError::new(status, "code", ...)` in the server's sources
+/// (the helpers in api.rs are written the same way) and fails naming any
+/// code the document leaves out, or any it lists that nothing sends.
+#[test]
+fn openapi_error_codes_are_the_ones_the_server_sends() {
+    let doc: Value = serde_json::from_str(relink_server::api::OPENAPI).unwrap();
+    let documented: BTreeSet<String> = doc["components"]["schemas"]["Error"]["properties"]["error"]
+        ["properties"]["code"]["enum"]
+        .as_array()
+        .expect("ErrorDetail.code is an enum")
+        .iter()
+        .map(|c| c.as_str().unwrap().to_owned())
+        .collect();
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut sent = BTreeSet::new();
+    for entry in std::fs::read_dir(&src).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|e| e != "rs") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        for (at, _) in text.match_indices("ApiError::new(") {
+            let rest = &text[at..];
+            // The constructor's own definition has no string literal before
+            // its body; skip it.
+            let Some(open) = rest.find('"') else { continue };
+            if rest[..open].contains('{') {
+                continue;
+            }
+            let code: String = rest[open + 1..].chars().take_while(|c| *c != '"').collect();
+            assert!(
+                !code.is_empty() && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
+                "{}: an ApiError::new whose code is not a literal: {code:?}",
+                path.display()
+            );
+            sent.insert(code);
+        }
+    }
+    assert!(sent.len() >= 15, "found only {sent:?}");
+    let missing: Vec<_> = sent.difference(&documented).collect();
+    assert!(
+        missing.is_empty(),
+        "codes the OpenAPI document leaves out: {missing:?}"
+    );
+    let unused: Vec<_> = documented.difference(&sent).collect();
+    assert!(
+        unused.is_empty(),
+        "documented codes nothing sends: {unused:?}"
+    );
+}

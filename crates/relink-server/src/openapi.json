@@ -1539,7 +1539,7 @@
             "type": "object",
             "required": ["code", "message", "request_id"],
             "properties": {
-              "code": { "enum": ["invalid_argument", "unauthenticated", "permission_denied", "quota_exceeded", "not_found", "method_not_allowed", "already_exists", "payload_too_large", "unsupported_media_type", "destination_blocked", "velocity_exceeded", "resource_exhausted", "failed_precondition", "internal", "unavailable", "bad_gateway", "gateway_timeout"] },
+              "code": { "enum": ["invalid_argument", "unauthenticated", "permission_denied", "quota_exceeded", "not_found", "method_not_allowed", "already_exists", "payload_too_large", "unsupported_media_type", "destination_blocked", "velocity_exceeded", "resource_exhausted", "failed_precondition", "precondition_failed", "query_too_expensive", "challenge_failed", "idempotency_key_reused", "idempotency_in_progress", "internal", "unavailable", "bad_gateway", "gateway_timeout"] },
               "message": { "type": "string" },
               "request_id": { "type": "string" }
             }
