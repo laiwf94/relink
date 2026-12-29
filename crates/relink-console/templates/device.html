@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% block content %}
+{%- if let Some(d) = done %}
+<p class="notice" role="status">{{ d }}</p>
+{%- endif %}
+{%- if let Some(e) = error %}
+<p class="error" role="alert">{{ e }}</p>
+{%- endif %}
+{%- if let Some(r) = request %}
+<p><strong>{{ r.client_name }}</strong> is asking to sign in as you. Approve it only if you started this yourself and the code below is the one it shows.</p>
+<dl class="facts">
+  <dt>Code</dt><dd><code>{{ r.user_code }}</code></dd>
+  <dt>Program</dt><dd>{{ r.client_name }}</dd>
+  <dt>Asks for</dt><dd>{{ self.scope_list() }}</dd>
+  <dt>Waits until</dt><dd><time datetime="{{ r.expires_at }}">{{ self.expires_time() }} UTC</time></dd>
+</dl>
+<form method="post" action="/console/device">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="code" value="{{ r.user_code }}">
+  <div class="field">
+    <label for="workspace">Workspace</label>
+    <select id="workspace" name="workspace" aria-describedby="workspace-hint">
+      {%- for w in workspaces %}
+      <option value="{{ w.id }}"{% if w.id == chosen %} selected{% endif %}>{{ w.name }} ({{ w.role }})</option>
+      {%- endfor %}
+    </select>
+    <span id="workspace-hint" class="hint">The program gets an API key of yours for this workspace, lasting 90 days, with the scopes asked for that your role there grants</span>
+  </div>
+  <div class="actions">
+    <button type="submit" name="decision" value="approve">Approve</button>
+    <button type="submit" name="decision" value="deny" class="secondary">Deny</button>
+  </div>
+</form>
+{%- else %}
+<p>A program such as the relink command line shows a code to sign in with. Type it here to see what is asking.</p>
+<form method="get" action="/console/device">
+  <div class="field">
+    <label for="code">Code</label>
+    <input id="code" name="code" type="text" value="{{ code }}" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-describedby="code-hint">
+    <span id="code-hint" class="hint">Eight letters, such as BCDF-GHJK</span>
+  </div>
+  <div class="actions"><button type="submit">Continue</button></div>
+</form>
+{%- endif %}
+{% endblock %}

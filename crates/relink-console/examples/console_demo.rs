@@ -61,6 +61,16 @@ fn app() -> Router {
 
 fn seed(fake: &Fake) {
     fake.people.lock().unwrap().insert(TOKEN.into(), ada());
+    // A program waiting at /console/device?code=BCDF-GHJK.
+    fake.device.lock().unwrap().insert(
+        "BCDFGHJK".into(),
+        DeviceRequest {
+            user_code: "BCDF-GHJK".into(),
+            client_name: "relink-cli".into(),
+            scopes: vec!["links:read".into(), "links:write".into()],
+            expires_at: "2026-12-29T09:15:00Z".into(),
+        },
+    );
 
     let mut links = Vec::new();
     for (code, url, tags, folder) in [

@@ -367,7 +367,12 @@ pub async fn request_context(
         .extensions()
         .get::<crate::region::Forwarded>()
         .is_some();
-    if info.is_none() && !forwarded && (is_api || resp.status() == StatusCode::METHOD_NOT_ALLOWED) {
+    let own_body = resp.extensions().get::<OwnErrorBody>().is_some();
+    if info.is_none()
+        && !forwarded
+        && !own_body
+        && (is_api || resp.status() == StatusCode::METHOD_NOT_ALLOWED)
+    {
         // Rejections produced by axum itself (wrong method, undecodable path)
         // get the same JSON shape as our own errors.
         info = framework_error(resp.status());
@@ -400,6 +405,12 @@ pub async fn request_context(
     }
     resp
 }
+
+/// Marks an error response whose body is in another documented format
+/// (the device sign-in endpoints' OAuth errors), so it is not replaced
+/// with the API's own error body.
+#[derive(Clone, Copy, Debug)]
+pub struct OwnErrorBody;
 
 fn framework_error(status: StatusCode) -> Option<ErrorInfo> {
     let e = match status {
@@ -1989,6 +2000,8 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("get", "/v1/auth/callback"),
     ("get", "/v1/auth/session"),
     ("post", "/v1/auth/logout"),
+    ("post", "/v1/auth/device"),
+    ("post", "/v1/auth/device/token"),
     ("post", "/v1/invitations"),
     ("get", "/v1/invitations"),
     ("delete", "/v1/invitations/{id}"),

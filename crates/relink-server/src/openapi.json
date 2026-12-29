@@ -831,6 +831,94 @@
         }
       }
     },
+    "/v1/auth/device": {
+      "post": {
+        "summary": "Start a device sign-in",
+        "operationId": "startDeviceSignIn",
+        "description": "The OAuth 2.0 device authorization grant (RFC 8628) for programs with no browser of their own, such as the relink command line. Answers a device code for the program to poll with and a user code (eight consonants, XXXX-XXXX) for the person to type at verification_uri, the console's /console/device page, where they approve the request for one of their workspaces or deny it. Both expire after 15 minutes. Errors are OAuth error bodies with status 400 (invalid_request, invalid_scope); over the sign-in endpoints' per-address budget, rate_limited. Not cacheable.",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "required": ["client_id"],
+                "properties": {
+                  "client_id": { "type": "string", "minLength": 1, "maxLength": 64, "description": "The program's name, shown to the person approving and in the name of the key it gets." },
+                  "scope": { "type": "string", "description": "Space-separated scopes (links:read links:write stats:read conversions:write). The key gets those the approving person's role grants; absent or empty, every scope the role grants." }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The request (RFC 8628, 3.2).",
+            "content": { "application/json": { "schema": {
+              "type": "object",
+              "required": ["device_code", "user_code", "verification_uri", "verification_uri_complete", "expires_in", "interval"],
+              "properties": {
+                "device_code": { "type": "string", "description": "For polling; shown to nobody." },
+                "user_code": { "type": "string", "pattern": "^[BCDFGHJKLMNPQRSTVWXZ]{4}-[BCDFGHJKLMNPQRSTVWXZ]{4}$" },
+                "verification_uri": { "type": "string", "format": "uri" },
+                "verification_uri_complete": { "type": "string", "format": "uri", "description": "verification_uri with the user code filled in." },
+                "expires_in": { "type": "integer", "description": "Seconds." },
+                "interval": { "type": "integer", "description": "Least seconds between polls." }
+              }
+            } } }
+          },
+          "400": { "$ref": "#/components/responses/OAuthError" },
+          "429": { "$ref": "#/components/responses/Error" },
+          "503": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/v1/auth/device/token": {
+      "post": {
+        "summary": "Poll a device sign-in",
+        "operationId": "pollDeviceSignIn",
+        "description": "RFC 8628, 3.4 and 3.5. Until the person answers: authorization_pending, or slow_down (with the new interval, 5 seconds longer) for a poll sooner than the interval. Then access_denied, or, for the first poll after an approval, an API key for the person who approved, in the workspace they chose, with the scopes approved, lasting 90 days; it is audited as key.create by their session, and the request is gone (invalid_grant after). expired_token once 15 minutes pass unanswered or uncollected. Not cacheable.",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "required": ["grant_type", "device_code"],
+                "properties": {
+                  "grant_type": { "const": "urn:ietf:params:oauth:grant-type:device_code" },
+                  "device_code": { "type": "string" },
+                  "client_id": { "type": "string", "description": "If sent, must be the client_id the request was started with." }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The key, shown only now.",
+            "content": { "application/json": { "schema": {
+              "type": "object",
+              "required": ["access_token", "token_type", "expires_in", "scope", "key_id", "workspace_id", "member"],
+              "properties": {
+                "access_token": { "type": "string", "description": "An API key (rlk_...), for Authorization: Bearer." },
+                "token_type": { "const": "Bearer" },
+                "expires_in": { "type": "integer", "description": "Seconds until the key expires." },
+                "scope": { "type": "string", "description": "Space-separated scopes of the key." },
+                "key_id": { "type": "integer" },
+                "workspace_id": { "type": "integer" },
+                "member": { "type": "string", "description": "Who approved, and owns the key." }
+              }
+            } } }
+          },
+          "400": { "$ref": "#/components/responses/OAuthError" },
+          "429": { "$ref": "#/components/responses/Error" },
+          "503": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
     "/v1/invitations": {
       "parameters": [{ "$ref": "#/components/parameters/Workspace" }],
       "post": {
@@ -1369,6 +1457,18 @@
       "Error": {
         "description": "An error. Codes: invalid_argument 400, unauthenticated 401, permission_denied 403, quota_exceeded 403 (the workspace is at a plan limit, or has the most pending invitations it may have), not_found 404, method_not_allowed 405, already_exists 409, payload_too_large 413, unsupported_media_type 415, challenge_failed 403 (an abuse report whose proof of work was refused), failed_precondition 409 (a moderation decision on a case in another status), destination_blocked 422 (a URL a blocklist feed lists, or a redirect chain leading to one), velocity_exceeded 429 (with Retry-After: the workspace created as many links this hour as it may), resource_exhausted 429 (with Retry-After), internal 500, unavailable 503 (with Retry-After).",
         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      },
+      "OAuthError": {
+        "description": "An OAuth error (RFC 6749, 5.2), from the device sign-in endpoints only. Codes: invalid_request, invalid_scope, unsupported_grant_type, invalid_grant (no such device code, or its key was collected), authorization_pending, slow_down (with interval), access_denied, expired_token.",
+        "content": { "application/json": { "schema": {
+          "type": "object",
+          "required": ["error", "error_description"],
+          "properties": {
+            "error": { "enum": ["invalid_request", "invalid_scope", "unsupported_grant_type", "invalid_grant", "authorization_pending", "slow_down", "access_denied", "expired_token"] },
+            "error_description": { "type": "string" },
+            "interval": { "type": "integer", "description": "With slow_down: the least seconds between polls from now on." }
+          }
+        } } }
       }
     },
     "schemas": {

@@ -323,6 +323,8 @@ pub fn public_router(app: Arc<App>) -> Router {
         .route("/v1/auth/callback", get(oidc::callback))
         .route("/v1/auth/session", get(session::get_session))
         .route("/v1/auth/logout", post(session::logout))
+        .route("/v1/auth/device", post(crate::device::authorize))
+        .route("/v1/auth/device/token", post(crate::device::token))
         .route(
             "/v1/invitations",
             get(invite::list_invitations).post(invite::create_invitation),

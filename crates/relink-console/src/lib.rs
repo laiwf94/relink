@@ -35,6 +35,7 @@ use subtle::ConstantTimeEq;
 mod audit;
 pub mod chart;
 mod dashboard;
+mod device;
 mod domains;
 mod jobs;
 mod keys;
@@ -48,6 +49,7 @@ pub use audit::{AUDIT_PAGE, AuditEntry, AuditPage, AuditQuery, older_href};
 pub use dashboard::{
     Compare, Granularity, Point, Share, Stats, StatsQuery, link_param, parse_link,
 };
+pub use device::{DeviceAnswer, DeviceRequest};
 pub use domains::{Certificate, CustomDomain, MAX_DOMAIN_INPUT, parse_new_domain};
 pub use jobs::{
     Download, ExportInput, IMPORT_COLUMNS, JOB_FORMATS, Job, JobPage, JobRowError, import_format,
@@ -541,6 +543,25 @@ pub trait Backend: Send + Sync + 'static {
         caller: &Self::Caller,
         token: &str,
     ) -> impl Future<Output = Result<Joined, BackendError>> + Send;
+
+    /// The pending device sign-in request with `user_code`, as typed
+    /// (any case, with or without its dash).
+    fn device_request(
+        &self,
+        req: &Parts,
+        caller: &Self::Caller,
+        user_code: &str,
+    ) -> impl Future<Output = Result<DeviceRequest, BackendError>> + Send;
+
+    /// Approves the pending device sign-in request with `user_code` for
+    /// the caller in a workspace of theirs, or denies it.
+    fn answer_device(
+        &self,
+        req: &Parts,
+        caller: &Self::Caller,
+        user_code: &str,
+        answer: DeviceAnswer,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send;
 }
 
 /// How the origin is set up, as far as the console's pages are concerned.
@@ -609,6 +630,7 @@ pub fn router<B: Backend>(backend: Arc<B>, cfg: ConsoleConfig) -> Router {
         .route("/audit", get(audit::show::<B>))
         .route("/keys", get(keys::show::<B>).post(keys::create::<B>))
         .route("/keys/revoke", post(keys::revoke::<B>))
+        .route("/device", get(device::show::<B>).post(device::answer::<B>))
         .route("/members", get(members::show::<B>))
         .route("/members/role", post(members::set_role::<B>))
         .route("/members/remove", post(members::remove::<B>))

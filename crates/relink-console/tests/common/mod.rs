@@ -24,6 +24,7 @@ pub use relink_console::{
     Workspace, manages, router,
 };
 pub use relink_console::{Certificate, CustomDomain};
+pub use relink_console::{DeviceAnswer, DeviceRequest};
 pub use relink_console::{Download, ExportInput, Job, JobPage};
 use tower::ServiceExt;
 
@@ -92,6 +93,18 @@ pub struct Fake {
     pub files: Mutex<HashMap<i64, Vec<u8>>>,
     /// Every job-list cursor the pages sent.
     pub job_cursors: Mutex<Vec<Option<String>>>,
+    /// Pending device sign-in requests by code without its dash.
+    pub device: Mutex<HashMap<String, DeviceRequest>>,
+    /// Every device answer given: code, member and answer.
+    pub device_answers: Mutex<Vec<(String, String, DeviceAnswer)>>,
+}
+
+/// A code as the fake stores it: upper case, without the dash.
+pub fn device_key(code: &str) -> String {
+    code.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
 }
 
 /// A job of `kind` in `state` with `total` rows, `done` of them done.
@@ -1412,6 +1425,65 @@ impl Backend for Fake {
             workspace_name: preview.workspace_name,
             role: preview.role,
         })
+    }
+
+    async fn device_request(
+        &self,
+        _req: &Parts,
+        _caller: &String,
+        user_code: &str,
+    ) -> Result<DeviceRequest, BackendError> {
+        self.device
+            .lock()
+            .unwrap()
+            .get(&device_key(user_code))
+            .cloned()
+            .ok_or_else(|| rejected(404, "no sign-in request is waiting for that code"))
+    }
+
+    async fn answer_device(
+        &self,
+        _req: &Parts,
+        caller: &String,
+        user_code: &str,
+        answer: DeviceAnswer,
+    ) -> Result<(), BackendError> {
+        let me = self.me(caller);
+        if let DeviceAnswer::Approve { workspace } = answer {
+            let role = self.people.lock().unwrap()[caller]
+                .workspaces
+                .iter()
+                .find(|w| w.id == workspace)
+                .map(|w| w.role.clone())
+                .ok_or_else(|| rejected(403, "not a member of that workspace"))?;
+            let asked = self
+                .device
+                .lock()
+                .unwrap()
+                .get(&device_key(user_code))
+                .map(|r| r.scopes.clone());
+            if let Some(asked) = asked
+                && !asked.is_empty()
+                && !asked
+                    .iter()
+                    .any(|s| role_scopes(&role).contains(&s.as_str()))
+            {
+                return Err(rejected(
+                    403,
+                    "your role there grants none of the scopes asked for",
+                ));
+            }
+        }
+        self.device
+            .lock()
+            .unwrap()
+            .remove(&device_key(user_code))
+            .ok_or_else(|| rejected(404, "no sign-in request is waiting for that code"))?;
+        self.device_answers
+            .lock()
+            .unwrap()
+            .push((device_key(user_code), me, answer));
+        Ok(())
     }
 }
 

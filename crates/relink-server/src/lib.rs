@@ -41,6 +41,7 @@ pub mod config;
 pub mod console;
 pub mod conversions;
 pub mod der;
+pub mod device;
 pub mod dns;
 pub mod domains;
 pub mod health;

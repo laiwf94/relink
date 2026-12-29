@@ -288,6 +288,63 @@ of a person's sessions share one) limits requests like the per-key one.
 Expired sessions and abandoned sign-ins are deleted by the minute-by-minute
 maintenance task.
 
+### Device sign-in
+
+A program with no browser of its own, such as the `relink` command line,
+signs in with the OAuth 2.0 device authorization grant (RFC 8628,
+`src/device.rs`) and ends up holding an ordinary API key of the person who
+approved it. Nothing new authenticates requests: device sign-in is only a
+way to hand a key to a terminal without copying it from the console.
+
+1. `POST /v1/auth/device` with `client_id` (the program's name, 1 to 64
+   printable characters) and an optional space-separated `scope` answers a
+   device code (`rld_` and 256 random bits, of which only the SHA-256 is
+   stored, in `device_authorizations`, migration 0036), a user code, the
+   console page `/console/device` as `verification_uri` (and with the code
+   filled in as `verification_uri_complete`), `expires_in` (900 s) and
+   `interval` (5 s).
+2. The person opens the page, signed in through the usual console sign-in
+   (which returns to it, code included), sees the program's name, the code
+   and the scopes asked for, picks one of their workspaces and approves or
+   denies. Approving records their user ID, the workspace and the scopes:
+   those asked for that their role there grants, or every scope it grants
+   when none were asked for. A role that grants none of those asked for is
+   refused on the page. The answer is one `UPDATE ... WHERE status =
+   'pending' AND expires_at > now()`, so a request is answered once.
+3. The program polls `POST /v1/auth/device/token` with the device code.
+   Each poll locks the row and records its time; one sooner than the
+   interval after the last is answered `slow_down` and lengthens the
+   interval by 5 s (to at most 300 s), as RFC 8628 3.5 asks. The first poll
+   after an approval deletes the row and creates the key in one tenant
+   transaction that re-reads the person's role, exactly as creating a key
+   on the console's API keys page does, audited as `key.create` by their
+   session. The key is named "*client_id* (device sign-in)", lasts 90
+   days, and is in that answer only; the next poll is `invalid_grant`.
+   Someone demoted or removed between approving and collecting gets
+   `access_denied` instead.
+
+The user code is eight letters from the twenty consonants
+`BCDFGHJKLMNPQRSTVWXZ` (RFC 8628 6.1: no vowels, so no words, nothing to
+confuse with digits), drawn by rejection sampling so each letter is equally
+likely, and shown as `XXXX-XXXX`; the page accepts it in any case with or
+without the dash. 20^8 is about 2.6 × 10^10: guessing a live code takes a
+signed-in person, through the session rate limit, within 15 minutes, and
+the device code that collects the key is 256 bits that never leave the
+program. The key is never stored in a form that could be read back: the row
+holds who approved and with which scopes, and the key's hash is written by
+the poll that returns it.
+
+Both endpoints speak OAuth rather than the API's own conventions: requests
+are `application/x-www-form-urlencoded` (a parameter sent twice is
+refused), errors are `{"error", "error_description"}` with status 400
+(`invalid_request`, `invalid_scope`, `unsupported_grant_type`,
+`invalid_grant`, `authorization_pending`, `slow_down` with `interval`,
+`access_denied`, `expired_token`), and every answer is `Cache-Control:
+no-store`. A poll that sends `client_id` must send the one the request was
+started with. Both write to Postgres before anyone is authenticated, so they
+draw on the sign-in endpoints' per-address and global budget. Requests
+nobody collected are deleted by the maintenance task once expired.
+
 ### The console
 
 `relink-console` serves the web console at `/console` on the public

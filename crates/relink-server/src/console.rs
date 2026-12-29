@@ -10,9 +10,9 @@ use axum::http::request::Parts;
 use chrono::{DateTime, SecondsFormat, Utc};
 use relink_console::{
     ApiKey, Attempt, AuditEntry, AuditPage, AuditQuery, Certificate, CreatedInvitation, CreatedKey,
-    CustomDomain, Delivery, DeliveryDetail, DeliveryPage, Download, ExportInput, Invitation,
-    InvitePreview, Invitee, Job, JobPage, JobRowError, Joined, Member, NewInvitation, NewKey,
-    Webhook, WebhookInput, WebhookSecret,
+    CustomDomain, Delivery, DeliveryDetail, DeliveryPage, DeviceAnswer, DeviceRequest, Download,
+    ExportInput, Invitation, InvitePreview, Invitee, Job, JobPage, JobRowError, Joined, Member,
+    NewInvitation, NewKey, Webhook, WebhookInput, WebhookSecret,
 };
 use relink_console::{
     Backend, BackendError, ConsoleConfig, Destination, Expiry, Link, LinkInput, LinkKey, LinkPage,
@@ -26,6 +26,7 @@ use crate::api::{
 };
 use crate::audit;
 use crate::auth::{self, Role, Scope, Scopes};
+use crate::device;
 use crate::domains::{self, DomainView};
 use crate::invite::{self, CreateInvitation, InviteError};
 use crate::jobs::{self, Format, JobView};
@@ -1367,6 +1368,106 @@ impl Backend for ConsoleBackend {
             workspace_name: joined.workspace_name,
             role: joined.role.as_str().to_owned(),
         })
+    }
+
+    async fn device_request(
+        &self,
+        _req: &Parts,
+        _caller: &Arc<SessionRow>,
+        user_code: &str,
+    ) -> Result<DeviceRequest, BackendError> {
+        let code = device_code_typed(user_code)?;
+        let r = self
+            .0
+            .db
+            .pending_device_request(&code)
+            .await
+            .map_err(from_db)?
+            .ok_or_else(|| no_device_request(&code))?;
+        Ok(DeviceRequest {
+            user_code: device::format_user_code(&r.user_code),
+            client_name: r.client_name,
+            scopes: r.scopes.names().into_iter().map(str::to_owned).collect(),
+            expires_at: rfc3339(r.expires_at),
+        })
+    }
+
+    async fn answer_device(
+        &self,
+        req: &Parts,
+        caller: &Arc<SessionRow>,
+        user_code: &str,
+        answer: DeviceAnswer,
+    ) -> Result<(), BackendError> {
+        let code = device_code_typed(user_code)?;
+        let db = &self.0.db;
+        let answer = match answer {
+            DeviceAnswer::Deny => device::Answer::Deny {
+                user_id: caller.user_id,
+            },
+            DeviceAnswer::Approve { workspace } => {
+                let ws = self.member_of(req, caller, workspace).await?;
+                let pending = db
+                    .pending_device_request(&code)
+                    .await
+                    .map_err(from_db)?
+                    .ok_or_else(|| no_device_request(&code))?;
+                let role = ws.principal.role;
+                let scopes = device::approved_scopes(pending.scopes, role);
+                if scopes.is_empty() {
+                    self.0.metrics.permission_denied.inc();
+                    return Err(BackendError::Rejected {
+                        status: 403,
+                        message: format!(
+                            "The {role} role in this workspace grants none of the scopes asked \
+                             for ({}); choose another workspace, or deny the request.",
+                            pending.scopes.names().join(", ")
+                        ),
+                    });
+                }
+                device::Answer::Approve {
+                    user_id: caller.user_id,
+                    workspace_id: ws.id,
+                    scopes,
+                }
+            }
+        };
+        if !db
+            .answer_device_request(&code, answer)
+            .await
+            .map_err(from_db)?
+        {
+            return Err(no_device_request(&code));
+        }
+        tracing::info!(
+            approved = matches!(answer, device::Answer::Approve { .. }),
+            "device sign-in answered"
+        );
+        Ok(())
+    }
+}
+
+/// A user code as typed, in its stored form, or the refusal of one that
+/// cannot be a code.
+fn device_code_typed(typed: &str) -> Result<String, BackendError> {
+    device::normalize_user_code(typed).ok_or_else(|| BackendError::Rejected {
+        status: 400,
+        message: format!(
+            "Code: {} letters such as BCDF-GHJK, as the program shows it.",
+            device::USER_CODE_LEN
+        ),
+    })
+}
+
+fn no_device_request(code: &str) -> BackendError {
+    BackendError::Rejected {
+        status: 404,
+        message: format!(
+            "No sign-in request is waiting for the code {}: it has expired (after {} minutes), \
+             been answered already, or was mistyped. Start again in the program.",
+            device::format_user_code(code),
+            device::REQUEST_TTL.as_secs() / 60
+        ),
     }
 }
 

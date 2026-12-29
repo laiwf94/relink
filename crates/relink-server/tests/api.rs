@@ -1146,6 +1146,11 @@ async fn openapi_matches_the_router_and_responses() {
             // here wants a session cookie (401) or is not configured (404).
             let expected: &[u16] = if path.starts_with("/v1/invitations") {
                 &[403]
+            } else if path.starts_with("/v1/auth/device") {
+                // Device sign-in takes OAuth forms, not JSON, and answers
+                // with OAuth's error body; tests/device.rs drives it.
+                assert_eq!(body["error"], "invalid_request", "{method} {path}");
+                &[400]
             } else {
                 &[401, 404]
             };

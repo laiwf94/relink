@@ -179,6 +179,20 @@ test("the audit log narrows by action", async ({ page }) => {
   await expectAccessible(page);
 });
 
+test("a device sign-in is found by its code and approved once", async ({ page }) => {
+  await page.goto("/console/device");
+  await page.getByLabel("Code").fill("bcdf ghjk");
+  await page.getByRole("button", { name: "Continue" }).click();
+  await expect(page).toHaveURL(/code=bcdf/);
+  await expect(page.getByText("relink-cli", { exact: true }).first()).toBeVisible();
+  await page.getByLabel("Workspace").selectOption({ label: "analytical-engines (editor)" });
+  await page.getByRole("button", { name: "Approve" }).click();
+  await expect(page.getByRole("status")).toContainText("for the workspace analytical-engines");
+  await expectAccessible(page);
+  await page.goto("/console/device?code=BCDF-GHJK");
+  await expect(page.getByRole("alert")).toContainText("no sign-in request is waiting");
+});
+
 test("switching workspace changes what every page is about", async ({ page }) => {
   await page.goto("/console/");
   await page.getByRole("button", { name: "Switch to analytical-engines" }).click();

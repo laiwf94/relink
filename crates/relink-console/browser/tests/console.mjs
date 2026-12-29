@@ -25,6 +25,8 @@ export const PAGES = {
   domains: "/console/domains",
   members: "/console/members",
   keys: "/console/keys",
+  "device sign-in": "/console/device",
+  "device sign-in request": "/console/device?code=BCDF-GHJK",
   webhooks: "/console/webhooks",
   webhook: "/console/webhooks/1",
   "failed delivery": "/console/webhooks/1/deliveries/2",

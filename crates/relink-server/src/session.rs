@@ -515,18 +515,21 @@ impl Db {
             .map_err(DbError::from)
     }
 
-    /// Deletes expired sessions and abandoned sign-ins. Returns how many.
+    /// Deletes expired sessions and abandoned sign-ins, in the browser and
+    /// on devices. Returns how many.
     pub async fn purge_expired_sessions(&self) -> Result<u64, DbError> {
-        self.timed(async {
-            let a = sqlx::query("DELETE FROM sessions WHERE expires_at <= now()")
-                .execute(self.pool())
-                .await?;
-            let b = sqlx::query("DELETE FROM oidc_logins WHERE expires_at <= now()")
-                .execute(self.pool())
-                .await?;
-            Ok(a.rows_affected() + b.rows_affected())
-        })
-        .await
+        let n = self
+            .timed(async {
+                let a = sqlx::query("DELETE FROM sessions WHERE expires_at <= now()")
+                    .execute(self.pool())
+                    .await?;
+                let b = sqlx::query("DELETE FROM oidc_logins WHERE expires_at <= now()")
+                    .execute(self.pool())
+                    .await?;
+                Ok(a.rows_affected() + b.rows_affected())
+            })
+            .await?;
+        Ok(n + self.purge_device_requests().await?)
     }
 }
 
