@@ -1342,6 +1342,53 @@ up. `RelinkError` carries `status`, `code` (unknown codes from a newer
 server pass through as strings), `request_id` and `retry_after`. CI runs
 the 40 tests on Python 3.10 under mypy `--strict`.
 
+### The Go client
+
+`sdk/go/client.go` is the same client for Go 1.24 and later, on the
+standard library alone: `net/http` sends, `encoding/json`, `crypto/rand`
+(for version 4 UUID keys) and `math/rand/v2` (for jitter) do the rest.
+`Client` has one method per operation of the TypeScript client; each
+takes a `context.Context` first, the generated structs as bodies (an
+`Optional` left unset is left out of a PATCH, `Some[*T](nil)` is null)
+and returns them decoded. Query parameters are small structs whose zero
+values are left out; the few where zero means something, such as a QR
+code's border or `include_bots`, are `Optional`. Writes take
+`WithIdempotencyKey` and `WithIfMatch` as variadic options.
+
+Retries, idempotency keys, backoff with full jitter, imports without a
+key and never retried, and the codes given to error pages that are not
+the API's JSON are as in the other two clients. `Retry-After` is read by
+`ParseRetryAfter` with `http.ParseTime`, which accepts the three HTTP
+date formats. Each attempt runs under its own `context.WithTimeout`
+(`WithTimeout`, 30 s by default, 0 for none) below the caller's context:
+an attempt that times out is retried when that is safe, but once the
+caller's context is done the call returns its error at once, and the
+wait between attempts is a timer raced against `ctx.Done()`. A 2xx body
+is handed back with the attempt's cancel attached to its `Close`, so
+`JobOutput` can stream a large export without the deadline firing under
+it. The default `http.Client` answers a redirect with
+`http.ErrUseLastResponse`, so a 3xx comes back as an `*APIError` and the
+key goes nowhere else; `WithHTTPClient` replaces it.
+
+ETags are kept in a map keyed by a `weak.Pointer` to the returned value,
+with a `runtime.AddCleanup` that removes the entry once the value is
+garbage. A weak pointer, unlike an address, is never equal to one made
+for a later value at the same address, so no stale ETag can be found.
+`ETagOf` accepts the four mutable resources: `*Link`, `*Domain`,
+`*Template` and `*Webhook`. The `Iter*` methods return `iter.Seq2[T,
+error]`; a page is fetched only when the last one is used up, and an
+error is yielded once and ends the sequence.
+
+**Typed errors.** `*APIError` carries the status, the `ErrorCode` (unknown
+codes from a newer server pass through), message, request ID and
+`RetryAfter`. `ErrorCode` itself implements `error`, and
+`APIError.Is` compares codes, so `errors.Is(err,
+relink.ErrorCodeNotFound)` works through any wrapping, for every code
+the generator writes; a test reads the constants from `models.go` with
+`go/parser` and checks each one, so a code added to the OpenAPI document
+is covered without editing the test. CI runs gofmt, `go vet`, staticcheck
+and the 37 tests under `-race` on Go 1.24.
+
 ### Versions and schedules
 
 Every change to what a link does is kept as a numbered version, so a bad

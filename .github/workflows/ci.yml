@@ -184,13 +184,17 @@ jobs:
         with:
           go-version-file: sdk/go/go.mod
           cache: false
-      - name: Go models
+      # The client and the models, on net/http alone. staticcheck is pinned
+      # to the last release that builds with Go 1.24.
+      - name: Go client and models
         working-directory: sdk/go
         run: |
           unformatted=$(gofmt -l .)
           if [ -n "$unformatted" ]; then gofmt -d .; exit 1; fi
           go vet ./...
-          go test ./...
+          go install honnef.co/go/tools/cmd/staticcheck@2025.1.1
+          "$(go env GOPATH)/bin/staticcheck" ./...
+          go test -race ./...
       - uses: actions/setup-python@v5
         with:
           python-version: "3.10"
