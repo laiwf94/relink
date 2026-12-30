@@ -985,5 +985,6 @@ async fn maintain(app: Arc<App>, mut stop: watch::Receiver<bool>) {
         app.limiter.sweep(Instant::now()).await;
         app.api_limiter.sweep(Instant::now());
         app.auth.sweep(Instant::now());
+        app.metrics.housekeeping_runs.inc();
     }
 }

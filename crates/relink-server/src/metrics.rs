@@ -423,6 +423,8 @@ pub struct Metrics {
     pub schedules_applied: Counter,
     /// Scheduled link changes that could not be applied and were marked failed.
     pub schedules_failed: Counter,
+    /// Housekeeping passes finished (one a minute, the first at start).
+    pub housekeeping_runs: Counter,
     /// Monthly partitions of click_events created by the partition manager.
     pub partitions_created: Counter,
     /// Monthly partitions of click_events dropped for retention.
@@ -558,6 +560,7 @@ impl Default for Metrics {
             late_visitors: Counter::default(),
             schedules_applied: Counter::default(),
             schedules_failed: Counter::default(),
+            housekeeping_runs: Counter::default(),
             partitions_created: Counter::default(),
             partitions_dropped: Counter::default(),
             events_dropped: Counter::default(),
@@ -751,7 +754,7 @@ impl Metrics {
             .iter()
             .map(|k| (k.as_str(), self.quota_exceeded_count(*k))),
         );
-        let counters: [(&str, &str, u64); 86] = [
+        let counters: [(&str, &str, u64); 87] = [
             (
                 "relink_kv_writes_total",
                 "Link and domain records written to Workers KV.",
@@ -1021,6 +1024,11 @@ impl Metrics {
                 "relink_conversions_rejected_total",
                 "Conversions refused: malformed, a click id that is not valid, another workspace's link, no tracking or outside the window.",
                 self.conversions_rejected.get(),
+            ),
+            (
+                "relink_housekeeping_runs_total",
+                "Housekeeping passes finished: purges, partitions, rollups and reloads, once a minute.",
+                self.housekeeping_runs.get(),
             ),
             (
                 "relink_click_partitions_created_total",

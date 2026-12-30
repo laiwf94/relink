@@ -8,7 +8,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Harness, admin_url};
+use common::{Harness, admin_url, eventually, metric};
 use relink_server::auth::Role;
 use relink_server::device::GRANT_TYPE;
 use relink_server::oidc::IdClaims;
@@ -282,6 +282,17 @@ async fn a_program_signs_in_through_the_console_and_gets_a_key_once() {
 #[tokio::test]
 async fn denied_and_expired_requests_give_no_key() {
     let mut h = harness!();
+    // The server's housekeeping purges expired requests too, and its first
+    // pass starts with the server. Wait for it to finish, so that it cannot
+    // delete the requests this test ages before the test looks at them;
+    // the next pass is a minute away (#112).
+    assert!(
+        eventually(Duration::from_secs(30), || async {
+            metric(&h.metrics().await, "relink_housekeeping_runs_total") >= 1.0
+        })
+        .await,
+        "the first housekeeping pass did not finish"
+    );
     let ada = sign_in(&h, "ada").await;
 
     let req = start(&h, "client_id=relink-cli").await;

@@ -3121,6 +3121,9 @@ Each run is one transaction, in which the manager:
 
 `relink_click_partitions_created_total` and
 `relink_click_partitions_dropped_total` count the changes.
+`relink_housekeeping_runs_total` counts finished housekeeping passes (the
+first runs as the server starts, then one a minute). A test that ages rows
+the housekeeping would purge waits for the first pass before it does.
 
 An event holds no client address, for the same reason the aggregates do.
 `visitor` is the HMAC of the day's salt, the link and the fingerprint,
