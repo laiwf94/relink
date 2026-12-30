@@ -229,6 +229,85 @@ jobs:
           node --version
           npm test
 
+  # The contract cases in sdk/contract/cases.json through each SDK, on the
+  # oldest version of its language the SDK supports, against a relink
+  # server and Postgres. The command line runs the same cases in the test
+  # job (crates/relink-server/tests/contract.rs). The server is configured
+  # as the tests' harness is: a high API rate, since the runners poll
+  # import jobs (the SDKs' handling of 429 has its own tests), redirect
+  # chains followed through its own links only, and no DNS lookups leaving
+  # the machine.
+  sdk-contract:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      RELINK_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+      RELINK_ADDR: 127.0.0.1:8080
+      RELINK_ADMIN_ADDR: 127.0.0.1:9090
+      RELINK_PUBLIC_BASE_URL: http://127.0.0.1:8080
+      RELINK_COOKIE_SECURE: "false"
+      RELINK_API_RATE: "1000"
+      RELINK_API_BURST: "1000"
+      RELINK_JOB_POLL_MS: "50"
+      RELINK_CHAIN_FOLLOW: links
+      RELINK_DNS_SERVERS: 127.0.0.1:1
+      RELINK_CONTRACT_URL: http://127.0.0.1:8080
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: sdk/go/go.mod
+          cache: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20.3"
+      - name: Runners are formatted, vetted and typed
+        run: |
+          (cd sdk/contract/go && unformatted=$(gofmt -l .) && [ -z "$unformatted" ] || { gofmt -d .; exit 1; })
+          (cd sdk/contract/go && go vet ./... && go install honnef.co/go/tools/cmd/staticcheck@2025.1.1 \
+            && "$(go env GOPATH)/bin/staticcheck" ./...)
+          python -m pip install --quiet mypy==2.3.1
+          MYPYPATH=sdk/python mypy --strict sdk/contract/python_runner.py
+          node --check sdk/contract/typescript.mjs
+      - name: Start relink
+        run: |
+          cargo build -p relink-server --bin relink
+          export RELINK_COOKIE_KEY="$(openssl rand -hex 32)"
+          ./target/debug/relink migrate
+          key=$(./target/debug/relink create-key contract sdk-contract | sed -n 's/.*key=\(rlk_[0-9a-f]*\).*/\1/p')
+          echo "::add-mask::$key"
+          echo "RELINK_CONTRACT_KEY=$key" >> "$GITHUB_ENV"
+          nohup ./target/debug/relink serve > "$RUNNER_TEMP/relink.log" 2>&1 &
+          for _ in $(seq 1 60); do
+            curl -fsS "$RELINK_CONTRACT_URL/healthz" && exit 0
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/relink.log"
+          exit 1
+      - name: Build the TypeScript SDK
+        working-directory: sdk/typescript
+        run: npm run build
+      - name: Contract cases through the TypeScript, Python and Go SDKs
+        run: sdk/contract/run.sh
+      - name: Server log
+        if: always()
+        run: cat "$RUNNER_TEMP/relink.log" || true
+
   fuzz:
     runs-on: ubuntu-latest
     steps:

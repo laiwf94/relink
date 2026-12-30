@@ -1,0 +1,402 @@
+{
+  "version": 1,
+  "about": "One set of cases that every relink client runs against a live server: the TypeScript, Python and Go SDKs and the relink-cli command line. See README.md for the format.",
+  "matcher_checks": [
+    { "expected": { "a": 1 }, "actual": { "a": 1, "b": 2 }, "match": true },
+    { "expected": { "a": 1 }, "actual": { "a": 2 }, "match": false },
+    { "expected": { "a": 1 }, "actual": { "b": 1 }, "match": false },
+    { "expected": { "a": 1 }, "actual": { "a": 1.0 }, "match": true },
+    { "expected": { "a": 1 }, "actual": { "a": "1" }, "match": false },
+    { "expected": { "a": 1 }, "actual": { "a": true }, "match": false },
+    { "expected": { "a": true }, "actual": { "a": 1 }, "match": false },
+    { "expected": { "a": null }, "actual": {}, "match": true },
+    { "expected": { "a": null }, "actual": { "a": null }, "match": true },
+    { "expected": { "a": null }, "actual": { "a": 0 }, "match": false },
+    { "expected": { "a": { "b": "x" } }, "actual": { "a": { "b": "x", "c": [] } }, "match": true },
+    { "expected": { "a": { "b": "x" } }, "actual": { "a": "x" }, "match": false },
+    { "expected": [1, 2], "actual": [1, 2], "match": true },
+    { "expected": [1, 2], "actual": [2, 1], "match": false },
+    { "expected": [1], "actual": [1, 2], "match": false },
+    { "expected": [{ "a": 1 }], "actual": [{ "a": 1, "b": 0 }], "match": true },
+    { "expected": [], "actual": {}, "match": false },
+    { "expected": {}, "actual": [], "match": false },
+    { "expected": "x", "actual": null, "match": false },
+    { "expected": { "$includes": [{ "a": 2 }] }, "actual": [{ "a": 1 }, { "a": 2 }], "match": true },
+    { "expected": { "$includes": [{ "a": 3 }] }, "actual": [{ "a": 1 }, { "a": 2 }], "match": false },
+    { "expected": { "$includes": [] }, "actual": {}, "match": false },
+    { "expected": { "$excludes": [{ "a": 3 }] }, "actual": [{ "a": 1 }, { "a": 2 }], "match": true },
+    { "expected": { "$excludes": [{ "a": 1 }] }, "actual": [{ "a": 1 }, { "a": 2 }], "match": false }
+  ],
+  "cases": [
+    {
+      "name": "create a link and read it back",
+      "steps": [
+        {
+          "op": "create_link",
+          "args": {
+            "body": {
+              "url": "https://example.com/contract/a",
+              "alias": "ct-${run}-a",
+              "tags": ["a-spring", "${run}"],
+              "folder": "Contract/${run}"
+            }
+          },
+          "expect": {
+            "result": {
+              "code": "ct-${run}-a",
+              "domain": null,
+              "destinations": [{ "url": "https://example.com/contract/a" }],
+              "tags": ["a-spring", "${run}"],
+              "folder": "Contract/${run}",
+              "enabled": true,
+              "max_clicks": null,
+              "version": 1
+            }
+          }
+        },
+        {
+          "op": "get_link",
+          "args": { "code": "ct-${run}-a" },
+          "expect": {
+            "result": {
+              "code": "ct-${run}-a",
+              "destinations": [{ "url": "https://example.com/contract/a" }],
+              "version": 1
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "a link that does not exist is not_found",
+      "steps": [
+        {
+          "op": "get_link",
+          "args": { "code": "ct-${run}-missing" },
+          "expect": { "error": { "code": "not_found", "status": 404 } }
+        },
+        {
+          "op": "update_link",
+          "args": { "code": "ct-${run}-missing", "body": { "enabled": false } },
+          "expect": { "error": { "code": "not_found", "status": 404 } }
+        },
+        {
+          "op": "delete_link",
+          "args": { "code": "ct-${run}-missing" },
+          "expect": { "error": { "code": "not_found", "status": 404 } }
+        }
+      ]
+    },
+    {
+      "name": "an alias already taken is refused",
+      "steps": [
+        {
+          "op": "create_link",
+          "args": { "body": { "url": "https://example.com/contract/dup", "alias": "ct-${run}-dup" } }
+        },
+        {
+          "op": "create_link",
+          "args": { "body": { "url": "https://example.com/contract/other", "alias": "ct-${run}-dup" } },
+          "expect": { "error": { "code": "already_exists", "status": 409 } }
+        },
+        {
+          "op": "get_link",
+          "args": { "code": "ct-${run}-dup" },
+          "expect": { "result": { "destinations": [{ "url": "https://example.com/contract/dup" }] } }
+        }
+      ]
+    },
+    {
+      "name": "a destination that is not a public http URL is refused",
+      "steps": [
+        {
+          "op": "create_link",
+          "args": { "body": { "url": "ftp://example.com/file", "alias": "ct-${run}-ftp" } },
+          "expect": { "error": { "code": "invalid_argument", "status": 400 } }
+        },
+        {
+          "op": "get_link",
+          "args": { "code": "ct-${run}-ftp" },
+          "expect": { "error": { "code": "not_found", "status": 404 } }
+        }
+      ]
+    },
+    {
+      "name": "a change and a deletion hold to If-Match",
+      "steps": [
+        {
+          "op": "create_link",
+          "args": { "body": { "url": "https://example.com/contract/etag", "alias": "ct-${run}-etag" } }
+        },
+        { "op": "get_link", "args": { "code": "ct-${run}-etag" }, "save": "v1" },
+        {
+          "op": "update_link",
+          "args": {
+            "code": "ct-${run}-etag",
+            "body": { "url": "https://example.com/contract/etag2", "enabled": false },
+            "if_match": "${etag:v1}"
+          },
+          "expect": {
+            "result": {
+              "destinations": [{ "url": "https://example.com/contract/etag2" }],
+              "enabled": false,
+              "version": 2
+            }
+          }
+        },
+        {
+          "op": "update_link",
+          "args": { "code": "ct-${run}-etag", "body": { "enabled": true }, "if_match": "${etag:v1}" },
+          "expect": { "error": { "code": "precondition_failed", "status": 412 } }
+        },
+        {
+          "op": "delete_link",
+          "args": { "code": "ct-${run}-etag", "if_match": "${etag:v1}" },
+          "expect": { "error": { "code": "precondition_failed", "status": 412 } }
+        },
+        {
+          "op": "get_link",
+          "args": { "code": "ct-${run}-etag" },
+          "save": "v2",
+          "expect": { "result": { "enabled": false, "version": 2 } }
+        },
+        { "op": "delete_link", "args": { "code": "ct-${run}-etag", "if_match": "${etag:v2}" } },
+        {
+          "op": "get_link",
+          "args": { "code": "ct-${run}-etag" },
+          "expect": { "error": { "code": "not_found", "status": 404 } }
+        }
+      ]
+    },
+    {
+      "name": "a change sets a click limit (a new version) and sets and clears tags and folder (which are not versioned)",
+      "steps": [
+        {
+          "op": "create_link",
+          "args": {
+            "body": {
+              "url": "https://example.com/contract/patch",
+              "alias": "ct-${run}-patch",
+              "tags": ["old"],
+              "folder": "Before"
+            }
+          }
+        },
+        {
+          "op": "update_link",
+          "args": { "code": "ct-${run}-patch", "body": { "tags": ["a-new", "${run}-p"], "max_clicks": 5 } },
+          "expect": { "result": { "tags": ["a-new", "${run}-p"], "folder": "Before", "max_clicks": 5, "version": 2 } }
+        },
+        {
+          "op": "update_link",
+          "args": { "code": "ct-${run}-patch", "body": { "tags": [], "folder": null } },
+          "expect": { "result": { "tags": [], "folder": null, "max_clicks": 5, "version": 2 } }
+        }
+      ]
+    },
+    {
+      "name": "a write repeated with its idempotency key is applied once",
+      "steps": [
+        {
+          "op": "create_link",
+          "args": { "body": { "url": "https://example.com/contract/idem", "tags": ["${run}-idem"] }, "idempotency_key": "ct-${run}-idem" },
+          "save": "first"
+        },
+        {
+          "op": "create_link",
+          "args": { "body": { "url": "https://example.com/contract/idem", "tags": ["${run}-idem"] }, "idempotency_key": "ct-${run}-idem" },
+          "expect": { "result": { "code": "${first.code}", "version": 1 } }
+        },
+        {
+          "op": "list_links",
+          "args": { "tag": "${run}-idem" },
+          "expect": { "result": [{ "code": "${first.code}" }] }
+        },
+        {
+          "op": "create_link",
+          "args": { "body": { "url": "https://example.com/contract/different", "tags": ["${run}-idem"] }, "idempotency_key": "ct-${run}-idem" },
+          "expect": { "error": { "code": "idempotency_key_reused", "status": 422 } }
+        }
+      ]
+    },
+    {
+      "name": "lists filter by tag, folder and text, newest first, across every page",
+      "steps": [
+        { "op": "create_link", "args": { "body": { "url": "https://example.com/contract/l1", "alias": "ct-${run}-l1", "tags": ["${run}-list"] } } },
+        { "op": "create_link", "args": { "body": { "url": "https://example.com/contract/l2", "alias": "ct-${run}-l2", "tags": ["${run}-list"], "folder": "Shelf/${run}" } } },
+        { "op": "create_link", "args": { "body": { "url": "https://example.com/contract/l3", "alias": "ct-${run}-l3", "tags": ["${run}-list", "${run}-odd"] } } },
+        {
+          "op": "list_links",
+          "args": { "tag": "${run}-list", "limit": 2 },
+          "expect": { "result": [{ "code": "ct-${run}-l3" }, { "code": "ct-${run}-l2" }, { "code": "ct-${run}-l1" }] }
+        },
+        {
+          "op": "list_links",
+          "args": { "tag": "${run}-odd" },
+          "expect": { "result": [{ "code": "ct-${run}-l3", "tags": ["${run}-list", "${run}-odd"] }] }
+        },
+        {
+          "op": "list_links",
+          "args": { "folder": "Shelf/${run}" },
+          "expect": { "result": [{ "code": "ct-${run}-l2" }] }
+        },
+        {
+          "op": "list_links",
+          "args": { "q": "ct-${run}-l", "limit": 1 },
+          "expect": { "result": [{ "code": "ct-${run}-l3" }, { "code": "ct-${run}-l2" }, { "code": "ct-${run}-l1" }] }
+        },
+        {
+          "op": "list_links",
+          "args": { "tag": "${run}-none" },
+          "expect": { "result": [] }
+        }
+      ]
+    },
+    {
+      "name": "stats for a link with no clicks",
+      "steps": [
+        { "op": "create_link", "args": { "body": { "url": "https://example.com/contract/stats", "alias": "ct-${run}-stats" } } },
+        {
+          "op": "link_stats",
+          "args": { "code": "ct-${run}-stats", "from": "2027-01-01", "to": "2027-01-03" },
+          "expect": {
+            "result": {
+              "code": "ct-${run}-stats",
+              "from": "2027-01-01",
+              "to": "2027-01-03",
+              "total_clicks": 0,
+              "countries": [],
+              "devices": [],
+              "referrers": []
+            }
+          }
+        },
+        {
+          "op": "link_stats",
+          "args": { "code": "ct-${run}-stats", "from": "2027-01-03", "to": "2027-01-01" },
+          "expect": { "error": { "code": "invalid_argument", "status": 400 } }
+        },
+        {
+          "op": "link_stats",
+          "args": { "code": "ct-${run}-nostats" },
+          "expect": { "error": { "code": "not_found", "status": 404 } }
+        }
+      ]
+    },
+    {
+      "name": "an import takes the good rows and lists the bad ones",
+      "steps": [
+        {
+          "op": "import",
+          "args": {
+            "format": "csv",
+            "content": "url,code,tags\nhttps://example.com/contract/i1,ct-${run}-i1,${run}-imp\nnot a url,ct-${run}-i2,${run}-imp\nhttps://example.com/contract/i3,ct-${run}-i3,${run}-imp\n"
+          },
+          "expect": {
+            "result": {
+              "kind": "import",
+              "format": "csv",
+              "state": "succeeded",
+              "total": 3,
+              "processed": 3,
+              "succeeded": 2,
+              "failed": 1,
+              "errors": [{ "row": 2, "code": "invalid_argument" }]
+            }
+          }
+        },
+        {
+          "op": "list_links",
+          "args": { "tag": "${run}-imp" },
+          "expect": {
+            "result": [
+              { "code": "ct-${run}-i3", "destinations": [{ "url": "https://example.com/contract/i3" }] },
+              { "code": "ct-${run}-i1", "destinations": [{ "url": "https://example.com/contract/i1" }] }
+            ]
+          }
+        },
+        {
+          "op": "import",
+          "args": {
+            "format": "ndjson",
+            "content": "{\"url\":\"https://example.com/contract/n1\",\"alias\":\"ct-${run}-n1\",\"tags\":[\"${run}-nd\"]}\n{\"url\":\"https://example.com/contract/n2\",\"alias\":\"ct-${run}-i1\",\"tags\":[\"${run}-nd\"]}\n"
+          },
+          "expect": {
+            "result": {
+              "kind": "import",
+              "format": "ndjson",
+              "state": "succeeded",
+              "succeeded": 1,
+              "failed": 1,
+              "errors": [{ "row": 2, "code": "already_exists" }]
+            }
+          }
+        },
+        {
+          "op": "list_links",
+          "args": { "tag": "${run}-nd" },
+          "expect": { "result": [{ "code": "ct-${run}-n1" }] }
+        }
+      ]
+    },
+    {
+      "name": "a custom domain is added unverified, listed and removed under If-Match",
+      "steps": [
+        {
+          "op": "create_domain",
+          "args": { "hostname": "ct-${run}.example.com" },
+          "expect": {
+            "result": {
+              "hostname": "ct-${run}.example.com",
+              "verified": false,
+              "verified_at": null,
+              "verification": { "type": "TXT", "name": "_relink-challenge.ct-${run}.example.com" }
+            }
+          }
+        },
+        {
+          "op": "create_domain",
+          "args": { "hostname": "CT-${run}.Example.com" },
+          "expect": { "error": { "code": "already_exists", "status": 409 } }
+        },
+        {
+          "op": "create_domain",
+          "args": { "hostname": "localhost" },
+          "expect": { "error": { "code": "invalid_argument", "status": 400 } }
+        },
+        {
+          "op": "list_domains",
+          "args": {},
+          "expect": { "result": { "$includes": [{ "hostname": "ct-${run}.example.com", "verified": false }] } }
+        },
+        { "op": "get_domain", "args": { "hostname": "ct-${run}.example.com" }, "save": "d" },
+        {
+          "op": "delete_domain",
+          "args": { "hostname": "ct-${run}.example.com", "if_match": "\"0\"" },
+          "expect": { "error": { "code": "precondition_failed", "status": 412 } }
+        },
+        { "op": "delete_domain", "args": { "hostname": "ct-${run}.example.com", "if_match": "${etag:d}" } },
+        {
+          "op": "get_domain",
+          "args": { "hostname": "ct-${run}.example.com" },
+          "expect": { "error": { "code": "not_found", "status": 404 } }
+        },
+        {
+          "op": "list_domains",
+          "args": {},
+          "expect": { "result": { "$excludes": [{ "hostname": "ct-${run}.example.com" }] } }
+        }
+      ]
+    },
+    {
+      "name": "everything this run made is listed by its tag",
+      "steps": [
+        {
+          "op": "list_links",
+          "args": { "tag": "${run}" },
+          "expect": { "result": [{ "code": "ct-${run}-a", "folder": "Contract/${run}" }] }
+        }
+      ]
+    }
+  ]
+}

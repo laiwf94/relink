@@ -1525,6 +1525,48 @@ uses the stored key for links (a stale `--if-match` refused with 412),
 paging, stats, an import with a bad row, domains, a narrower sign-in that
 cannot write, and a key from the environment.
 
+### One contract for every client
+
+Each SDK and the command line has unit tests of its own transport, but
+nothing in those says the four agree with the server, or with each other.
+`sdk/contract/cases.json` does: twelve cases, each a few steps naming an
+operation (`create_link`, `update_link`, `list_links`, `import`,
+`delete_domain`, ...), its arguments, and either the API error code and
+status it must fail with or a pattern its result must match. Every client
+has a small runner that maps the operations onto its own API and compares
+the answer as JSON: TypeScript (`typescript.mjs`, on the built bundle),
+Python (`python_runner.py`, under mypy `--strict`), Go (`go/`, its own
+module on the SDK's) and the command line
+(`crates/relink-server/tests/contract.rs`, through `relink_cli::run`).
+CI's `sdk-contract` job starts a server on Postgres, makes a key with
+`relink create-key` and runs the three SDKs on the oldest Node, Python and
+Go they support; the command line's runs in the test job.
+
+The cases cover what a client adds to raw HTTP: errors by code and status
+(`not_found`, `already_exists`, `invalid_argument`,
+`precondition_failed`, `idempotency_key_reused`), the ETag kept from a
+read and sent back as `If-Match` (a stale one refused, a fresh one
+accepted, on links and domains), an idempotency key that gives back the
+first link, cursor iteration to the end with a small page size, list
+filters, stats, CSV and NDJSON imports with failed rows, and domains.
+
+Matching is deliberately loose in one way and strict in another. An
+expected object names only the fields it cares about, so a server adding
+a field breaks nothing, and `$includes` and `$excludes` test lists that
+other runs share (domains). But lists are compared whole and in order,
+numbers never equal booleans (Python's `True == 1` is guarded), and
+`null` must be null or absent. The same 24 `matcher_checks` run in each
+runner before any case, so four implementations of the rules cannot drift
+apart unnoticed. A run puts a random token in every code, tag and
+hostname it makes, so runs can share a server, a workspace and a key.
+
+The command line can only send what it has flags for, so case bodies are
+limited to those fields; its runner rejects anything else rather than
+skip it. It shows ETags only in its table view, so its runner reads them
+there. The runners poll an import every 200 ms, so CI's server runs with
+the test harness's API rate (1,000 a second); the SDKs' handling of 429
+is covered by their own tests.
+
 ### Versions and schedules
 
 Every change to what a link does is kept as a numbered version, so a bad
