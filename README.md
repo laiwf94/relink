@@ -566,13 +566,14 @@ created as many links this hour as it may), `resource_exhausted` 429,
 | TypeScript client | `sdk/typescript`: built with no runtime dependencies, its JavaScript under 15 KB (`npm run size`), and tested on Node 20.3 and 22 against the built bundle. Each request is checked: method, path, query, headers and body. Retries on 429, 503 and `idempotency_in_progress` wait as `Retry-After` says (seconds or an HTTP date), or back off with jitter when it says nothing. A `Retry-After` longer than the limit is thrown rather than waited out. Every write gets a fresh idempotency key that is kept across its retries, and imports get none and are not retried. ETags reach `If-Match`, iterators follow cursors, and errors keep their code, request ID and `Retry-After`. Cancellation and per-attempt time limits are tested too, and so are retries against a real HTTP server with the platform's fetch. |
 | Python client | `sdk/python`: the standard library alone, Python 3.10 and later, mypy `--strict` clean. The same cases as the TypeScript client, over the generated dataclasses: each request's method, path, query, headers and body; retries on 429, 503 and `idempotency_in_progress` that wait as `Retry-After` says (seconds or any of the three HTTP date formats) or back off with jitter; a wait over the limit raised rather than taken; one idempotency key per write across its retries, none on imports, which are never retried; failed connections retried only when safe; ETags for `if_match`, forgotten with their object; generators that fetch the next page only when needed; errors that keep their code, request ID and `Retry-After`, and answers that are not their model refused. Against a real HTTP server: a retried 429 with the same key and body, per-attempt time limits, a refused connection, and a redirect that is not followed, so the key is not sent elsewhere. |
 | Go client | `sdk/go`: `net/http` alone, Go 1.24 and later, `go vet` and staticcheck clean, tested under the race detector against `httptest` servers. Each request's method, path, query, headers and body; retries on 429, 503 and `idempotency_in_progress` that wait as `Retry-After` says (seconds or any of the three HTTP date formats) or back off with jitter; a wait over the limit returned rather than taken; one idempotency key per write across its retries, none on imports, which are streamed and never retried; failed connections and timed-out attempts retried only when safe; a cancelled context that stops the request or the wait at once; ETags for `WithIfMatch`, forgotten once their value is garbage; `iter.Seq2` iterators that fetch the next page only when needed and stop at the first error; `errors.Is` matching every error code the OpenAPI document names, and answers that are not their model refused; a redirect that is not followed, so the key is not sent elsewhere. |
+| Command line | `relink-cli` against a scripted HTTP server: each command's method, path, query, headers and body, its table and JSON output, retries with one idempotency key, imports unkeyed and unretried, the stored key sent only to its own server, a credentials file only its owner can read, every usage mistake named, and bash completion run in bash. Against a real server and Postgres: device sign-in approved on the console page, then links with a stale `--if-match` refused, paging with `--all`, stats, an import whose bad row fails `--wait`, domains, and a narrower sign-in that cannot write. |
 | SDK models | The generated TypeScript, Python and Go models must be what the OpenAPI document generates, and pass `tsc --strict`, mypy `--strict`, gofmt and `go vet`. In Python and Go a link as the server writes it (with nested targeting rules and a property a newer server added) decodes and encodes back to the same JSON, an error body decodes to its code, and a PATCH body leaves out what was not set and writes null for what was set to null; values of the wrong type, unknown enum values and missing required properties are refused with where they were found. |
 | Parsers | cargo-fuzz targets for URLs, aliases, request headers and proxy lists, `Host` headers and hostnames, request bodies, edge click batches, KV records, cursors, change notifications, blocklist feeds, and lookalike skeletons, edit distances, brand lists and host scores. |
 
 ```console
 $ docker run -d -e POSTGRES_PASSWORD=postgres -p 5439:5432 postgres:16-alpine
 $ export RELINK_TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5439/postgres
-$ cargo test                         # 989 tests; database tests skip if the variable is unset
+$ cargo test                         # 1037 tests; database tests skip if the variable is unset
 $ cargo llvm-cov --summary-only      # CI requires 90% of lines
 $ cargo xtask openapi-gen --check    # the SDKs' generated models are current
 $ (cd sdk/typescript && npm run build && npm run size && npm test)   # the TypeScript client
@@ -620,7 +621,7 @@ between runs on a busy machine.
 
 ## Crates
 
-The workspace has four crates and `xtask`, plus the SDKs, fuzz targets and example scripts:
+The workspace has five crates and `xtask`, plus the SDKs, fuzz targets and example scripts:
 
 | Path | What it is |
 |---|---|
@@ -628,6 +629,7 @@ The workspace has four crates and `xtask`, plus the SDKs, fuzz targets and examp
 | `crates/relink-server/` | The origin: management API, Postgres, the in-memory redirect path, click analytics, health checks, and publishing link records to KV. Holds `src/`, `migrations/`, `tests/` and `benches/`. |
 | `crates/relink-edge/` | A Cloudflare Worker (workers-rs) that answers redirects from KV with the same rules and sends everything else to the origin. `src/logic.rs` is tested natively, `src/worker.rs` is the wasm glue, next to `wrangler.toml`. |
 | `crates/relink-console/` | The web console the origin serves at `/console`: askama templates checked at compile time, plain HTML forms with no script, and the console's cookies and CSRF checks, written against a `Backend` trait that `relink-server` implements. |
+| `crates/relink-cli/` | The `relink-cli` command line: device sign-in, links, domains, imports and stats over API v2, as tables or JSON, with bash, zsh and fish completions. |
 | `xtask/` | Repository tasks: `cargo xtask openapi-gen` writes the SDKs' typed models from the OpenAPI document, and `--check` fails if the committed ones differ. |
 | `sdk/` | The TypeScript, Python and Go SDKs; `models.ts`, `models.py` and `models.go` are generated. |
 | `fuzz/` | cargo-fuzz targets. |

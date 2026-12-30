@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/relink-core", "crates/relink-server", "crates/relink-edge", "crates/relink-console", "xtask"]
-default-members = ["crates/relink-core", "crates/relink-server", "crates/relink-edge", "crates/relink-console", "xtask"]
+members = ["crates/relink-core", "crates/relink-server", "crates/relink-edge", "crates/relink-console", "crates/relink-cli", "xtask"]
+default-members = ["crates/relink-core", "crates/relink-server", "crates/relink-edge", "crates/relink-console", "crates/relink-cli", "xtask"]
 
 [workspace.package]
 edition = "2024"

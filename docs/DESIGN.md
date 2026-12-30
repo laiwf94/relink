@@ -11,7 +11,7 @@ click.
 
 Out of scope for now: storage other than Postgres.
 
-## Four crates, and why the split is where it is
+## Five crates, and why the split is where it is
 
 `relink-core` holds everything that decides what a redirect does: alias and
 URL validation, expiry, the geo rule, health-aware destination choice, A/B
@@ -41,6 +41,9 @@ against two traits, `Kv` and `Origin`, so it runs and is tested natively;
 `relink-console` renders the web console the origin mounts at `/console`
 and is written the same way, against a `Backend` trait that `relink-server`
 implements (see "The console" below).
+`relink-cli` is the command line (see "The command line" below): a client
+of the public API v2 like the SDKs, sharing no code with the server, so it
+can only do what any API caller can.
 
 ## Data model
 
@@ -1445,6 +1448,82 @@ the generator writes; a test reads the constants from `models.go` with
 `go/parser` and checks each one, so a code added to the OpenAPI document
 is covered without editing the test. CI runs gofmt, `go vet`, staticcheck
 and the 37 tests under `-race` on Go 1.24.
+
+### The command line
+
+`crates/relink-cli` builds `relink-cli`, which signs in with the device
+flow and then manages links, domains, imports and stats over API v2. It is
+a library (`relink_cli::run`, the whole program with its arguments,
+environment and output passed in) and a ten-line `main` that runs it on a
+single-threaded tokio runtime, so tests drive the real program in-process.
+
+**Sign-in.** `relink-cli login --server URL` starts a device sign-in as
+`relink-cli` (with `--scope` repeated to ask for less than the role
+grants), prints `verification_uri_complete` and the user code, and polls
+`/v1/auth/device/token` no sooner than `interval`, taking the longer
+interval a `slow_down` names, waiting out a 429 or 503 and a dropped
+connection, and stopping at `access_denied`, `expired_token` or the
+request's expiry. The key it gets is written with the server, member,
+workspace, scopes and expiry to `credentials.json` in `$RELINK_CONFIG_DIR`,
+else `$XDG_CONFIG_HOME/relink`, else `~/.config/relink`: created with mode
+0600 under a temporary name and renamed into place, so it is never
+readable by others or half-written. `logout` deletes the file and says
+that the key itself lives until it expires or is revoked on the console's
+API keys page, since the API has no way for a key to revoke itself.
+`whoami` reads the file; no output ever contains the key.
+
+**Which key goes where.** `RELINK_API_KEY` wins over the stored key, and
+`--server`, then `RELINK_SERVER`, then the stored server picks the server.
+The stored key is sent only to the server it came from: naming another
+server without `RELINK_API_KEY` is an error, not a request carrying the
+key somewhere new. `--workspace` (or `RELINK_WORKSPACE`) becomes
+`Relink-Workspace`.
+
+**Requests** follow the SDKs' rules (see "The TypeScript client"): a 429,
+503 or `idempotency_in_progress` is retried up to 3 times, waiting as
+`Retry-After` says (seconds or an HTTP date) or with full-jitter backoff
+from 250 ms, and a `Retry-After` over 30 s is reported rather than waited
+out; a failed connection is retried only for a read or a keyed write;
+every write sends a fresh idempotency key kept across its retries (or
+`--idempotency-key`); an import sends none and is never retried; redirects
+are not followed; each attempt has 30 s. `--if-match` sends `If-Match` on
+changes and deletions, and the table view of a link or domain prints its
+`etag` to use there. A path segment from the command line (a code, a
+hostname) is percent-encoded, so `a/b` cannot reach another route.
+
+**Commands.** `links list|get|create|update|delete`, `domains
+list|get|add|verify|delete`, `imports create FILE` (CSV or NDJSON by
+extension or `--format`, `-` for standard input) and `imports get ID`,
+`stats CODE`, and `completions bash|zsh|fish`. `links list --all`
+follows `next_cursor` to the end. `imports ... --wait` polls the job
+every half second, backing off to five, then fetches it once more for the
+failed rows, and exits 1 unless it succeeded with none. Output is a table
+(`field  value` for one record) or, with `--output json`, the API's JSON
+as the server sent it; `links list --all` joins the pages into one
+`{"links", "next_cursor": null}`, and a delete prints `{"deleted"}`.
+Errors go to standard error with the API's code, status and request ID;
+the exit status is 0, 1 for a failure, 2 for a usage error.
+
+**One table for parsing, help and completion.** Commands and flags are
+declared once in `src/spec.rs`. The parser (`src/args.rs`) accepts flags
+before or after arguments, `--flag=value`, repeated flags only where
+declared, choices only from the declared set, and `--` to end flags; help
+text and the bash, zsh and fish completion scripts are generated from the
+same table, so nothing can be added to one and missed by the others. The
+bash script is tested by running its completion function in bash.
+
+No argument-parsing or completion crate is used: the table, the parser and
+the three generators are about 800 lines with comments before their tests, smaller than
+`clap` with its derive macros, and every dependency the CLI has (`reqwest`,
+`tokio`, `serde_json`, `url`, `chrono`, `getrandom`) is already in the
+tree through `relink-server`, so it adds no crate to `Cargo.lock`.
+
+`src/tests.rs` runs every command against a scripted HTTP server and
+checks what it sent and printed; `crates/relink-server/tests/cli.rs` signs
+in against a real server, approving the code on the console page, then
+uses the stored key for links (a stale `--if-match` refused with 412),
+paging, stats, an import with a bad row, domains, a narrower sign-in that
+cannot write, and a key from the environment.
 
 ### Versions and schedules
 

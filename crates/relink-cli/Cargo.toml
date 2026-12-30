@@ -1,0 +1,29 @@
+[package]
+name = "relink-cli"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The relink command line: device sign-in, links, domains, imports and stats over API v2."
+publish = false
+
+[lib]
+name = "relink_cli"
+
+[[bin]]
+name = "relink-cli"
+path = "src/main.rs"
+
+# Every dependency is already in the workspace's tree through
+# relink-server, so the command line adds no new crates (docs/DESIGN.md,
+# "The command line").
+[dependencies]
+chrono = { workspace = true, features = ["std", "clock"] }
+getrandom = "=0.4.3"
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls"] }
+serde_json = { workspace = true }
+tokio = { version = "=1.53.3", features = ["rt", "time"] }
+url = { workspace = true }
+
+[dev-dependencies]
+tokio = { version = "=1.53.3", features = ["rt", "time", "macros", "net", "io-util", "sync"] }
