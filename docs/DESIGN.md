@@ -1567,6 +1567,52 @@ there. The runners poll an import every 200 ms, so CI's server runs with
 the test harness's API rate (1,000 a second); the SDKs' handling of 429
 is covered by their own tests.
 
+### API v2 and its clients, start to finish
+
+`crates/relink-server/tests/clients_walk.rs` runs a team from the command
+line over API v2, on two instances sharing one database, with Grace
+signed in to the console through an OpenID Connect provider the test runs.
+The command line is the real program, `relink_cli::run`, with its own
+configuration directory.
+
+- `relink-cli login` against instance A prints the console page and the
+  code; Grace opens it on instance B, sees `relink-cli` asking with that
+  code and the team's workspace chosen, and approves. The command line's
+  next poll gets a key for the team, stores it and never prints it.
+- It adds the team's domain and prints the TXT record to publish; once
+  the record is in DNS, `domains verify` proves it. It creates a link on
+  the domain, and `links get` shows the link's ETag.
+- Grace changes the link's destination in the console on B. The ETag the
+  command line holds is now stale, so its `links update --if-match` is
+  refused with 412 and the console's change stands; read again, the new
+  ETag lets its change through.
+- A program with the same key creates a link with an `Idempotency-Key` on
+  A and retries on B: the retry is answered from storage with
+  `Idempotent-Replayed: true`, the same body and ETag, and one link
+  exists; the same key with another body is 422 `idempotency_key_reused`,
+  and `If-None-Match` with the ETag is 304.
+- On B, v1's answer for the link carries `Deprecation`, `Sunset` and a
+  `Link` to `/v2/links/launch`, with the same body as v2's, which carries
+  none of them, and neither does a redirect.
+- An NDJSON import with a bad middle line: `imports create --wait` waits
+  for the job, names line 2 and exits 1; the other two links are there.
+- Five visits to the link on its domain, at both instances, go where the
+  console sent them; `stats` prints exactly what `/v2/links/{code}/stats`
+  answers.
+- The audit chain holds the key's creation by Grace's session, then every
+  change in order, each by the command line's key except the console's
+  edit, and `relink audit-verify` checks it.
+- `logout` deletes the stored key, which keeps working, as it says.
+  Revoked on A's console, it is refused at once there, where the command
+  line sends it; other instances follow within their key cache's 30 s.
+
+The walk takes about 7 s, 5 of them the command line waiting out the
+device flow's poll interval. `examples/demo.sh` step 14 does the same with
+the release binary: Ada approves its code on the console, it changes a
+link under an ETag (and is refused with a stale one), imports a CSV with
+a bad row and reads stats, and curl shows a retried create replayed and
+v1's deprecation headers.
+
 ### Versions and schedules
 
 Every change to what a link does is kept as a numbered version, so a bad

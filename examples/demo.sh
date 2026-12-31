@@ -26,7 +26,11 @@
 # without a lookup, then the web console: Ada signs in through a one-person
 # OpenID Connect provider (examples/demo-idp.py), creates a link with its
 # form, watches the dashboard draw its clicks, makes an API key that works
-# at once and reads her audit log, then stops Postgres to show redirects
+# at once and reads her audit log, then API v2 and the command line:
+# relink-cli signs in with the device flow, approved on the console's page,
+# creates, changes and imports links with ETags, reads their stats, a
+# create retried with its idempotency key is made once, and v1 says when it
+# ends, then stops Postgres to show redirects
 # still being served from memory while writes fail cleanly, and finally
 # restarts Postgres to show recovery. The Worker itself runs in examples/edge-local.sh; restores
 # to a chosen second in examples/pitr/check-restore.sh.
@@ -62,6 +66,8 @@ DNS_PID=""
 FEED_PID=""
 IDP_PID=""
 JAR="$(mktemp -t relink-demo-console.XXXXXX)"
+CLI_DIR="$(mktemp -d -t relink-demo-cli.XXXXXX)"
+CLI="$ROOT/target/release/relink-cli"
 FEED_DIR="$(mktemp -d -t relink-demo-feed.XXXXXX)"
 
 export RELINK_DATABASE_URL="postgres://postgres:demo@127.0.0.1:$PG_PORT/postgres"
@@ -109,7 +115,7 @@ cleanup() {
   [ -n "$FEED_PID" ] && kill "$FEED_PID" 2>/dev/null || true
   [ -n "$IDP_PID" ] && kill "$IDP_PID" 2>/dev/null && wait "$IDP_PID" 2>/dev/null || true
   rm -f "$JAR"
-  rm -rf "$FEED_DIR"
+  rm -rf "$FEED_DIR" "$CLI_DIR"
   docker rm -f "$PG_NAME" >/dev/null 2>&1 || true
   echo "(server log: $LOG)"
 }
@@ -173,7 +179,7 @@ IDP_PID=$!
 docker rm -f "$PG_NAME" >/dev/null 2>&1 || true
 docker run -d --name "$PG_NAME" -e POSTGRES_PASSWORD=demo -p "127.0.0.1:$PG_PORT:5432" postgres:16-alpine >/dev/null
 for _ in $(seq 1 60); do docker exec "$PG_NAME" pg_isready -U postgres >/dev/null 2>&1 && break; sleep 0.5; done
-(cd "$ROOT" && cargo build --release --quiet -p relink-server)
+(cd "$ROOT" && cargo build --release --quiet -p relink-server -p relink-cli)
 "$BIN" migrate
 KEY=$("$BIN" create-key alice demo | sed -n 's/.*key=\(rlk_[0-9a-f]*\).*/\1/p')
 echo "   API key for alice: ${KEY:0:12}..."
@@ -588,7 +594,54 @@ echo "   audit log: $(console "$URL/console/audit" | sed -n 's/.*<code>\([a-z]*\
 echo "   sign out -> $(console -o /dev/null -w '%{http_code} %{redirect_url}' "$URL/console/signout" --data-urlencode "csrf=$CSRF")," \
   "then /console/links -> $(console -o /dev/null -w '%{http_code}' "$URL/console/links")"
 
-echo "== 14. Stop Postgres"
+echo "== 14. API v2, its SDKs and the command line"
+# relink-cli signs in with the device flow: it prints a code, Ada approves
+# it on the console page it names, and its next poll gets a key, stored in
+# a private configuration directory.
+export RELINK_CONFIG_DIR="$CLI_DIR"
+console -L -o /dev/null "$URL/v1/auth/login?return_to=/console/device"
+"$CLI" login --server "$URL" >"$CLI_DIR/login.out" 2>"$CLI_DIR/login.err" &
+LOGIN_PID=$!
+for _ in $(seq 1 100); do grep -q 'shows the code' "$CLI_DIR/login.err" && break; sleep 0.1; done
+CODE=$(sed -n 's/.*shows the code \([A-Z-]*\)\..*/\1/p' "$CLI_DIR/login.err")
+DEVICE=$(console "$URL/console/device?code=$CODE")
+echo "   relink-cli login shows $CODE; /console/device asks: $(echo "$DEVICE" |
+  sed -n 's/.*<p><strong>\([^<]*\)<\/strong> is asking to sign in as you.*/\1 is asking to sign in as you/p')"
+WS=$(echo "$DEVICE" | sed -n 's/.*<option value="\([0-9]*\)" selected>.*/\1/p')
+echo "   Approve -> HTTP $(console -o /dev/null -w '%{http_code}' "$URL/console/device" \
+  --data-urlencode "csrf=$(echo "$DEVICE" | csrf_of)" -d "code=$CODE" -d "workspace=$WS" -d decision=approve)"
+wait "$LOGIN_PID"
+echo "   $(sed 's/ (scopes.*//' "$CLI_DIR/login.out")"
+"$CLI" links create https://example.com/cli --code ada-cli --tag cli >/dev/null
+ETAG=$("$CLI" links get ada-cli | sed -n 's/^etag *//p')
+echo "   links create ada-cli; links get shows etag $ETAG"
+"$CLI" links update ada-cli --url https://example.com/cli/v2 --if-match "$ETAG" >/dev/null
+echo "   links update --if-match $ETAG -> version $("$CLI" links get ada-cli --json | field "['version']")"
+echo "   the same again (stale) -> $("$CLI" links update ada-cli --enable --if-match "$ETAG" 2>&1 >/dev/null | sed 's/, request .*/)/')"
+printf 'url,code,tags\nhttps://example.com/cli/1,ada-cli-1,cli\nnot a url,ada-cli-2,cli\n' >"$CLI_DIR/links.csv"
+echo "   imports create links.csv --wait: $("$CLI" imports create "$CLI_DIR/links.csv" --wait |
+  sed -n 's/^\(succeeded\|failed\) *\([0-9]*\)$/\2 \1/p' | paste -sd, - | sed 's/,/, /'), the bad row named"
+"$CLI" links list --tag cli | sed 's/^/     /'
+for i in 1 2 3; do follow ada-cli -H "X-Forwarded-For: 198.51.100.3$i" >/dev/null; done
+for _ in $(seq 1 40); do [ "$("$CLI" stats ada-cli --json | field "['total_clicks']")" = 3 ] && break; sleep 0.25; done
+echo "   stats ada-cli -> $("$CLI" stats ada-cli | head -n 1)"
+echo "   (the same calls through the TypeScript, Python and Go SDKs: sdk/contract/run.sh)"
+CLI_KEY=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["api_key"])' "$CLI_DIR/credentials.json")
+v2_create() { # base -> "status replayed-header"
+  curl -sS -o /dev/null -w '%{http_code} %header{idempotent-replayed}' "$1/v2/links" \
+    -H "Authorization: Bearer $CLI_KEY" -H 'Idempotency-Key: demo-retry-1' \
+    -H 'Content-Type: application/json' -d '{"url":"https://example.com/retry","alias":"ada-retry"}'
+}
+FIRST=$(v2_create "$URL"); RETRY=$(v2_create "$URL")
+echo "   POST /v2/links with Idempotency-Key -> HTTP ${FIRST% *}; retried -> HTTP ${RETRY% *}," \
+  "Idempotent-Replayed: ${RETRY#* } (links named ada-retry: $("$CLI" links list --json |
+  python3 -c 'import json, sys; print(sum(l["code"] == "ada-retry" for l in json.load(sys.stdin)["links"]))'))"
+echo "   GET /v1/links answers with:"
+curl -sS -o /dev/null -D - "$URL/v1/links" -H "Authorization: Bearer $CLI_KEY" |
+  grep -iE '^(deprecation|sunset|link):' | tr -d '\r' | sed 's/^/     /'
+echo "   $("$CLI" logout | sed "s/\. .*//")"
+
+echo "== 15. Stop Postgres"
 docker stop "$PG_NAME" >/dev/null
 echo "   $RANDOM_CODE          -> $(follow "$RANDOM_CODE")   (served from memory)"
 echo "   summer-sale      -> $(follow summer-sale)"
@@ -597,7 +650,7 @@ echo "   create link      -> HTTP $(status POST /v1/links '{"url":"https://examp
 echo "   not cached       -> $(follow never-seen)"
 echo "   readyz           -> $(curl -sS "$URL/readyz")"
 
-echo "== 15. Start Postgres again"
+echo "== 16. Start Postgres again"
 docker start "$PG_NAME" >/dev/null
 for _ in $(seq 1 60); do docker exec "$PG_NAME" pg_isready -U postgres >/dev/null 2>&1 && break; sleep 0.5; done
 for _ in $(seq 1 40); do [ "$(status POST /v1/links '{"url":"https://example.com/new"}')" = 201 ] && break; sleep 0.5; done

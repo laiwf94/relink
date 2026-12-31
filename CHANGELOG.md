@@ -5,6 +5,94 @@ issue has the details of every task.
 
 ## Unreleased
 
+### Week 10 (2027-01-04 to 2027-01-10): API v2, SDKs for TypeScript, Python and Go, and a command line (#31)
+
+Added:
+
+- **API v2** at `/v2`, served by v1's handlers through a layer that
+  rewrites the path, so there is one validation and one OpenAPI operation
+  per resource; the edge's routes stay v1 only.
+  - **Idempotency keys.** A write sent with `Idempotency-Key` is claimed
+    in the new `idempotency_keys` table (migration 0035, row-level
+    security, per caller and workspace) with a fingerprint of the method,
+    path, query, `If-Match` and body. A retry gets the stored answer with
+    `Idempotent-Replayed: true`, at any instance; another request with the
+    same key is 422 `idempotency_key_reused`, and one still running is
+    409 `idempotency_in_progress` with `Retry-After: 1`. Server errors,
+    401, 408, 429, abandoned requests and answers over 1 MiB release the
+    key. Keys last 24 hours and an unanswered claim is taken over after 5
+    minutes. Imports refuse keys.
+  - **ETags and `If-Match`** on links (creation time and version),
+    domains, templates and webhooks (`updated_at`; domains gained the
+    column). The store checks `If-Match` against the locked row in the
+    transaction that makes the change; a mismatch is 412
+    `precondition_failed`. `If-None-Match` answers 304.
+  - **The end of v1.** Every v1 management answer carries `Deprecation:
+    @1799020800`, `Sunset: Mon, 05 Jul 2027 00:00:00 GMT` (RFC 8594) and
+    a `Link` to its v2 successor.
+- **`cargo xtask openapi-gen`** (the new `xtask/` crate, `serde_json`
+  only) writes typed models for TypeScript, Python and Go from
+  `src/openapi.json`, keeping a field left out apart from one set to
+  null; `--check` fails CI when the committed models differ.
+- **SDKs**, each on its language's own HTTP client alone, with one method
+  per API v2 operation, retries on 429, 503 and `idempotency_in_progress`
+  that honour `Retry-After`, an idempotency key per write kept across its
+  retries, ETags for `If-Match`, cursor iterators, and typed errors for
+  every error code; redirects are not followed.
+  - `sdk/typescript`: `fetch` only, no runtime dependencies, 12.6 KB of
+    JavaScript (budget 15 KB), Node 20.3 and later, Deno, Bun and
+    browsers.
+  - `sdk/python`: `urllib` only, dataclasses, Python 3.10 and later,
+    mypy `--strict` clean.
+  - `sdk/go`: `net/http` only, Go 1.24 and later, context cancellation,
+    `iter.Seq2` iterators and `errors.Is` for every code; `go vet` and
+    staticcheck clean.
+- **Device sign-in** (RFC 8628): `POST /v1/auth/device` and
+  `/v1/auth/device/token`, and a console page, `/console/device`, where a
+  person checks the code and approves a program for a workspace. The
+  first poll after approval gets a 90-day API key with the scopes asked
+  for that the person's role grants, read again then and audited as
+  `key.create` by their session (migration 0036).
+- **`relink-cli`** (`crates/relink-cli`): `login` with the device flow,
+  the key stored with mode 0600 and sent only to its own server, then
+  `links list|get|create|update|delete` (with `--all` and `--if-match`),
+  `domains list|get|add|verify|delete`, `imports create|get` (with
+  `--wait`), `stats`, and bash, zsh and fish completions, as tables or
+  the API's JSON. Parsing, help and completions come from one command
+  table, and the crate adds nothing to `Cargo.lock`.
+- **One contract suite** (`sdk/contract/cases.json`): twelve cases run
+  by the three SDKs and the command line against a live server in CI,
+  with 24 shared checks of the matching rules themselves.
+- **End to end.** `tests/clients_walk.rs` runs a team from the command
+  line on two instances sharing one database.
+  - `relink-cli login` against one instance is approved on the other's
+    console page for the team's workspace
+  - the command line verifies a domain with its TXT record and creates a
+    link on it
+  - Grace's edit in the console makes the command line's ETag stale, so
+    its change is refused with 412 until it reads the link again
+  - a create retried with its idempotency key at the other instance is
+    replayed and made once; another body with the same key is 422
+  - v1 says when it ends and names its v2 successor, with the same body
+    as v2
+  - an NDJSON import names its bad line
+  - visits at both instances are counted, and the command line prints the
+    API's own stats
+  - the audit chain holds every change by the key or the session, and
+    verifies
+  - signing out keeps the key; revoked in the console, it stops working
+
+  `examples/demo.sh` has a new step 14: Ada approves `relink-cli login`
+  on the console, the command line changes a link under an ETag and is
+  refused with a stale one, imports a CSV with a bad row and reads stats,
+  and curl shows a retried create replayed and v1's deprecation headers.
+
+Fixed:
+
+- `tests/api_v2.rs` and `tests/device.rs` could race the server's first
+  housekeeping pass, which purged the rows they had aged before their
+  own checks (#112).
+
 ### Week 9 (2026-12-28 to 2027-01-03): the web console (#30)
 
 Added:
