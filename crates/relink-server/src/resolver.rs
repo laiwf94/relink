@@ -649,6 +649,7 @@ mod tests {
             protection: Default::default(),
             conversion_window_days: None,
             takedown: None,
+            bandit: None,
             probation_until_ms: None,
         }
     }

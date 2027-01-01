@@ -3669,6 +3669,81 @@ not kept per destination.
 `relink_conversions_total`, `relink_conversions_duplicate_total` and
 `relink_conversions_rejected_total` count posts by outcome.
 
+### Optimising a split for conversions
+
+A split can move its traffic to whichever destination converts best
+instead of keeping fixed weights. `relink-core/src/bandit.rs` does the
+choosing, with Thompson sampling; `Link.bandit` carries what it chooses
+from: one arm per destination with the new visitors assigned to it and
+how many of them converted, as the origin last published them.
+
+**Choosing.** Each arm's conversion rate has the posterior
+`Beta(1 + conversions, 1 + visitors - conversions)`, a uniform prior plus
+the counts. A new visitor goes to the arm whose sampled rate is highest, so
+an arm gets traffic in proportion to the chance that it is the best one:
+while the counts are thin the split stays close to even, and it narrows as
+they grow. A Beta draw is two Gamma draws (Marsaglia and Tsang, with
+normals from Marsaglia's polar method); every parameter is at least 1, so
+no small-shape correction is needed.
+
+**The floor.** 5% of new visitors are spread evenly over the usable arms
+whatever the posteriors say, so a destination that started badly, or whose
+page improved later, keeps getting enough visitors for the counts to turn.
+In the simulation a destination that converts at 1% for the first 5,000
+visitors and at 12% after that, against another at 5%, gets 97.5% of
+visitors 30,000 to 40,000. An
+unhealthy destination is not usable and gets nobody, floor included.
+
+**Same answer on both sides.** The only randomness is the 64 bits every
+`Visit` already carries, which seed a SplitMix64 stream for the floor and
+the draws, so the origin and the edge choose alike from the same record;
+`crates/relink-edge/tests/differential.rs` mixes optimised splits into its
+10,000 links. A snapshot whose arms do not match the destinations (from
+before one was added) is ignored and the weights decide.
+
+**Stickiness.** Only visitors without a valid assignment cookie are
+sampled. The cookie is the one fixed splits use, signed over the link's
+destinations version, so a visitor keeps the destination they were first
+sent to and a later conversion lands on the arm that earned it.
+
+**Regret.** `crates/relink-core/tests/bandit.rs` sends 10,000 visitors
+through a link whose arms are republished every 100 visitors, as the
+origin does, and measures expected conversions lost against sending
+everyone to the best destination, averaged over 40 seeds:
+
+| Destinations' rates | Regret | Last 1,000 visitors | Even split | Share to the best |
+|---|---|---|---|---|
+| 5%, 3% | 3.34% | 1.28% | 20.00% | 91.6% |
+| 5.5%, 5% | 2.95% | 2.41% | 4.55% | 67.5% |
+| 4%, 5%, 6% | 6.50% | 3.51% | 16.67% | 69.1% |
+| 30%, 20%, 25% | 2.00% | 0.95% | 16.67% | 91.0% |
+| 1%, 2% | 5.07% | 2.05% | 25.00% | 89.9% |
+| 3%, 3%, 3%, 6% | 6.41% | 2.66% | 37.50% | 87.2% |
+| ten, 1% to 10% | 11.90% | 5.78% | 45.00% | 55.4% |
+
+The test holds every case to 10% of the best destination's conversions
+over the whole run except the last: learning ten rates that low costs about
+10.5% by itself in 10,000 visitors (measured with a 0.1% floor) and the 5%
+floor adds 1.4%, so there it holds
+the last 1,000 visitors to 10% and the whole run to under a third of an
+even split's loss. Batching the updates costs little: republishing after
+every visitor instead of every 100 changes the three-arm case from 6.50% to
+5.98% and the ten-arm case from 11.90% to 11.49%.
+
+**Cost.** One draw per arm, two Gammas each: on the development machine a
+new visitor costs 194 ns with two arms and 920 ns with ten, against 3 ns
+for the weighted choice (`cargo bench --bench hot_path -- choose`).
+Returning visitors are not sampled, and a split is never cacheable either
+way. The record grows by the counts, about 40 bytes per destination. The
+sampler, with the logarithm and square root it links, grew the Worker by
+2,047 bytes gzipped (306,843 to 308,890) and 8,018 raw, inside the budgets
+in `check-bundle.sh`.
+
+**Where the counts come from.** The origin does not count them yet and
+never sets `bandit` when it reads a link, so outside the tests every split
+still uses its weights. Counting each destination's new visitors and converted clicks and
+republishing them is the next task of week 11.
+
 ## Bulk jobs
 
 Imports, exports and changes to many links run as background jobs

@@ -210,6 +210,7 @@ fn link(id: i64, code: String, state: State) -> Link {
         takedown: matches!(state, State::TakenDown).then_some(Takedown {
             reason: AbuseCategory::Phishing,
         }),
+        bandit: None,
         probation_until_ms: match state {
             // Long after any test runs, and long before.
             State::Probation => Some(4_000_000_000_000),

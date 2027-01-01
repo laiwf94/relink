@@ -13,6 +13,7 @@ use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, Request};
 use criterion::{Criterion, criterion_group, criterion_main};
+use relink_core::bandit::{Arm, Bandit};
 use relink_core::conversion::{self, ClickId, Target};
 use relink_core::lookalike::{BrandList, MAX_BRAND_DOMAINS, skeleton};
 use relink_core::qr::{EcLevel, QrCode, Render};
@@ -62,6 +63,7 @@ fn link(code: &str, destinations: usize) -> Link {
         protection: Default::default(),
         conversion_window_days: None,
         takedown: None,
+        bandit: None,
         probation_until_ms: None,
     }
 }
@@ -288,6 +290,42 @@ fn components(c: &mut Criterion) {
         b.iter(|| {
             r = r.wrapping_add(0x9e37_79b9_7f4a_7c15);
             choose(&w, |_| true, r)
+        })
+    });
+    // Thompson sampling: twenty Gamma draws for ten arms with busy
+    // counts, against the weighted choice above.
+    c.bench_function("bandit_choose_10_arms", |b| {
+        let bandit = Bandit {
+            arms: (0..10u64)
+                .map(|i| Arm {
+                    visitors: 100_000 + i * 1_000,
+                    conversions: 2_000 + i * 150,
+                })
+                .collect(),
+        };
+        let mut r = 0u64;
+        b.iter(|| {
+            r = r.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            bandit.choose(|_| true, r)
+        })
+    });
+    c.bench_function("bandit_choose_2_arms", |b| {
+        let bandit = Bandit {
+            arms: vec![
+                Arm {
+                    visitors: 5_000,
+                    conversions: 250,
+                },
+                Arm {
+                    visitors: 5_000,
+                    conversions: 150,
+                },
+            ],
+        };
+        let mut r = 0u64;
+        b.iter(|| {
+            r = r.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            bandit.choose(|_| true, r)
         })
     });
 

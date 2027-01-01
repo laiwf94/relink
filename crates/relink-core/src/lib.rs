@@ -3,6 +3,7 @@
 //! `wasm32-unknown-unknown` as well as for the server.
 
 pub mod abtest;
+pub mod bandit;
 pub mod classify;
 pub mod code;
 pub mod conversion;

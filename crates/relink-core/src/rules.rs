@@ -7,7 +7,10 @@
 //! country rule, then the link's targeting rules ([`crate::rules_v2`],
 //! compiled when the link was read), then its app targets for phones
 //! ([`crate::deeplink`]), and only when none of those applies its own
-//! destinations, A/B split, health and fallback. A redirect from a link
+//! destinations, A/B split, health and fallback. The split is the
+//! destinations' weights, or Thompson sampling when the link optimises
+//! for conversions ([`crate::bandit`]); either way a visitor with a valid
+//! assignment cookie keeps their destination. A redirect from a link
 //! with any rules or app targets is never cacheable, whichever way it went:
 //! a cache in between would hand one visitor's answer to the next.
 //!
@@ -183,8 +186,14 @@ pub fn evaluate<'a>(link: &'a Link, visit: &Visit<'_>, settings: &Settings<'_>) 
                 Some(i) => i,
                 None => {
                     // Weights are at least 1 and something is usable, so
-                    // choose() cannot come back empty.
-                    let i = choose(&link.weights(), usable, visit.random).unwrap_or(0);
+                    // neither choice can come back empty.
+                    let i = match &link.bandit {
+                        Some(b) if b.arms.len() == link.destinations.len() => {
+                            b.choose(usable, visit.random)
+                        }
+                        _ => choose(&link.weights(), usable, visit.random),
+                    }
+                    .unwrap_or(0);
                     set_cookie = Some(assignment_cookie(link, &name, i, settings));
                     i
                 }
@@ -273,6 +282,7 @@ mod tests {
             protection: Default::default(),
             conversion_window_days: None,
             takedown: None,
+            bandit: None,
             probation_until_ms: None,
         }
     }
@@ -471,6 +481,81 @@ mod tests {
         };
         let r = redirect(evaluate(&l, &v, &insecure));
         assert!(!r.set_cookie.unwrap().contains("Secure"));
+    }
+
+    #[test]
+    fn a_bandit_assigns_new_visitors_and_the_cookie_keeps_them() {
+        use crate::bandit::{Arm, Bandit};
+        let arm = |visitors, conversions| Arm {
+            visitors,
+            conversions,
+        };
+        let mut l = link(&["https://a.example.com/", "https://b.example.com/"]);
+        // b converts at 20%, a at 1%: all but the floor go to b, whatever
+        // the weights say.
+        l.destinations[0].weight = 1000;
+        l.bandit = Some(Bandit {
+            arms: vec![arm(10_000, 100), arm(10_000, 2_000)],
+        });
+        let to_b = (0..2000u64)
+            .filter(|&r| {
+                let v = Visit {
+                    random: r.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+                    ..visit(&[])
+                };
+                let r = redirect(evaluate(&l, &v, &SETTINGS));
+                assert!(r.set_cookie.is_some() && !r.cacheable);
+                r.location == "https://b.example.com/"
+            })
+            .count();
+        assert!((1930..=1990).contains(&to_b), "{to_b} of 2000 to b");
+
+        // A visitor assigned to a, the worse arm, stays there.
+        let value = SIGNER.sign(l.id, l.destinations_version, 0);
+        let pair = format!("rl_promo={value}");
+        let cookies = [pair.as_bytes()];
+        for r in 0..200u64 {
+            let v = Visit {
+                random: r,
+                ..visit(&cookies)
+            };
+            let again = redirect(evaluate(&l, &v, &SETTINGS));
+            assert_eq!(again.location, "https://a.example.com/", "{r}");
+            assert_eq!(again.target, Target::Destination(0));
+            assert!(again.set_cookie.is_none());
+        }
+
+        // An unhealthy arm gets nobody, not even through the floor.
+        l.health_check = true;
+        l.unhealthy = vec![false, true];
+        for r in 0..200u64 {
+            let v = Visit {
+                random: r.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+                ..visit(&[])
+            };
+            let r = redirect(evaluate(&l, &v, &SETTINGS));
+            assert_eq!(r.location, "https://a.example.com/");
+        }
+        l.health_check = false;
+
+        // Arms that do not match the destinations (a snapshot from before
+        // a third was added) are ignored: the weights decide.
+        l.destinations.push(Destination {
+            url: "https://c.example.com/".into(),
+            weight: 1,
+        });
+        l.unhealthy.push(false);
+        let to_a = (0..1000u64)
+            .filter(|&r| {
+                let v = Visit {
+                    random: r.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+                    ..visit(&[])
+                };
+                redirect(evaluate(&l, &v, &SETTINGS)).location == "https://a.example.com/"
+            })
+            .count();
+        // 1000:1:1 by weight.
+        assert!(to_a >= 990, "{to_a} of 1000 to a");
     }
 
     #[test]

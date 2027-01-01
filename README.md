@@ -587,7 +587,7 @@ created as many links this hour as it may), `resource_exhausted` 429,
 ```console
 $ docker run -d -e POSTGRES_PASSWORD=postgres -p 5439:5432 postgres:16-alpine
 $ export RELINK_TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5439/postgres
-$ cargo test                         # 1041 tests; database tests skip if the variable is unset
+$ cargo test                         # 1057 tests; database tests skip if the variable is unset
 $ cargo llvm-cov --summary-only      # CI requires 90% of lines
 $ cargo xtask openapi-gen --check    # the SDKs' generated models are current
 $ (cd sdk/typescript && npm run build && npm run size && npm test)   # the TypeScript client
@@ -639,7 +639,7 @@ The workspace has five crates and `xtask`, plus the SDKs, fuzz targets and examp
 
 | Path | What it is |
 |---|---|
-| `crates/relink-core/` | The redirect rules with no I/O: code and URL validation, expiry, geo rules, A/B assignment and its signed cookie, the KV record format, unique-count sketches, and the QR encoder with its SVG and PNG writers. Builds for `wasm32-unknown-unknown`. |
+| `crates/relink-core/` | The redirect rules with no I/O: code and URL validation, expiry, geo rules, A/B assignment and its signed cookie, Thompson sampling over a split's destinations, the KV record format, unique-count sketches, and the QR encoder with its SVG and PNG writers. Builds for `wasm32-unknown-unknown`. |
 | `crates/relink-server/` | The origin: management API, Postgres, the in-memory redirect path, click analytics, health checks, and publishing link records to KV. Holds `src/`, `migrations/`, `tests/` and `benches/`. |
 | `crates/relink-edge/` | A Cloudflare Worker (workers-rs) that answers redirects from KV with the same rules and sends everything else to the origin. `src/logic.rs` is tested natively, `src/worker.rs` is the wasm glue, next to `wrangler.toml`. |
 | `crates/relink-console/` | The web console the origin serves at `/console`: askama templates checked at compile time, plain HTML forms with no script, and the console's cookies and CSRF checks, written against a `Backend` trait that `relink-server` implements. |

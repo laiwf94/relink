@@ -5,6 +5,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::bandit::Bandit;
 use crate::deeplink::AppTargets;
 use crate::gate::Protection;
 use crate::rules_v2::RuleSet;
@@ -171,6 +172,14 @@ pub struct Link {
     /// the link was created outside probation or the operator lifted it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probation_until_ms: Option<i64>,
+    /// Set when the link optimises its split for conversions
+    /// ([`crate::bandit`]): the counts behind each destination's posterior,
+    /// in the destinations' order, as the origin last published them. New
+    /// visitors are then assigned by Thompson sampling instead of by the
+    /// destinations' weights. Ignored unless there is one arm per
+    /// destination. Omitted when the split is fixed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bandit: Option<Bandit>,
 }
 
 /// What an abuse report says is wrong with a link, and why a link was
@@ -267,6 +276,7 @@ impl Link {
             protection: Protection::default(),
             conversion_window_days: None,
             takedown: self.takedown,
+            bandit: None,
             probation_until_ms: None,
         }
     }

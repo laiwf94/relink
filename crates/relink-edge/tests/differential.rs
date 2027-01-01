@@ -7,7 +7,8 @@
 //! have (weighted destinations with health checks, redirect statuses,
 //! expiry, disabling, geo rules with and without a fallback, targeting
 //! rules, app targets, passwords and consent pages, conversion tracking,
-//! takedowns, probation and click limits) on the default domain and on
+//! splits optimised by Thompson sampling, takedowns, probation and click
+//! limits) on the default domain and on
 //! three verified custom domains with different settings. Each link is
 //! published twice: into the origin's link source and domain map, and into
 //! the KV records the origin syncs to the edge.
@@ -34,6 +35,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, header};
 use axum::response::Response;
 use chrono::{TimeZone, Utc};
 use relink_core::abtest::{Signer, cookie_name};
+use relink_core::bandit::{Arm, Bandit};
 use relink_core::conversion::{ClickId, PARAM};
 use relink_core::deeplink::AppLink;
 use relink_core::destination::Policy;
@@ -213,6 +215,25 @@ fn domains() -> Vec<VerifiedDomain> {
         .collect()
 }
 
+/// Some splits optimise for conversions, a few from a snapshot with one
+/// arm too many that both sides must ignore. Drawn from a stream of its
+/// own, keyed by the link, so the rest of the corpus is what it was before
+/// links had arms.
+fn bandit(id: i64, destinations: usize) -> Option<Bandit> {
+    let mut rng = Rng(SEED ^ (id as u64).wrapping_mul(0xa076_1d64_78bd_642f));
+    (destinations > 1 && rng.chance(30)).then(|| Bandit {
+        arms: (0..destinations + usize::from(rng.chance(10)))
+            .map(|_| {
+                let visitors = rng.below(5_000) as u64;
+                Arm {
+                    visitors,
+                    conversions: rng.below(1 + visitors as usize / 5) as u64,
+                }
+            })
+            .collect(),
+    })
+}
+
 fn corpus(rng: &mut Rng) -> Corpus {
     let domains = domains();
     let rules: Vec<RuleSet> = RULES
@@ -284,6 +305,7 @@ fn corpus(rng: &mut Rng) -> Corpus {
             takedown: rng.chance(3).then(|| Takedown {
                 reason: rng.pick(&AbuseCategory::ALL),
             }),
+            bandit: bandit(id, n),
             probation_until_ms: rng.maybe(6, &[PAST_MS, FUTURE_MS]),
         };
         if rng.chance(10) {

@@ -2183,6 +2183,7 @@ impl Db {
                         .ok_or_else(|| sqlx::Error::Decode("unknown takedown reason".into()))
                 })
                 .transpose()?,
+            bandit: None,
             probation_until_ms: row
                 .try_get::<Option<DateTime<Utc>>, _>("probation_until")?
                 .map(|t| t.timestamp_millis()),
