@@ -94,6 +94,7 @@ fn settings_of(link: &Value) -> Value {
         "rules": link["rules"],
         "app": link["app"],
         "conversion_window_days": link["conversion_window_days"],
+        "optimize_conversions": link["optimize_conversions"],
     })
 }
 

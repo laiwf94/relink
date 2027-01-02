@@ -107,6 +107,20 @@ pub struct Redirect<'a> {
     pub target: Target,
 }
 
+impl Redirect<'_> {
+    /// The destination a split assigned this visitor to when they had no
+    /// assignment yet: what the origin counts as a new visitor of that
+    /// destination's arm ([`crate::bandit`]). `None` for a returning
+    /// visitor, a link with one destination, a rule, an app target or the
+    /// fallback.
+    pub fn new_visitor_arm(&self) -> Option<usize> {
+        match (self.set_cookie.is_some(), self.target) {
+            (true, Target::Destination(i)) => Some(usize::from(i)),
+            _ => None,
+        }
+    }
+}
+
 pub fn evaluate<'a>(link: &'a Link, visit: &Visit<'_>, settings: &Settings<'_>) -> Decision<'a> {
     if let Some(t) = link.takedown {
         return Decision::TakenDown(t.reason);
@@ -505,6 +519,9 @@ mod tests {
                 };
                 let r = redirect(evaluate(&l, &v, &SETTINGS));
                 assert!(r.set_cookie.is_some() && !r.cacheable);
+                // A new visitor counts for the arm they were sent to.
+                let arm = usize::from(r.location == "https://b.example.com/");
+                assert_eq!(r.new_visitor_arm(), Some(arm));
                 r.location == "https://b.example.com/"
             })
             .count();
@@ -523,6 +540,8 @@ mod tests {
             assert_eq!(again.location, "https://a.example.com/", "{r}");
             assert_eq!(again.target, Target::Destination(0));
             assert!(again.set_cookie.is_none());
+            // A returning visitor is not counted again.
+            assert_eq!(again.new_visitor_arm(), None);
         }
 
         // An unhealthy arm gets nobody, not even through the floor.
@@ -569,6 +588,36 @@ mod tests {
     fn with_rules(mut l: Link, json: &str) -> Link {
         l.rules = serde_json::from_str(json).unwrap();
         l
+    }
+
+    #[test]
+    fn only_a_split_assignment_is_a_new_visitor_of_an_arm() {
+        let r = |set_cookie: Option<&str>, target| Redirect {
+            status: 302,
+            location: "https://a.example.com/",
+            set_cookie: set_cookie.map(str::to_owned),
+            cacheable: false,
+            fallback: false,
+            needs_admission: false,
+            rule: None,
+            app: false,
+            target,
+        };
+        assert_eq!(
+            r(Some("rl_x=1"), Target::Destination(3)).new_visitor_arm(),
+            Some(3)
+        );
+        assert_eq!(r(None, Target::Destination(3)).new_visitor_arm(), None);
+        assert_eq!(r(Some("rl_x=1"), Target::Rule(0)).new_visitor_arm(), None);
+        assert_eq!(r(Some("rl_x=1"), Target::App).new_visitor_arm(), None);
+        assert_eq!(r(Some("rl_x=1"), Target::Fallback).new_visitor_arm(), None);
+        // One destination: no split, no cookie, nothing to count.
+        let one = link(&["https://a.example.com/"]);
+        let v = visit(&[]);
+        assert_eq!(
+            redirect(evaluate(&one, &v, &SETTINGS)).new_visitor_arm(),
+            None
+        );
     }
 
     #[test]

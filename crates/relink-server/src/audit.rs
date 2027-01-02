@@ -266,6 +266,13 @@ pub fn link_state(link: &StoredLink) -> Value {
         m.insert("owner".into(), Value::String(link.owner.clone()));
         m.insert("tags".into(), json!(link.tags));
         m.insert("folder".into(), json!(link.folder));
+        // Whether the split optimises, not the counts it last learned
+        // from: those change without anyone changing the link.
+        m.remove("bandit");
+        m.insert(
+            "optimize_conversions".into(),
+            Value::Bool(link.bandit.is_some()),
+        );
         // App targets as written, not the compiled locations.
         match &link.app {
             Some(app) => {

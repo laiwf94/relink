@@ -56,6 +56,7 @@ LINK = {
     "app": None,
     "protection": {"password": True, "max_attempts": 5},
     "conversion_window_days": None,
+    "optimize_conversions": False,
     "tags": ["launch"],
     "folder": None,
     "takedown": None,

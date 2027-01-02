@@ -60,7 +60,9 @@ use relink_core::site::{
     page, target,
 };
 use relink_core::visitor::fingerprint;
-use relink_core::wire::{ClickBatch, EdgeDomain, WireClick, domain_kv_key, host_kv_key, kv_key};
+use relink_core::wire::{
+    ClickBatch, EdgeDomain, WireArm, WireClick, domain_kv_key, host_kv_key, kv_key,
+};
 
 use crate::counter::Admit;
 
@@ -479,8 +481,9 @@ async fn stopped<K: Kv, O: Origin, C: Counters>(
             // A link that tracks conversions gets a click id, as at the
             // origin, under the same key.
             let location = conversion::location(link, &r, settings.signer, req.now_ms, req.random);
+            let arm = r.new_visitor_arm();
             let response = redirect_from(link, req, r.status, &location, cache, r.set_cookie);
-            return edge(response, Some(click_for(link, req)));
+            return edge(response, Some(click_for(link, req, arm)));
         }
     };
     pages_answer(kv, origin, req, pages, kind, EXPIRED_TEXT).await
@@ -744,7 +747,9 @@ fn redirect(
     }
 }
 
-fn click_for(link: &Link, req: &EdgeRequest) -> WireClick {
+/// The click to report for a redirect; `arm` is the destination a split
+/// assigned a new visitor to ([`relink_core::rules::Redirect::new_visitor_arm`]).
+fn click_for(link: &Link, req: &EdgeRequest, arm: Option<usize>) -> WireClick {
     let ua = req.user_agent.as_deref();
     // Without an address every visitor would look the same; hashing the
     // unspecified address keeps the count honest about what it knows.
@@ -758,6 +763,10 @@ fn click_for(link: &Link, req: &EdgeRequest) -> WireClick {
         device: device_class(ua).as_str().to_owned(),
         referrer: referrer_host(req.referer.as_deref()),
         fingerprint: hex::encode(&fingerprint(ip, ua.unwrap_or_default())),
+        arm: arm.map(|i| WireArm {
+            version: link.destinations_version,
+            index: u8::try_from(i).unwrap_or(u8::MAX),
+        }),
     }
 }
 

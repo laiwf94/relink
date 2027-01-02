@@ -123,7 +123,7 @@ func (f *fake) only() seen {
 const linkBody = `{"code":"spring","domain":null,"short_url":"https://rl.ink/spring","destinations":[],
 "redirect_type":302,"expires_at":null,"max_clicks":null,"geo":null,"fallback_url":null,"enabled":true,
 "health_check":false,"health_checked_at":null,"rules":[],"app":null,"protection":null,
-"conversion_window_days":null,"tags":[],"folder":null,"takedown":null,"probation_until":null,
+"conversion_window_days":null,"optimize_conversions":false,"tags":[],"folder":null,"takedown":null,"probation_until":null,
 "version":1,"created_at":"2027-01-04T09:00:00Z","updated_at":"2027-01-04T09:00:00Z"}`
 
 var ctx = context.Background()

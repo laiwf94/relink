@@ -106,6 +106,8 @@ pub struct LinkSpec {
     pub app: Option<AppLink>,
     #[serde(default)]
     pub conversion_window_days: Option<u16>,
+    #[serde(default)]
+    pub optimize_conversions: bool,
 }
 
 impl LinkSpec {
@@ -127,6 +129,7 @@ impl LinkSpec {
             app: Some(self.app),
             protection: None,
             conversion_window_days: Some(self.conversion_window_days),
+            optimize_conversions: Some(self.optimize_conversions),
             // Organisation, not part of a version: a rollback keeps them.
             tags: None,
             folder: None,

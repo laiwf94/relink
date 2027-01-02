@@ -26,6 +26,7 @@ fn click(link_id: i64, day: i32, referrer: Option<&str>, fingerprint: [u8; 16]) 
         device: Device::Mobile,
         referrer: referrer.map(Into::into),
         fingerprint,
+        arm: None,
     }
 }
 

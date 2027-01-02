@@ -413,9 +413,9 @@ impl<'a> Tenant<'a> {
             "INSERT INTO links (code, owner, destinations, redirect_status, expires_at, \
              max_clicks, geo_mode, geo_countries, fallback_url, enabled, health_check, \
              domain_id, rules, app, password_hash, password_attempts, consent, \
-             conversion_window_days, tags, folder, probation_until) \
+             conversion_window_days, tags, folder, probation_until, optimize_conversions) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, \
-             $15, $16, $17, $18, $19, $20, $21) \
+             $15, $16, $17, $18, $19, $20, $21, $22) \
              ON CONFLICT DO NOTHING RETURNING ",
             api_columns!()
         ))
@@ -440,6 +440,7 @@ impl<'a> Tenant<'a> {
         .bind(&new.tags)
         .bind(&new.folder)
         .bind(admission.probation_until)
+        .bind(new.optimize_conversions)
         .fetch_optional(&mut **tx)
         .await?;
         // The code is taken on that domain. Nothing has been written yet,
@@ -646,6 +647,7 @@ impl<'a> Tenant<'a> {
         if let Some(w) = patch.conversion_window_days {
             link.conversion_window_days = w;
         }
+        let optimize = patch.optimize_conversions.unwrap_or(link.bandit.is_some());
         if let Some(t) = &patch.tags {
             link.tags = t.clone();
         }
@@ -658,11 +660,12 @@ impl<'a> Tenant<'a> {
             "UPDATE links SET destinations = $2, \
              destinations_version = destinations_version + CASE WHEN $3 THEN 1 ELSE 0 END, \
              health_failures = CASE WHEN $3 THEN '{}'::smallint[] ELSE health_failures END, \
+             destinations_changed_at = CASE WHEN $3 THEN now() ELSE destinations_changed_at END, \
              redirect_status = $4, expires_at = $5, max_clicks = $6, geo_mode = $7, \
              geo_countries = $8, fallback_url = $9, enabled = $10, health_check = $11, \
              rules = $12, app = $13, password_hash = $14, password_attempts = $15, \
              consent = $16, conversion_window_days = $17, tags = $18, folder = $19, \
-             updated_at = now() \
+             optimize_conversions = $20, updated_at = now() \
              WHERE id = $1 RETURNING ",
             api_columns!()
         ))
@@ -685,6 +688,7 @@ impl<'a> Tenant<'a> {
         .bind(link.conversion_window_days.map(|d| d as i16))
         .bind(&link.tags)
         .bind(&link.folder)
+        .bind(optimize)
         .fetch_one(&mut **tx)
         .await?;
         let mut updated = self.db.row_to_link(&row)?;

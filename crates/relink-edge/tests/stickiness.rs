@@ -203,3 +203,42 @@ async fn a_different_key_does_not_carry_over() {
         "a cookie signed with another key is ignored"
     );
 }
+
+/// The edge's click for a new visitor names the destination the split
+/// chose, under the destinations version it chose from, so the origin
+/// counts it for that arm; a returning visitor's click names none.
+#[tokio::test]
+async fn edge_clicks_name_a_new_visitors_arm() {
+    let signer = edge_signer();
+    let settings = Settings {
+        signer: &signer,
+        cookie_secure: true,
+    };
+    let kv = EdgeKv(serde_json::to_string(&split_link()).unwrap());
+    let mut seen = [false; 3];
+    for i in 0..60u64 {
+        let req = EdgeRequest {
+            code: "pricing".into(),
+            now_ms: 1,
+            random: i.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+            ..EdgeRequest::default()
+        };
+        let out = handle(&kv, &Unreachable, &settings, "", &req).await;
+        let location = out.response.header("location").unwrap().to_owned();
+        let set = out.response.header("set-cookie").unwrap().to_owned();
+        let arm = out.click.expect("a click").arm.expect("a new visitor");
+        assert_eq!(arm.version, 3);
+        let index = usize::from(arm.index);
+        assert_eq!(location, split_link().destinations[index].url);
+        seen[index] = true;
+
+        let again = EdgeRequest {
+            cookies: vec![pair(&set).into_bytes()],
+            ..req
+        };
+        let out = handle(&kv, &Unreachable, &settings, "", &again).await;
+        assert_eq!(out.response.header("location").unwrap(), location);
+        assert_eq!(out.click.expect("a click").arm, None);
+    }
+    assert_eq!(seen, [true; 3]);
+}

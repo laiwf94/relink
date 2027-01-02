@@ -67,6 +67,11 @@ pub struct ClickEvent {
     pub referrer: Option<Box<str>>,
     /// In-memory only; see the module documentation.
     pub fingerprint: [u8; 16],
+    /// For a new visitor a split assigned to a destination: the link's
+    /// destinations version and the destination's index. Counted per
+    /// destination in `split_visitors`, which is what an optimised split
+    /// learns from (docs/DESIGN.md, "Optimising a split for conversions").
+    pub arm: Option<(i32, u8)>,
 }
 
 impl ClickEvent {
@@ -201,13 +206,16 @@ struct Pending {
     events: Vec<ClickEvent>,
     /// Flagged minutes merged by (link, hour).
     anomalies: HashMap<(i64, i32), AnomalyRow>,
+    /// New visitors a split assigned, by (link, destinations version,
+    /// destination index).
+    arms: HashMap<(i64, i32, u8), i64>,
     /// Clicks counted in `counts`.
     clicks: u64,
 }
 
 impl Pending {
     fn size(&self) -> usize {
-        self.counts.len() + self.visitors.len() + self.anomalies.len()
+        self.counts.len() + self.visitors.len() + self.anomalies.len() + self.arms.len()
     }
 
     fn is_empty(&self) -> bool {
@@ -215,6 +223,7 @@ impl Pending {
             && self.visitors.is_empty()
             && self.events.is_empty()
             && self.anomalies.is_empty()
+            && self.arms.is_empty()
     }
 }
 
@@ -620,7 +629,10 @@ impl Flusher {
     /// Adds one click to the pending aggregates, or counts it as dropped if
     /// the backlog is full. [`Flusher::run`] calls this for every queued click.
     pub fn absorb(&mut self, ev: ClickEvent) {
-        if self.backlog() + 2 > self.cfg.max_backlog {
+        // An hourly row, a visitor and, for a new visitor of a split, an
+        // arm count.
+        let rows = 2 + usize::from(ev.arm.is_some());
+        if self.backlog() + rows > self.cfg.max_backlog {
             self.metrics.dropped(DropReason::Backlog, 1);
             return;
         }
@@ -650,6 +662,15 @@ impl Flusher {
             }
             if let Some(f) = flag {
                 self.flagged(f);
+            }
+            // A bot never converts, so it would only dilute the arm it
+            // was sent to.
+            if let Some((version, index)) = ev.arm {
+                *self
+                    .pending
+                    .arms
+                    .entry((ev.link_id, version, index))
+                    .or_insert(0) += 1;
             }
         }
         self.pending.clicks += 1;
@@ -786,6 +807,18 @@ impl Flusher {
             .filter_map(|k| self.pending.anomalies.remove(k))
             .collect();
 
+        let keys: Vec<(i64, i32, u8)> = self
+            .pending
+            .arms
+            .keys()
+            .take(FLUSH_CHUNK)
+            .copied()
+            .collect();
+        let arms: Vec<(i64, i32, u8, i64)> = keys
+            .iter()
+            .filter_map(|&(l, v, i)| self.pending.arms.remove(&(l, v, i)).map(|n| (l, v, i, n)))
+            .collect();
+
         let n = self.pending.events.len().min(FLUSH_CHUNK);
         let events: Vec<StoredEvent> = self
             .pending
@@ -820,6 +853,7 @@ impl Flusher {
                 .map(|((l, d), s)| (l, d, s))
                 .collect(),
             anomalies,
+            arms,
         }
     }
 
@@ -964,6 +998,7 @@ mod tests {
         hour_sketches: Mutex<HashMap<(i64, i32), Hll>>,
         day_sketches: Mutex<HashMap<(i64, i32), Hll>>,
         anomalies: Mutex<Vec<AnomalyRow>>,
+        arms: Mutex<HashMap<(i64, i32, u8), i64>>,
     }
 
     impl FakeSink {
@@ -1006,6 +1041,9 @@ mod tests {
                     .lock()
                     .unwrap()
                     .extend(batch.visitors.iter().copied());
+                for &(l, v, i, n) in &batch.arms {
+                    *self.arms.lock().unwrap().entry((l, v, i)).or_insert(0) += n;
+                }
                 self.events
                     .lock()
                     .unwrap()
@@ -1047,6 +1085,7 @@ mod tests {
             device: Device::Mobile,
             referrer: Some("example.com".into()),
             fingerprint: [visitor; 16],
+            arm: None,
         }
     }
 
@@ -1456,6 +1495,59 @@ mod tests {
         assert_eq!(f.event_backlog(), 0);
         assert!(f.flush().await, "nothing pending is success");
         assert_eq!(sink.attempts.lock().unwrap().len(), 1);
+    }
+
+    /// New visitors a split assigned are added up per link, destinations
+    /// version and destination, and a bot is not one of them. They count
+    /// against the backlog like any other row.
+    #[tokio::test]
+    async fn new_visitors_are_counted_per_arm() {
+        let sink = Arc::new(FakeSink::default());
+        let mut f = Flusher::new(sink.clone(), Arc::new(Metrics::default()), cfg());
+        let assigned = |link, version, index, v| ClickEvent {
+            arm: Some((version, index)),
+            ..event(link, 100, v)
+        };
+        for v in 0..3 {
+            f.absorb(assigned(7, 2, 0, v));
+        }
+        f.absorb(assigned(7, 2, 1, 9));
+        f.absorb(assigned(7, 1, 1, 9));
+        f.absorb(assigned(8, 1, 0, 9));
+        f.absorb(ClickEvent {
+            device: Device::Bot,
+            ..assigned(7, 2, 1, 4)
+        });
+        // A returning visitor's click names no arm.
+        f.absorb(event(7, 100, 1));
+        assert_eq!(f.pending.arms.len(), 4);
+        assert!(f.flush().await);
+        let arms = sink.arms.lock().unwrap().clone();
+        assert_eq!(
+            arms,
+            HashMap::from([
+                ((7, 2, 0), 3),
+                ((7, 2, 1), 1),
+                ((7, 1, 1), 1),
+                ((8, 1, 0), 1)
+            ])
+        );
+        assert_eq!(sink.clicks(), 8);
+        assert_eq!(f.backlog(), 0);
+
+        // A full backlog drops an assigned click whole.
+        let mut small = Flusher::new(
+            sink.clone(),
+            Arc::new(Metrics::default()),
+            FlushConfig {
+                max_backlog: 2,
+                ..cfg()
+            },
+        );
+        small.absorb(assigned(9, 1, 0, 1));
+        assert_eq!(small.backlog(), 0);
+        small.absorb(event(9, 100, 1));
+        assert_eq!(small.backlog(), 2);
     }
 
     /// A bot's click is counted under device class "bot" and kept as a raw

@@ -121,6 +121,22 @@ pub struct WireClick {
     pub referrer: Option<String>,
     /// 32 hex characters: `visitor::fingerprint`.
     pub fingerprint: String,
+    /// The destination a split assigned a new visitor to, for the link's
+    /// per-destination visitor counts ([`crate::bandit`]); absent for every
+    /// other click. An origin that predates the field refuses a batch that
+    /// carries it, so the origin is deployed first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arm: Option<WireArm>,
+}
+
+/// A new visitor's destination: its index in the link's destinations at
+/// `version` (`Link::destinations_version`), so a count taken under
+/// destinations that have since changed is not added to the new ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireArm {
+    pub version: i32,
+    pub index: u8,
 }
 
 /// `POST /v1/edge/clicks` body.
@@ -248,10 +264,22 @@ mod tests {
                 device: "mobile".into(),
                 referrer: None,
                 fingerprint: "00".repeat(16),
+                arm: Some(WireArm {
+                    version: 3,
+                    index: 1,
+                }),
             }],
         };
         let json = serde_json::to_string(&b).unwrap();
+        assert!(json.contains(r#""arm":{"version":3,"index":1}"#), "{json}");
         assert_eq!(serde_json::from_str::<ClickBatch>(&json).unwrap(), b);
+        // A click without an arm is sent without the field, and one from a
+        // Worker that predates it still parses.
+        let mut plain = b.clicks[0].clone();
+        plain.arm = None;
+        let text = serde_json::to_string(&plain).unwrap();
+        assert!(!text.contains("arm"), "{text}");
+        assert_eq!(serde_json::from_str::<WireClick>(&text).unwrap(), plain);
         assert_eq!(kv_key("abc"), "link:abc");
         // A batch from a Worker that sends no id still parses, and one
         // without an id is sent without the field.

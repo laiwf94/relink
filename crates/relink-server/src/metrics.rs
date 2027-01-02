@@ -421,6 +421,11 @@ pub struct Metrics {
     pub late_visitors: Counter,
     /// Scheduled link changes applied by the scheduler.
     pub schedules_applied: Counter,
+    /// Optimised splits whose arms the publisher counted (src/bandit.rs).
+    pub bandit_publications: Counter,
+    /// Of those, the ones whose arms had changed, so were republished to
+    /// every instance's cache and the edge.
+    pub bandit_republished: Counter,
     /// Scheduled link changes that could not be applied and were marked failed.
     pub schedules_failed: Counter,
     /// Housekeeping passes finished (one a minute, the first at start).
@@ -559,6 +564,8 @@ impl Default for Metrics {
             tls_certificate_errors: Counter::default(),
             late_visitors: Counter::default(),
             schedules_applied: Counter::default(),
+            bandit_publications: Counter::default(),
+            bandit_republished: Counter::default(),
             schedules_failed: Counter::default(),
             housekeeping_runs: Counter::default(),
             partitions_created: Counter::default(),
@@ -754,7 +761,7 @@ impl Metrics {
             .iter()
             .map(|k| (k.as_str(), self.quota_exceeded_count(*k))),
         );
-        let counters: [(&str, &str, u64); 87] = [
+        let counters: [(&str, &str, u64); 89] = [
             (
                 "relink_kv_writes_total",
                 "Link and domain records written to Workers KV.",
@@ -854,6 +861,16 @@ impl Metrics {
                 "relink_schedules_applied_total",
                 "Scheduled link changes applied.",
                 self.schedules_applied.get(),
+            ),
+            (
+                "relink_bandit_publications_total",
+                "Optimised splits whose arms were counted.",
+                self.bandit_publications.get(),
+            ),
+            (
+                "relink_bandit_republished_total",
+                "Optimised splits republished because their arms had changed.",
+                self.bandit_republished.get(),
             ),
             (
                 "relink_schedules_failed_total",

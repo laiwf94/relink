@@ -22,6 +22,7 @@ use crate::abuse;
 use crate::acme::{self, AcmeWorker, ChallengeMap};
 use crate::api;
 use crate::auth::{Authenticator, Credential, LookupLimits};
+use crate::bandit;
 use crate::cache::Cache;
 use crate::clicks::{ClickEvent, ClickQueue, ClickSink, Flusher};
 use crate::codefilter::{self, CodeFilter};
@@ -604,6 +605,7 @@ pub async fn start(cfg: Config, db: Db) -> Result<Running, String> {
     let relay = tokio::spawn(app.live.clone().run_relay(live_sink, bg_rx.clone()));
     let maintenance = tokio::spawn(maintain(app.clone(), bg_rx.clone()));
     let scheduler = tokio::spawn(schedule::run(app.clone(), cfg.schedule_poll, bg_rx.clone()));
+    let bandits = tokio::spawn(bandit::run(app.clone(), cfg.bandit_publish, bg_rx.clone()));
     let health = if cfg.health.enabled {
         let worker = HealthWorker::new(
             db.clone(),
@@ -739,6 +741,7 @@ pub async fn start(cfg: Config, db: Db) -> Result<Running, String> {
             relay,
             maintenance,
             scheduler,
+            bandits,
             reputation_worker,
         ];
         tasks.extend(code_filter);
@@ -941,6 +944,14 @@ async fn maintain(app: Arc<App>, mut stop: watch::Receiver<bool>) {
             Err(e) => {
                 app.metrics.db_error(DbOp::Maintenance);
                 tracing::warn!(error = %e, "click rollup maintenance failed");
+            }
+        }
+        match app.db.purge_split_visitors(ROLLUP_PURGE_LIMIT).await {
+            Ok(0) => {}
+            Ok(n) => tracing::debug!(rows = n, "visitor counts of replaced destinations deleted"),
+            Err(e) => {
+                app.metrics.db_error(DbOp::Maintenance);
+                tracing::warn!(error = %e, "split visitor clean-up failed");
             }
         }
         match app.db.purge_edge_batches().await {

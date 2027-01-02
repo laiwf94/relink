@@ -38,7 +38,7 @@ macro_rules! columns {
          expires_at, max_clicks, geo_mode, geo_countries, fallback_url, enabled, health_check, \
          health_failures, health_checked_at, created_at, updated_at, rules, app, version, \
          password_hash, password_attempts, consent, conversion_window_days, tags, folder, \
-         takedown_reason, takedown_at, probation_until"
+         takedown_reason, takedown_at, probation_until, optimize_conversions, bandit"
     };
 }
 pub(crate) use columns;
@@ -188,6 +188,11 @@ impl From<sqlx::Error> for DbError {
         match &e {
             sqlx::Error::RowNotFound => DbError::NotFound,
             sqlx::Error::Database(db) if db.code().as_deref() == Some("23505") => DbError::Conflict,
+            sqlx::Error::Database(db)
+                if db.constraint() == Some("links_optimize_needs_tracking") =>
+            {
+                DbError::Invalid(OPTIMIZE_NEEDS_TRACKING.into())
+            }
             sqlx::Error::Io(_)
             | sqlx::Error::Tls(_)
             | sqlx::Error::Protocol(_)
@@ -216,6 +221,12 @@ impl From<sqlx::Error> for DbError {
         }
     }
 }
+
+/// Why a link cannot optimise its split without tracking conversions:
+/// the answer to a change that would leave it so, which the database
+/// refuses (`links_optimize_needs_tracking`, migration 0037).
+pub const OPTIMIZE_NEEDS_TRACKING: &str = "optimize_conversions needs conversion_window_days: \
+     an optimised split learns from conversions, so stop optimising before you stop tracking";
 
 /// Whether an SQLSTATE says the server, not the statement, failed: class
 /// 08, connection exceptions, which is also what a pooler such as
@@ -303,6 +314,9 @@ pub struct NewLink {
     pub protection: Protection,
     /// Conversion tracking's attribution window in days, `None` for off.
     pub conversion_window_days: Option<u16>,
+    /// Moves the split towards the destination that converts best
+    /// (src/bandit.rs); needs `conversion_window_days`.
+    pub optimize_conversions: bool,
     /// Tags, already normalised ([`normalize_tags`]).
     pub tags: Vec<String>,
     /// A folder, already normalised ([`normalize_folder`]).
@@ -332,6 +346,8 @@ pub struct LinkPatch {
     pub protection: Option<ProtectionPatch>,
     /// A new attribution window, or `Some(None)` to stop tracking.
     pub conversion_window_days: Option<Option<u16>>,
+    /// Turns optimising the split for conversions on or off.
+    pub optimize_conversions: Option<bool>,
     /// The whole new tag list, normalised; empty removes the tags.
     pub tags: Option<Vec<String>>,
     /// A new folder, or `Some(None)` to take the link out of its folder.
@@ -696,6 +712,9 @@ pub struct FlushBatch {
     /// Minutes flagged by click-fraud scoring, merged by (link, hour), for
     /// `click_anomalies`.
     pub anomalies: Vec<AnomalyRow>,
+    /// New visitors a split assigned, as (link, destinations version,
+    /// destination index, visitors), to add to `split_visitors`.
+    pub arms: Vec<(i64, i32, u8, i64)>,
 }
 
 /// The minutes of one link and hour flagged by click-fraud scoring
@@ -821,6 +840,7 @@ impl FlushBatch {
             .chain(self.hour_sketches.iter().map(|s| s.0))
             .chain(self.day_sketches.iter().map(|s| s.0))
             .chain(self.anomalies.iter().map(|a| a.link_id))
+            .chain(self.arms.iter().map(|a| a.0))
             .collect();
         ids.sort_unstable();
         ids.dedup();
@@ -839,8 +859,43 @@ impl FlushBatch {
 
     /// Rows this batch holds, as counted against the flusher's backlog.
     pub fn size(&self) -> usize {
-        self.hourly.len().max(self.daily.len()) + self.visitors.len() + self.anomalies.len()
+        self.hourly.len().max(self.daily.len())
+            + self.visitors.len()
+            + self.anomalies.len()
+            + self.arms.len()
     }
+}
+
+/// Adds new visitors to `split_visitors`, in key order so concurrent
+/// flushers lock rows in the same order. Counts taken under destinations
+/// the link no longer has are dropped: the arms start again whenever the
+/// destinations change, and only the current version is ever read.
+async fn write_arms(
+    tx: &mut Transaction<'_, Postgres>,
+    arms: &[(i64, i32, u8, i64)],
+) -> Result<(), sqlx::Error> {
+    let ids: Vec<i64> = arms.iter().map(|a| a.0).collect();
+    let versions: Vec<i32> = arms.iter().map(|a| a.1).collect();
+    let indexes: Vec<i16> = arms.iter().map(|a| i16::from(a.2)).collect();
+    let visitors: Vec<i64> = arms.iter().map(|a| a.3).collect();
+    sqlx::query(
+        "INSERT INTO split_visitors (link_id, destinations_version, destination, visitors)
+         SELECT u.link_id, u.version, u.destination, u.visitors
+           FROM UNNEST($1::bigint[], $2::integer[], $3::smallint[], $4::bigint[])
+                AS u(link_id, version, destination, visitors)
+           JOIN links l ON l.id = u.link_id AND l.destinations_version = u.version
+          WHERE u.destination < jsonb_array_length(l.destinations)
+          ORDER BY 1, 2, 3
+         ON CONFLICT (link_id, destinations_version, destination)
+         DO UPDATE SET visitors = split_visitors.visitors + EXCLUDED.visitors",
+    )
+    .bind(&ids)
+    .bind(&versions)
+    .bind(&indexes)
+    .bind(&visitors)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 /// What [`Db::write_batch`] did.
@@ -2114,6 +2169,7 @@ impl Db {
 
     pub(crate) fn row_to_link(&self, row: &PgRow) -> Result<StoredLink, sqlx::Error> {
         let Json(destinations): Json<Vec<Destination>> = row.try_get("destinations")?;
+        let n = destinations.len();
         // The redirect path relies on these; a row edited by hand into
         // another shape is reported as an error, not served.
         if destinations.is_empty() || destinations.iter().any(|d| d.weight == 0) {
@@ -2183,7 +2239,7 @@ impl Db {
                         .ok_or_else(|| sqlx::Error::Decode("unknown takedown reason".into()))
                 })
                 .transpose()?,
-            bandit: None,
+            bandit: crate::bandit::published(row, n)?,
             probation_until_ms: row
                 .try_get::<Option<DateTime<Utc>>, _>("probation_until")?
                 .map(|t| t.timestamp_millis()),
@@ -2690,6 +2746,9 @@ impl Db {
             merge_sketches(&mut tx, SketchTable::Daily, &batch.day_sketches).await?;
             if !anomalies.ids.is_empty() {
                 anomalies.write(&mut tx).await?;
+            }
+            if !batch.arms.is_empty() {
+                write_arms(&mut tx, &batch.arms).await?;
             }
             tx.commit().await?;
             Ok(Applied::Written)

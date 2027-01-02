@@ -476,11 +476,31 @@ async fn csv_imports_and_exports_carry_tags_and_folders() {
 /// cost units of the bitmap scan, so adding a column to `links` (migration
 /// 0028) tipped it. A bitmap scan needs an index whose expression matches
 /// the predicate, so the check is as strict as before.
+///
+/// With a single row the planner still had to choose between indexes that
+/// cost the same, and the columns of migration 0037 tipped `workspace_id
+/// = 1 AND folder = 'F'` to the `(workspace_id, id)` key. So the workspace
+/// also holds 500 links with no tag, no folder and other URLs, and the
+/// table is analyzed: each filter's own index is then the one that finds
+/// its row, as on a real workspace, not one that ties.
 #[tokio::test]
 async fn filters_are_served_by_their_indexes() {
     let mut h = harness!();
     h.create(json!({"url": "https://example.com/", "tags": ["a"], "folder": "F"}))
         .await;
+    sqlx::query(
+        "INSERT INTO links (code, owner, workspace_id, destinations)
+         SELECT 'filler-' || g, l.owner, l.workspace_id,
+                '[{\"url\": \"https://filler.test/\", \"weight\": 1}]'::jsonb
+           FROM generate_series(1, 500) AS g, (SELECT owner, workspace_id FROM links LIMIT 1) AS l",
+    )
+    .execute(h.store.pool())
+    .await
+    .unwrap();
+    sqlx::query("ANALYZE links")
+        .execute(h.store.pool())
+        .await
+        .unwrap();
     let mut conn = h.store.pool().acquire().await.unwrap();
     for setting in ["SET enable_seqscan = off", "SET enable_indexscan = off"] {
         sqlx::query(setting).execute(&mut *conn).await.unwrap();

@@ -620,6 +620,10 @@ pub struct CreateLink {
     /// Tracks conversions: every click carries a click id, and conversions
     /// are attributed to it for this many days ([`conversion`]).
     pub conversion_window_days: Option<u16>,
+    /// Moves the split towards whichever destination converts best
+    /// (Thompson sampling, [`crate::bandit`]) instead of keeping its
+    /// weights; needs `conversion_window_days`. Default false.
+    pub optimize_conversions: Option<bool>,
     /// Tags to organise and filter links by ([`store::normalize_tags`]).
     pub tags: Option<Vec<String>>,
     /// A folder to file the link in ([`store::normalize_folder`]).
@@ -671,6 +675,9 @@ pub struct PatchLink {
     /// A new attribution window; `null` stops tracking conversions.
     #[serde(default, deserialize_with = "nullable")]
     pub conversion_window_days: Option<Option<u16>>,
+    /// Turns optimising the split for conversions on or off. On needs
+    /// conversion tracking, in this request or already.
+    pub optimize_conversions: Option<bool>,
     /// Replaces the whole tag list; `null` or `[]` removes the tags.
     #[serde(default, deserialize_with = "nullable")]
     pub tags: Option<Option<Vec<String>>>,
@@ -753,6 +760,9 @@ pub struct LinkView {
     /// Days a conversion is attributed to a click; `null` when the link
     /// does not track conversions.
     pub conversion_window_days: Option<u16>,
+    /// Whether the split moves towards whichever destination converts
+    /// best instead of keeping its weights.
+    pub optimize_conversions: bool,
     /// Tags, sorted; `[]` for none.
     pub tags: Vec<String>,
     /// The folder the link is in; `null` for none.
@@ -812,6 +822,7 @@ impl LinkView {
             app: link.app.clone(),
             protection: link.is_protected().then(|| link.protection.clone()),
             conversion_window_days: link.conversion_window_days,
+            optimize_conversions: link.bandit.is_some(),
             tags: link.tags.clone(),
             folder: link.folder.clone(),
             takedown: crate::abuse::TakedownView::of(link),
@@ -1215,6 +1226,10 @@ pub(crate) async fn validate_create(
         .conversion_window_days
         .map(validate_window)
         .transpose()?;
+    let optimize_conversions = req.optimize_conversions.unwrap_or(false);
+    if optimize_conversions && conversion_window_days.is_none() {
+        return Err(ApiError::invalid(store::OPTIMIZE_NEEDS_TRACKING));
+    }
     let tags = req
         .tags
         .as_deref()
@@ -1253,6 +1268,7 @@ pub(crate) async fn validate_create(
         app: app_link,
         protection,
         conversion_window_days,
+        optimize_conversions,
         tags,
         folder,
         domain: domain_param(req.domain),
@@ -1439,6 +1455,7 @@ pub(crate) async fn validate_patch(
             .conversion_window_days
             .map(|w| w.map(validate_window).transpose())
             .transpose()?,
+        optimize_conversions: req.optimize_conversions,
         tags: req
             .tags
             .map(|t| validate_tags(&t.unwrap_or_default()))
@@ -1475,6 +1492,7 @@ pub(crate) async fn validate_patch(
         && patch.rules.is_none()
         && patch.app.is_none()
         && patch.conversion_window_days.is_none()
+        && patch.optimize_conversions.is_none()
         && patch.tags.is_none()
         && patch.folder.is_none()
         && patch
@@ -1780,6 +1798,17 @@ pub fn click_from_wire(w: &WireClick, now_ms: i64) -> Result<ClickEvent, String>
     let fingerprint: [u8; 16] = hex_decode(&w.fingerprint)
         .and_then(|b| b.try_into().ok())
         .ok_or("fingerprint must be 32 hex characters")?;
+    let arm = match w.arm {
+        None => None,
+        Some(a) if a.version >= 1 && usize::from(a.index) < MAX_DESTINATIONS => {
+            Some((a.version, a.index))
+        }
+        Some(_) => {
+            return Err(format!(
+                "arm must name a positive version and an index below {MAX_DESTINATIONS}"
+            ));
+        }
+    };
     let start = i64::from(w.day) * 86_400_000;
     Ok(ClickEvent {
         link_id: w.link_id,
@@ -1788,6 +1817,7 @@ pub fn click_from_wire(w: &WireClick, now_ms: i64) -> Result<ClickEvent, String>
         device,
         referrer,
         fingerprint,
+        arm,
     })
 }
 
@@ -2023,6 +2053,7 @@ pub const ROUTES: &[(&str, &str)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use relink_core::wire::WireArm;
 
     #[test]
     fn cursors_round_trip() {
@@ -2059,6 +2090,7 @@ mod tests {
             device: "mobile".into(),
             referrer: Some("news.example.org".into()),
             fingerprint: "ab".repeat(16),
+            arm: None,
         };
         const DAY: i64 = 86_400_000;
         let ev = click_from_wire(&ok, 100 * DAY + 3_600_000).unwrap();
@@ -2067,6 +2099,18 @@ mod tests {
             (3, *b"DE", Device::Mobile)
         );
         assert_eq!(ev.fingerprint, [0xab; 16]);
+        assert_eq!(ev.arm, None);
+        let assigned = WireClick {
+            arm: Some(WireArm {
+                version: 4,
+                index: 9,
+            }),
+            ..ok.clone()
+        };
+        assert_eq!(
+            click_from_wire(&assigned, 100 * DAY).unwrap().arm,
+            Some((4, 9))
+        );
         // Placed when it arrived, inside the reported day.
         assert_eq!(
             (ev.at_ms, ev.day(), ev.hour()),
@@ -2124,6 +2168,20 @@ mod tests {
             },
             WireClick {
                 fingerprint: "zz".repeat(16),
+                ..ok.clone()
+            },
+            WireClick {
+                arm: Some(WireArm {
+                    version: 1,
+                    index: 10,
+                }),
+                ..ok.clone()
+            },
+            WireClick {
+                arm: Some(WireArm {
+                    version: 0,
+                    index: 0,
+                }),
                 ..ok.clone()
             },
         ];

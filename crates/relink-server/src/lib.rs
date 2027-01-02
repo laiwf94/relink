@@ -32,6 +32,7 @@ pub mod api;
 pub mod api_v2;
 pub mod audit;
 pub mod auth;
+pub mod bandit;
 pub mod cache;
 pub mod cli;
 pub mod clicks;

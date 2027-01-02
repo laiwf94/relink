@@ -3739,10 +3739,71 @@ sampler, with the logarithm and square root it links, grew the Worker by
 2,047 bytes gzipped (306,843 to 308,890) and 8,018 raw, inside the budgets
 in `check-bundle.sh`.
 
-**Where the counts come from.** The origin does not count them yet and
-never sets `bandit` when it reads a link, so outside the tests every split
-still uses its weights. Counting each destination's new visitors and converted clicks and
-republishing them is the next task of week 11.
+**Turning it on.** `optimize_conversions` on a link (`POST` or `PATCH
+/v2/links`, the same handlers as v1) needs `conversion_window_days`, in
+the same request or already: the split learns from conversions. A change
+that would leave a link optimising without tracking, on create, patch,
+rollback or import, is `invalid_argument`; the database holds the rule as
+the check `links_optimize_needs_tracking` (migration 0037), and the store
+turns its violation into that answer, so no path can get round it. The
+setting is part of the link's versions (`relink_link_spec`), so a rollback
+restores it together with the window it needs. Off, `Link.bandit` is
+`None` and the split is the weights again.
+
+**Counting visitors.** `Redirect::new_visitor_arm` names the destination
+a split assigned a visitor who had no assignment cookie: exactly the
+redirects that set one. The origin queues the click with that index and
+the link's destinations version; the edge sends the same pair as the
+click's `arm` (`WireClick`, left out for every other click, so a batch
+from an older Worker still parses; an older origin would refuse a batch
+that carries it, so the origin is deployed first). The origin refuses an
+arm outside the 10 destinations a split can have. The click flusher adds
+them up per (link, version, destination) beside its other aggregates and
+writes them to `split_visitors` in the batch's transaction, so a replayed
+batch counts them once, like its clicks. A bot is never a new visitor; it
+never converts. Every split is counted, optimised or not, so a fixed split
+has the same counts for its report. The insert joins the link's current
+destinations version, so a count from before a change is dropped, and
+housekeeping deletes rows of versions a link no longer has, up to
+50,000 a minute.
+
+**Counting conversions.** An arm's conversions are the distinct click ids
+with a conversion attributed to that destination, from clicks made since
+the destinations last changed (`links.destinations_changed_at`, set when
+`destinations_version` goes up; links from before migration 0037 start at
+the migration, when their visitor counts start too). A click id holds its
+time in whole seconds, so a click in the same second as a change counts for
+the new destinations. Two events on one click count that click once. A
+returning visitor's click can convert too, so the conversions are of
+clicks, not of visitors; the posterior caps them at the visitor count. The
+partial index `conversions_link_click` on `(link_id, clicked_at)` for
+destination conversions keeps the count to the link's own rows.
+
+**Publishing.** `src/bandit.rs` runs on every instance. Every
+`RELINK_BANDIT_PUBLISH_MS` (60 s by default) it claims up to 100
+optimising links whose snapshot is at least that old, oldest first, with
+`FOR NO KEY UPDATE SKIP LOCKED`, so instances share the work and a link is
+counted by one of them at a time, and then the next 100 until none are
+due. For each it counts visitors and conversions as above, in the same
+transaction, and stores them in `links.bandit` as `{"version", "arms"}`.
+When the arms changed, the link is announced as any change is
+(`Db::changed`): every instance drops its cached copy (this one at once,
+the others on the notification) and, with edge publishing on, its KV key
+joins the outbox, so the edge reads the new arms within the outbox delay.
+Unchanged arms only move the link to the back of the queue, so a quiet
+link costs one small transaction per period and no KV write. Counting is
+not a change of what the link does: it writes no version, audit entry or
+webhook, and leaves the link's ETag alone. Reading a link turns the
+snapshot into `Link.bandit`; one counted under other destinations, or none
+yet, gives empty arms, an even split, until the next publication.
+`relink_bandit_publications_total` counts links counted and
+`relink_bandit_republished_total` those republished.
+
+So the origin and the edge sample from the same snapshot, up to a period
+(plus the outbox delay at the edge) behind the clicks; the regret figures
+above republish every 100 visitors, and batching costs little (above), so
+a link with more than 100 new visitors a minute learns a little more
+slowly than they suggest until its counts are large.
 
 ## Bulk jobs
 
@@ -4757,6 +4818,7 @@ and counts the clicks it could not write.
 | Tags and folders | 20 tags of 1 to 40 characters per link; folder names 1 to 64 characters; list filters of up to 5 tags and 100 characters of search text; 1,000 tags or folders listed |
 | Templates | 100 per workspace; 16 parameters of up to 256 characters, 64 allowed values each; 16 query parameters besides the five UTM ones; values 512 bytes, as written and rendered |
 | Idempotency keys (v2) | 1 to 255 visible ASCII characters; kept 24 hours; answers up to 1 MiB stored; a claim left unanswered is taken over after 5 minutes; purged 10,000 per maintenance round |
+| Optimised splits | need `conversion_window_days`; arms counted and republished every minute (`RELINK_BANDIT_PUBLISH_MS`, 100 ms to 1 hour), 100 links per query |
 | Schedules | 20 pending per link; `run_at` within 10 years; due schedules looked for every second (`RELINK_SCHEDULE_POLL_MS`), 100 per query |
 | QR codes | byte mode, versions 1 to 40: 2,953 bytes at L, 2,331 at M, 1,663 at Q, 1,273 at H; quiet zone 0 to 16 modules (4 by default); 1 to 32 pixels per module (8 by default); `GET /v1/links/{code}/qr` cached privately for 5 minutes |
 | Blocklist feeds | 32; bodies up to 64 MiB (`RELINK_REPUTATION_MAX_FEED_MB`, 1 to 4,096); 2,000,000 distinct entries each (`RELINK_REPUTATION_MAX_ENTRIES`, 1 to 10⁸); lines up to 4 KiB; fetched hourly (`RELINK_REPUTATION_REFRESH_S`) within 2 minutes (`RELINK_REPUTATION_TIMEOUT_MS`); 5 redirects; 30 expressions per URL checked; 4 bytes of memory per entry |

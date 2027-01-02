@@ -551,6 +551,15 @@ export interface CreateLink {
   geo?: Geo;
   health_check?: boolean;
   max_clicks?: number;
+  /**
+   * Move the split towards whichever destination converts best (Thompson
+   * sampling with a 5% exploration floor) instead of keeping its weights.
+   * Needs conversion_window_days (invalid_argument otherwise). Each
+   * destination's new visitors and converted clicks since the destinations
+   * last changed are counted and republished every RELINK_BANDIT_PUBLISH_MS; a
+   * visitor keeps the destination they were first sent to. Default false.
+   */
+  optimize_conversions?: boolean;
   /** The template's parameters by name. Needs template. */
   params?: Record<string, string>;
   protection?: ProtectionInput;
@@ -997,6 +1006,11 @@ export interface Link {
   health_checked_at: string | null;
   max_clicks: number | null;
   /**
+   * Whether the split moves towards whichever destination converts best
+   * instead of keeping its weights.
+   */
+  optimize_conversions: boolean;
+  /**
    * Until when visitors are shown where the link goes and asked to continue
    * instead of being redirected, because the link was created while its
    * workspace was on probation (RELINK_PROBATION_DAYS); null once that has
@@ -1049,6 +1063,7 @@ export interface LinkSettings {
   geo: Geo | null;
   health_check: boolean;
   max_clicks: number | null;
+  optimize_conversions: boolean;
   redirect_type: RedirectType;
   rules: Rule[];
 }
@@ -1146,6 +1161,12 @@ export interface PatchLink {
   geo?: Geo | null;
   health_check?: boolean;
   max_clicks?: number | null;
+  /**
+   * Turn optimising the split for conversions on or off. On needs conversion
+   * tracking, in this request or already; stopping tracking while the split
+   * optimises is invalid_argument.
+   */
+  optimize_conversions?: boolean;
   /**
    * Changes the password and consent page field by field; null removes both.
    * Not part of the link's versions, so a rollback leaves it as it is.

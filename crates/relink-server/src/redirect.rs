@@ -413,7 +413,14 @@ pub async fn handle(
             Admit::Unavailable => return (unavailable(), Outcome::Unavailable),
         }
     }
-    record_click(app, link, headers, peer, visit.country);
+    record_click(
+        app,
+        link,
+        headers,
+        peer,
+        visit.country,
+        redirect.new_visitor_arm(),
+    );
     let cookie = redirect
         .set_cookie
         .as_deref()
@@ -534,6 +541,7 @@ fn record_click(
     headers: &HeaderMap,
     peer: IpAddr,
     country: Option<[u8; 2]>,
+    arm: Option<usize>,
 ) {
     let ua = headers.get(header::USER_AGENT).map(HeaderValue::as_bytes);
     let referrer = referrer_host(headers.get(header::REFERER).map(HeaderValue::as_bytes));
@@ -544,5 +552,11 @@ fn record_click(
         device: device_class(ua),
         referrer: referrer.map(String::into_boxed_str),
         fingerprint: fingerprint(client_ip(app, headers, peer), ua.unwrap_or_default()),
+        arm: arm.map(|i| {
+            (
+                link.destinations_version,
+                u8::try_from(i).unwrap_or(u8::MAX),
+            )
+        }),
     });
 }

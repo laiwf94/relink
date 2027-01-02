@@ -46,6 +46,7 @@ fn new_link(owner: &str, alias: &str) -> NewLink {
         app: Default::default(),
         protection: Default::default(),
         conversion_window_days: None,
+        optimize_conversions: false,
         tags: Vec::new(),
         folder: None,
         domain: None,

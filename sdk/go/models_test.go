@@ -30,6 +30,7 @@ const linkJSON = `{
 	"app": null,
 	"protection": {"password": true, "max_attempts": 5},
 	"conversion_window_days": null,
+	"optimize_conversions": false,
 	"tags": ["launch"],
 	"folder": null,
 	"takedown": null,

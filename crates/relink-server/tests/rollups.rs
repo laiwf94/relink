@@ -69,6 +69,7 @@ fn click(link_id: i64, hour: i32, country: &[u8; 2], visitor: u32) -> ClickEvent
         device: Device::Desktop,
         referrer: visitor.is_multiple_of(2).then(|| "news.example.org".into()),
         fingerprint,
+        arm: None,
     }
 }
 
@@ -430,6 +431,7 @@ async fn write_batch_is_idempotent_and_skips_deleted_links() {
             (gone.id, day, sketch.clone()),
         ],
         anomalies: vec![anomaly(link.id, h, 3), anomaly(gone.id, h, 4)],
+        arms: Vec::new(),
     };
     assert_eq!(batch.clicks(), 7);
     assert_eq!(store.write_batch(&batch).await.unwrap(), Applied::Written);
@@ -800,6 +802,7 @@ async fn click_anomalies_merge_across_instances_and_expire() {
         device,
         referrer: None,
         fingerprint: [visitor; 16],
+        arm: None,
     };
 
     // Instance one: visitor 9 clicks link a four times among two others.

@@ -663,6 +663,7 @@ mod tests {
             device,
             referrer: Some("news.example.org".into()),
             fingerprint: [7; 16],
+            arm: None,
         }
     }
 

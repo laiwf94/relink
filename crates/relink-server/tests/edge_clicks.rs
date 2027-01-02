@@ -108,6 +108,7 @@ async fn queued_edge_clicks_are_counted_exactly_once() {
                 device: "mobile".into(),
                 referrer: None,
                 fingerprint: format!("{:032x}", mix(i as u64 + 7) as u128),
+                arm: None,
             };
             Queued {
                 id: format!("msg-{i:05}"),
@@ -128,6 +129,7 @@ async fn queued_edge_clicks_are_counted_exactly_once() {
             device: "mobile".into(),
             referrer: None,
             fingerprint: "00".repeat(16),
+            arm: None,
         })),
     });
 

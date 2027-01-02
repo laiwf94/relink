@@ -175,6 +175,9 @@ pub struct Config {
     pub health: HealthConfig,
     /// How often the scheduler looks for due link schedules.
     pub schedule_poll: Duration,
+    /// How often an optimised split's arms are counted and, when they
+    /// changed, republished (src/bandit.rs).
+    pub bandit_publish: Duration,
     /// Calendar months of raw click events kept, the current one included.
     pub click_events_retention_months: u32,
     /// Days of hourly click rollups and hourly visitor sketches kept.
@@ -777,6 +780,7 @@ impl Config {
                 batch: v.parse("RELINK_HEALTH_BATCH", 100, 1, 10_000)?,
             },
             schedule_poll: v.millis("RELINK_SCHEDULE_POLL_MS", 1_000, 10, 60_000)?,
+            bandit_publish: v.millis("RELINK_BANDIT_PUBLISH_MS", 60_000, 100, 3_600_000)?,
             click_events_retention_months: v.parse(
                 "RELINK_CLICK_EVENTS_RETENTION_MONTHS",
                 13,

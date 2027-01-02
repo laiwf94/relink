@@ -891,6 +891,15 @@ class CreateLink:
     geo: Geo | Unset = UNSET
     health_check: bool | Unset = UNSET
     max_clicks: int | Unset = UNSET
+    optimize_conversions: bool | Unset = UNSET
+    """Move the split towards whichever destination converts best (Thompson
+    sampling with a 5% exploration floor) instead of keeping its weights.
+    Needs conversion_window_days (invalid_argument otherwise). Each
+    destination's new visitors and converted clicks since the destinations
+    last changed are counted and republished every RELINK_BANDIT_PUBLISH_MS;
+    a visitor keeps the destination they were first sent to. Default false.
+    """
+
     params: dict[str, str] | Unset = UNSET
     """The template's parameters by name. Needs template."""
 
@@ -1356,6 +1365,11 @@ class Link:
     health_check: bool
     health_checked_at: str | None
     max_clicks: int | None
+    optimize_conversions: bool
+    """Whether the split moves towards whichever destination converts best
+    instead of keeping its weights.
+    """
+
     probation_until: str | None
     """Until when visitors are shown where the link goes and asked to continue
     instead of being redirected, because the link was created while its
@@ -1418,6 +1432,7 @@ class LinkSettings:
     geo: Geo | None
     health_check: bool
     max_clicks: int | None
+    optimize_conversions: bool
     redirect_type: RedirectType
     rules: list[Rule]
 
@@ -1512,6 +1527,12 @@ class PatchLink:
     geo: Geo | None | Unset = UNSET
     health_check: bool | Unset = UNSET
     max_clicks: int | None | Unset = UNSET
+    optimize_conversions: bool | Unset = UNSET
+    """Turn optimising the split for conversions on or off. On needs conversion
+    tracking, in this request or already; stopping tracking while the split
+    optimises is invalid_argument.
+    """
+
     protection: ProtectionInput | None | Unset = UNSET
     """Changes the password and consent page field by field; null removes both.
     Not part of the link's versions, so a rollback leaves it as it is.

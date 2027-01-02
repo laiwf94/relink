@@ -81,6 +81,7 @@
 //! | `RELINK_HEALTH_FAILURE_THRESHOLD` | `2` | Consecutive failures before a destination is unhealthy |
 //! | `RELINK_HEALTH_BATCH` | `100` | Links claimed per round |
 //! | `RELINK_SCHEDULE_POLL_MS` | `1000` | How often scheduled link changes that are due are looked for and applied |
+//! | `RELINK_BANDIT_PUBLISH_MS` | `60000` | How often a split that optimises for conversions has its visitors and conversions counted and, when they changed, republished to every instance and the edge (100 to 3,600,000) |
 //! | `RELINK_CLICK_EVENTS_RETENTION_MONTHS` | `13` | Calendar months of raw click events kept, the current one included (1 to 120); older monthly partitions are dropped |
 //! | `RELINK_CLICK_HOURLY_RETENTION_DAYS` | `92` | Days of hourly click rollups and hourly visitor sketches kept (1 to 3660); daily rollups are kept as long as their link |
 //! | `RELINK_ANALYTICS_MAX_ROWS` | `1000000` | Rollup rows and visitor sketches one `GET /v1/analytics` query may read (1000 to 100000000); a broader query is refused with 422 |

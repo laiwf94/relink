@@ -1776,6 +1776,7 @@
           "app": { "$ref": "#/components/schemas/AppTargets" },
           "protection": { "$ref": "#/components/schemas/ProtectionInput" },
           "conversion_window_days": { "type": "integer", "minimum": 1, "maximum": 365, "description": "Track conversions: every click carries a signed click id in the rl_cid query parameter, and conversions posted with it are attributed to the click for this many days." },
+          "optimize_conversions": { "type": "boolean", "description": "Move the split towards whichever destination converts best (Thompson sampling with a 5% exploration floor) instead of keeping its weights. Needs conversion_window_days (invalid_argument otherwise). Each destination's new visitors and converted clicks since the destinations last changed are counted and republished every RELINK_BANDIT_PUBLISH_MS; a visitor keeps the destination they were first sent to. Default false." },
           "tags": { "type": "array", "maxItems": 20, "items": { "type": "string", "minLength": 1, "maxLength": 40, "pattern": "^[\\p{L}\\p{N}_.:/+#-]+$" }, "description": "Tags to organise and filter links by: letters, digits and - _ . : / + #. Stored lower case, sorted and each once. Not part of the link's versions." },
           "folder": { "type": "string", "minLength": 1, "maxLength": 64, "description": "A folder to file the link in. Trimmed; case is kept and a / is an ordinary character. Not part of the link's versions." },
           "template": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$", "description": "A link template of the workspace to make the link from. Its parameters are checked (invalid_argument naming the parameter, such as params.campaign, when a required one is missing, an unknown one is given or a value is too long or not allowed), its UTM and query parameters are added to url, every destination, every rule URL and fallback_url, and its defaults fill fields the request leaves out. A template the workspace does not have is invalid_argument." },
@@ -1819,13 +1820,14 @@
           "app": { "oneOf": [{ "$ref": "#/components/schemas/AppTargets" }, { "type": "null" }], "description": "Replaces the app targets; null or {} removes them." },
           "protection": { "oneOf": [{ "$ref": "#/components/schemas/ProtectionInput" }, { "type": "null" }], "description": "Changes the password and consent page field by field; null removes both. Not part of the link's versions, so a rollback leaves it as it is." },
           "conversion_window_days": { "type": ["integer", "null"], "minimum": 1, "maximum": 365, "description": "A new attribution window; null stops tracking conversions." },
+          "optimize_conversions": { "type": "boolean", "description": "Turn optimising the split for conversions on or off. On needs conversion tracking, in this request or already; stopping tracking while the split optimises is invalid_argument." },
           "tags": { "type": ["array", "null"], "maxItems": 20, "items": { "type": "string", "minLength": 1, "maxLength": 40, "pattern": "^[\\p{L}\\p{N}_.:/+#-]+$" }, "description": "Replaces the whole tag list; null or [] removes the tags." },
           "folder": { "type": ["string", "null"], "minLength": 1, "maxLength": 64, "description": "Moves the link to this folder; null takes it out of its folder." }
         }
       },
       "Link": {
         "type": "object",
-        "required": ["code", "domain", "short_url", "destinations", "redirect_type", "expires_at", "max_clicks", "geo", "fallback_url", "enabled", "health_check", "health_checked_at", "rules", "app", "protection", "conversion_window_days", "tags", "folder", "takedown", "probation_until", "version", "created_at", "updated_at"],
+        "required": ["code", "domain", "short_url", "destinations", "redirect_type", "expires_at", "max_clicks", "geo", "fallback_url", "enabled", "health_check", "health_checked_at", "rules", "app", "protection", "conversion_window_days", "optimize_conversions", "tags", "folder", "takedown", "probation_until", "version", "created_at", "updated_at"],
         "properties": {
           "code": { "type": "string" },
           "domain": { "type": ["string", "null"], "description": "The custom domain the link is on; null for the default domain." },
@@ -1854,6 +1856,7 @@
           "app": { "oneOf": [{ "$ref": "#/components/schemas/AppTargets" }, { "type": "null" }], "description": "App targets, with store URLs normalised; null for none." },
           "protection": { "oneOf": [{ "$ref": "#/components/schemas/Protection" }, { "type": "null" }], "description": "The password (only that there is one) and consent page; null for none." },
           "conversion_window_days": { "type": ["integer", "null"], "description": "Days a conversion is attributed to a click; null when the link does not track conversions." },
+          "optimize_conversions": { "type": "boolean", "description": "Whether the split moves towards whichever destination converts best instead of keeping its weights." },
           "tags": { "type": "array", "items": { "type": "string" }, "description": "Tags, lower case and sorted; [] for none." },
           "folder": { "type": ["string", "null"], "description": "The folder the link is in; null for none." },
           "takedown": { "oneOf": [{ "$ref": "#/components/schemas/Takedown" }, { "type": "null" }], "description": "Why and when the operator took the link down after an abuse report; null while it is live. Visitors get a warning page instead of the redirect, and only the operator can lift it." },
@@ -2467,7 +2470,7 @@
       "LinkSettings": {
         "type": "object",
         "description": "A link's settings as one version holds them, destinations and rule and store URLs normalised.",
-        "required": ["destinations", "redirect_type", "expires_at", "max_clicks", "geo", "fallback_url", "enabled", "health_check", "rules", "app", "conversion_window_days"],
+        "required": ["destinations", "redirect_type", "expires_at", "max_clicks", "geo", "fallback_url", "enabled", "health_check", "rules", "app", "conversion_window_days", "optimize_conversions"],
         "properties": {
           "destinations": { "type": "array", "items": { "type": "object", "required": ["url", "weight"], "properties": { "url": { "type": "string" }, "weight": { "type": "integer" } } } },
           "redirect_type": { "enum": [301, 302, 307, 308] },
@@ -2479,7 +2482,8 @@
           "health_check": { "type": "boolean" },
           "rules": { "type": "array", "items": { "$ref": "#/components/schemas/Rule" } },
           "app": { "oneOf": [{ "$ref": "#/components/schemas/AppTargets" }, { "type": "null" }] },
-          "conversion_window_days": { "type": ["integer", "null"] }
+          "conversion_window_days": { "type": ["integer", "null"] },
+          "optimize_conversions": { "type": "boolean" }
         }
       },
       "Version": {

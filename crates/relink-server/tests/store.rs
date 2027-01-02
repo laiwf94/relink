@@ -47,6 +47,7 @@ fn new_link(alias: Option<&str>, max_clicks: Option<i64>) -> NewLink {
         app: Default::default(),
         protection: Default::default(),
         conversion_window_days: None,
+        optimize_conversions: false,
         tags: Vec::new(),
         folder: None,
         domain: None,
@@ -410,6 +411,7 @@ fn click(link_id: i64, day: i32, referrer: Option<&str>, fingerprint: [u8; 16]) 
         device: Device::Mobile,
         referrer: referrer.map(Into::into),
         fingerprint,
+        arm: None,
     }
 }
 

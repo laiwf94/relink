@@ -572,6 +572,13 @@ type CreateLink struct {
 	Geo         Optional[Geo]    `json:"geo,omitzero"`
 	HealthCheck Optional[bool]   `json:"health_check,omitzero"`
 	MaxClicks   Optional[int64]  `json:"max_clicks,omitzero"`
+	// Move the split towards whichever destination converts best (Thompson
+	// sampling with a 5% exploration floor) instead of keeping its weights. Needs
+	// conversion_window_days (invalid_argument otherwise). Each destination's new
+	// visitors and converted clicks since the destinations last changed are
+	// counted and republished every RELINK_BANDIT_PUBLISH_MS; a visitor keeps the
+	// destination they were first sent to. Default false.
+	OptimizeConversions Optional[bool] `json:"optimize_conversions,omitzero"`
 	// The template's parameters by name. Needs template.
 	Params       Optional[map[string]string] `json:"params,omitzero"`
 	Protection   Optional[ProtectionInput]   `json:"protection,omitzero"`
@@ -1071,6 +1078,9 @@ type Link struct {
 	HealthCheck     bool    `json:"health_check"`
 	HealthCheckedAt *string `json:"health_checked_at"`
 	MaxClicks       *int64  `json:"max_clicks"`
+	// Whether the split moves towards whichever destination converts best instead
+	// of keeping its weights.
+	OptimizeConversions bool `json:"optimize_conversions"`
 	// Until when visitors are shown where the link goes and asked to continue
 	// instead of being redirected, because the link was created while its
 	// workspace was on probation (RELINK_PROBATION_DAYS); null once that has
@@ -1121,6 +1131,7 @@ type LinkSettings struct {
 	Geo                  *Geo                      `json:"geo"`
 	HealthCheck          bool                      `json:"health_check"`
 	MaxClicks            *int64                    `json:"max_clicks"`
+	OptimizeConversions  bool                      `json:"optimize_conversions"`
 	RedirectType         RedirectType              `json:"redirect_type"`
 	Rules                []Rule                    `json:"rules"`
 }
@@ -1223,6 +1234,10 @@ type PatchLink struct {
 	Geo         Optional[*Geo]    `json:"geo,omitzero"`
 	HealthCheck Optional[bool]    `json:"health_check,omitzero"`
 	MaxClicks   Optional[*int64]  `json:"max_clicks,omitzero"`
+	// Turn optimising the split for conversions on or off. On needs conversion
+	// tracking, in this request or already; stopping tracking while the split
+	// optimises is invalid_argument.
+	OptimizeConversions Optional[bool] `json:"optimize_conversions,omitzero"`
 	// Changes the password and consent page field by field; null removes both.
 	// Not part of the link's versions, so a rollback leaves it as it is.
 	Protection   Optional[*ProtectionInput] `json:"protection,omitzero"`

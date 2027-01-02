@@ -74,7 +74,12 @@ written per click. The destination's server posts it back with the event to
 `POST /v1/conversions`, using a key that holds only `conversions:write`; the
 conversion is attributed to the click, the URL it went to and its A/B
 variant, counted once per event, and `GET /v1/links/{code}/conversions`
-adds them up per destination with value totals per currency.
+adds them up per destination with value totals per currency. With
+`optimize_conversions` as well, a split stops keeping its weights and moves
+new visitors towards whichever destination converts best (Thompson
+sampling, 5% of new visitors still spread evenly), from each destination's
+new visitors and converted clicks, which the origin counts and republishes
+to its caches and the edge every `RELINK_BANDIT_PUBLISH_MS`.
 
 Links come in and go out in bulk as background jobs. `POST /v1/jobs/import`
 takes a CSV or NDJSON file of up to 256 MB, stored in chunks as it arrives;
@@ -587,7 +592,7 @@ created as many links this hour as it may), `resource_exhausted` 429,
 ```console
 $ docker run -d -e POSTGRES_PASSWORD=postgres -p 5439:5432 postgres:16-alpine
 $ export RELINK_TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5439/postgres
-$ cargo test                         # 1057 tests; database tests skip if the variable is unset
+$ cargo test                         # 1065 tests; database tests skip if the variable is unset
 $ cargo llvm-cov --summary-only      # CI requires 90% of lines
 $ cargo xtask openapi-gen --check    # the SDKs' generated models are current
 $ (cd sdk/typescript && npm run build && npm run size && npm test)   # the TypeScript client

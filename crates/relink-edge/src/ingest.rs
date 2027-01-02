@@ -221,6 +221,7 @@ mod tests {
             device: "mobile".into(),
             referrer: None,
             fingerprint: "ab".repeat(16),
+            arm: None,
         }
     }
 
