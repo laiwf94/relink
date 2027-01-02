@@ -173,7 +173,7 @@ impl Sequential {
                 };
                 ArmVerdict {
                     rate: r,
-                    lift: (i > 0 && control > 0.0).then(|| r / control - 1.0),
+                    lift: (i > 0 && control > 0.0).then_some(r / control - 1.0),
                     p_value: p,
                     significant: p <= ALPHA,
                 }
