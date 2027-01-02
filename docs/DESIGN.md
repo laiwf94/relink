@@ -3805,6 +3805,76 @@ above republish every 100 visitors, and batching costs little (above), so
 a link with more than 100 new visitors a minute learns a little more
 slowly than they suggest until its counts are large.
 
+### Sequential testing
+
+`src/experiments.rs` says whether a split's destinations convert
+differently, with p-values that stay valid however often they are read. A
+fixed-horizon test keeps its 5% only when it is read once, at a size chosen
+beforehand; read at every publication and stopped at the first
+"significant", a pooled z-test called a difference in 37.7% of 1,000 A/A
+tests of 10,000 visitors each.
+
+**The test.** A mixture sequential probability ratio test (mSPRT;
+Robbins 1970, as Johari, Pekelis and Walsh 2017 apply it to A/B tests).
+Each destination is compared with the first, the control, on the
+difference of their conversion rates `θ̂`, with variance
+`V = p̂(1 − p̂)(1/v₀ + 1/v₁)` under no difference (`p̂` the pair's pooled
+rate). The likelihood ratio of `θ̂ ~ N(θ, V)` against `θ = 0`, mixed over
+`θ ~ N(0, τ²)`, is `√(V/(V + τ²)) · exp(θ̂²τ² / (2V(V + τ²)))`. Under the
+null it is a martingale with mean 1, so by Ville's inequality it ever
+reaches 20 with probability at most 5%, whatever assigns the visitors as
+long as it looks only at the past: an even split, weights, or the bandit.
+The always-valid p-value is `1 / Λ` at its largest over every look so far,
+capped at 1, so it only falls. The counts are the bandit's arms (new
+visitors and converted clicks since the destinations changed); nothing
+is counted twice for it.
+
+**The prior.** `τ = 0.2 p̂`: the mixture expects lifts of about a fifth of
+the rate. A sweep over 300 A/A runs at 5% and at 1% and 200 runs of 5%
+against 7.5% (10,000 visitors, a look every 100):
+
+| `τ / p̂` | A/A at 5% | A/A at 1% | 5% vs 7.5% found | Median visitors |
+|---|---|---|---|---|
+| 0.1 | 0.0% | 0.0% | 97.0% | 5,200 |
+| 0.2 | 0.7% | 0.0% | 98.5% | 3,700 |
+| 0.3 | 1.3% | 0.7% | 98.5% | 3,200 |
+| 0.5 | 1.3% | 1.7% | 99.0% | 3,300 |
+
+0.2 keeps the most room under 5% for little delay. An exact test was tried
+first: Beta-binomial mixtures against the null at its best pooled rate,
+valid with no normal approximation. It paid for the unknown common rate
+twice, called none of the A/A tests, and found 5% against 7.5% in only
+64.5% of runs.
+
+**Several destinations.** Each comparison's p-value is multiplied by the
+number of comparisons (Bonferroni) and the split's is the smallest of
+them, so together they keep the 5%.
+
+**State.** `Sequential` holds the largest evidence per destination under
+one destinations version and the number of looks, and serializes as it is;
+counts from another version, or of another number of destinations, start
+it again, since evidence about other destinations says nothing about
+these.
+
+**Simulation.** `crates/relink-server/tests/experiments.rs`, 10,000
+visitors (5,000 for the last two A/A rows) with a look every 100:
+
+| Case | Runs | Called significant | Median visitors |
+|---|---|---|---|
+| A/A, 5% and 5%, even split | 1,000 | 1.5% | |
+| A/A, three at 20%, bandit | 1,000 | 0.0% | |
+| A/A, 1% and 1%, even split | 1,000 | 0.1% | |
+| 5% vs 7.5%, even split | 200 | 98.0% | 3,500 |
+| 5% vs 7.5%, bandit | 200 | 16.5% | 7,600 |
+| 10% vs 20%, even split | 200 | 100.0% | 700 |
+
+The test asserts each A/A rate under 5% and each difference found often
+enough. The bandit row is the price of optimising: once it has a favourite
+the control gets little more than its 2.5% of the floor, so the report
+learns slowly about a split that is already sending most visitors to the
+better destination. A split run to prove a difference should keep fixed
+weights.
+
 ## Bulk jobs
 
 Imports, exports and changes to many links run as background jobs

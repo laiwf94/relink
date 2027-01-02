@@ -13,8 +13,9 @@
 //! [`oidc`] signs people in and [`session`] keeps them signed in; [`trust`]
 //! decides which forwarding headers to believe; [`schedule`] keeps each
 //! link's version history and applies scheduled changes; [`protect`] puts
-//! a password or consent page in front of a link; [`health`] probes
-//! destinations; [`webhooks`] tells a workspace's endpoints about link
+//! a password or consent page in front of a link; [`experiments`] tests a
+//! split's destinations against each other with always-valid p-values;
+//! [`health`] probes destinations; [`webhooks`] tells a workspace's endpoints about link
 //! changes, expiries and health; [`jobs`] runs imports, exports and bulk
 //! patches in the background; [`templates`] holds link templates and their
 //! UTM rules, applied when a link is created; [`qr`] draws a link's QR
@@ -45,6 +46,7 @@ pub mod der;
 pub mod device;
 pub mod dns;
 pub mod domains;
+pub mod experiments;
 pub mod health;
 pub mod invite;
 pub mod jobs;
